@@ -1,0 +1,18 @@
+# Go build outputs & test artifacts
+/berth
+/berth.exe
+/dist/
+*.test
+*.out
+coverage.txt
+
+# Orca plugin generated types & Node artifacts
+.orca/
+node_modules/
+
+# OS & editor files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
