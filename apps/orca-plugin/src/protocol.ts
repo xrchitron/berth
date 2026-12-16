@@ -23,7 +23,7 @@ declare module 'orca' {
       output: ActionResult
     }
     'berth.releaseLease': {
-      input: { label: string }
+      input: { label: string; shadow?: boolean }
       output: ActionResult
     }
     'berth.resetStats': {

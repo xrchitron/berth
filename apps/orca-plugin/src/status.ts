@@ -141,12 +141,18 @@ export interface ShadowEntry {
   peakMB: number
   durationMs: number
   outcome: string
+  pressureAtStart?: string
+  pressureAtEnd?: string
 }
 
 export interface ShadowSummary {
   totalRuns: number
   coveragePct: number
   wouldWaitCount: number
+  avgSavedWeightMB?: number
+  avgWaitDeltaMs?: number
+  criticalExcursions?: number
+  footprintSuccessPct?: number
   recent: ShadowEntry[]
 }
 
@@ -326,7 +332,7 @@ export function deriveStatusBar(
   }
 
   const runningCount = status.running.length
-  const leaseCount = status.leases.length
+  const leaseCount = status.leases.filter((l) => !l.shadow).length
   const waitingCount = status.waiting.length
   const held = formatGB(status.heldMB)
   const budget = formatGB(status.budgetMB)

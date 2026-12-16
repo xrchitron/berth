@@ -36,16 +36,26 @@ type prefixEdit struct {
 	class  string
 }
 
-// ResolveHookBinary returns "berth" if it is on PATH, otherwise the current executable path,
-// so hooks installed from $BERTH_HOME/bin/berth still work when that directory is not on PATH.
+// ResolveHookBinary returns "berth" when PATH resolves to the running executable,
+// otherwise the running executable path so hooks installed in $BERTH_HOME/bin/berth
+// invoke the exact binary even when $BERTH_HOME/bin is absent from PATH or shadowed.
 func ResolveHookBinary() string {
-	if _, err := exec.LookPath("berth"); err == nil {
-		return "berth"
+	exe, exeErr := os.Executable()
+	if looked, err := exec.LookPath("berth"); err == nil {
+		if exeErr != nil || exe == "" || sameExecutableFile(looked, exe) {
+			return "berth"
+		}
 	}
-	if exe, err := os.Executable(); err == nil && exe != "" {
+	if exeErr == nil && exe != "" {
 		return exe
 	}
 	return "berth"
+}
+
+func sameExecutableFile(a, b string) bool {
+	ia, errA := os.Stat(a)
+	ib, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(ia, ib)
 }
 
 // Rewrite parses command as a Bash script and inserts `berth run ... -- ` immediately before

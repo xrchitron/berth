@@ -351,3 +351,49 @@ exec "$@"
 		t.Fatalf("output = %q, want ok", string(out2))
 	}
 }
+
+func TestStatusFallbackPreservesShadowLeaseFlag(t *testing.T) {
+	home := t.TempDir()
+	cfg := config.Config{
+		HomeDir:         home,
+		BudgetGB:        4.0,
+		MinFreePct:      25,
+		SettleSec:       30,
+		Policy:          config.PolicyLearned,
+		MinSamples:      3,
+		P90SafetyMargin: 1.10,
+		SampleKeep:      20,
+		SampleDecayDays: 90,
+		NoDaemon:        true,
+	}
+
+	st, err := store.Open(home, 20, 90)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	now := time.Now().UTC()
+	if err := st.SaveLeases([]store.Lease{
+		{
+			ID:        1,
+			Label:     "shadow-stack",
+			WeightMB:  1536,
+			Source:    "codex",
+			Since:     now,
+			ExpiresAt: now.Add(30 * time.Minute),
+			Shadow:    true,
+		},
+	}); err != nil {
+		t.Fatalf("SaveLeases: %v", err)
+	}
+
+	resp, err := StatusFallback(cfg)
+	if err != nil {
+		t.Fatalf("StatusFallback: %v", err)
+	}
+	if resp.HeldMB != 0 {
+		t.Fatalf("HeldMB = %d, want 0 for shadow lease", resp.HeldMB)
+	}
+	if len(resp.Leases) != 1 || !resp.Leases[0].Shadow {
+		t.Fatalf("Leases = %+v, want 1 lease with Shadow=true", resp.Leases)
+	}
+}

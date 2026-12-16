@@ -65,6 +65,30 @@ describe('status formatting & statusBar derivation', () => {
     assert.equal(setup.statusBar.text, 'Berth · setup needed')
     assert.equal(setup.statusBar.tone, 'warning')
   })
+
+  test('ignores shadow-only leases when deriving idle status bar text', () => {
+    const idle = makeIdleHealthyState()
+    const withShadowLease = {
+      ...idle.status!,
+      heldMB: 0,
+      leases: [
+        {
+          id: 7,
+          label: 'shadow-compose-stack',
+          source: 'codex',
+          weightMB: 1536,
+          since: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 600_000).toISOString(),
+          heldSec: 12,
+          expiresInSec: 588,
+          shadow: true
+        }
+      ]
+    }
+    const bar = deriveStatusBar(idle.binary, withShadowLease, null)
+    assert.equal(bar.text, 'Berth · 54% free')
+    assert.equal(bar.tone, 'neutral')
+  })
 })
 
 describe('buildPanelViewModel', () => {
@@ -104,5 +128,50 @@ describe('buildPanelViewModel', () => {
     assert.equal(vm.needsInstall, true)
     assert.equal(vm.canSetupHooks, false)
     assert.ok(vm.doctorWarnings.length >= 4)
+  })
+
+  test('maps explicit-gb estimate source and shadow summary excursions and saved weight', () => {
+    const base = makeShadowEvaluationState()
+    const state = {
+      ...base,
+      status: {
+        ...base.status!,
+        running: [
+          {
+            id: 99,
+            label: 'manual-override',
+            estimateMB: 3072,
+            estimateSource: 'explicit-gb',
+            since: new Date().toISOString(),
+            elapsedSec: 5
+          }
+        ]
+      },
+      stats: {
+        ...base.stats!,
+        shadow: {
+          ...base.stats!.shadow,
+          avgSavedWeightMB: 819,
+          criticalExcursions: 2,
+          recent: [
+            {
+              ...base.stats!.shadow.recent[0],
+              pressureAtEnd: 'critical'
+            }
+          ]
+        }
+      }
+    }
+
+    const vm = buildPanelViewModel(state)
+    assert.equal(vm.running[0].estimateSource, 'explicit')
+
+    const deltaItem = vm.telemetryItems.find((i) => i.label === 'Avg weight delta vs static')
+    assert.equal(deltaItem?.value, '-819 MB')
+
+    const critItem = vm.telemetryItems.find((i) => i.label === 'Critical pressure events')
+    assert.equal(critItem?.value, 2)
+    assert.equal(critItem?.tone, 'danger')
+    assert.equal(vm.recentComparisons[0].tone, 'danger')
   })
 })

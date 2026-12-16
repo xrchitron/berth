@@ -393,6 +393,7 @@ func StatusFallback(cfg config.Config) (*daemon.StatusResponse, error) {
 					ExpiresAt:    h.ExpiresAt,
 					HeldSec:      int(now.Sub(h.Since).Seconds()),
 					ExpiresInSec: expIn,
+					Shadow:       h.Shadow,
 				})
 			} else {
 				running = append(running, daemon.HolderView{

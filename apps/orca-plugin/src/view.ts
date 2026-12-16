@@ -106,6 +106,7 @@ export function sourceBadgeLabel(source: string | undefined): string {
     case 'learned-p90':
       return 'P90'
     case 'explicit':
+    case 'explicit-gb':
       return 'explicit'
     case 'prior':
       return 'prior'
@@ -293,13 +294,21 @@ function buildTelemetrySection(state: BerthViewState, nowMs: number): {
     const recent: ComparisonRowView[] = [...sh.recent]
       .map((entry, idx) => {
         const covered = entry.peakMB <= entry.berthEstimateMB * 1.1
+        const tone: Tone =
+          entry.pressureAtEnd === 'critical'
+            ? 'danger'
+            : !covered
+              ? 'warning'
+              : entry.berthWouldAdmit
+                ? 'success'
+                : 'accent'
         return {
           key: `sh-${idx}-${entry.timestamp}`,
           label: entry.label,
           predictedGB: formatGB(entry.berthEstimateMB),
           actualGB: formatGB(entry.peakMB),
           outcome: entry.berthWouldAdmit ? 'would admit' : 'would wait',
-          tone: (!covered ? 'warning' : entry.berthWouldAdmit ? 'success' : 'accent') as Tone,
+          tone,
           detail: entry.berthWaitReason
             ? `${sourceBadgeLabel(entry.berthEstimateSource)} · ${entry.berthWaitReason}`
             : `${sourceBadgeLabel(entry.berthEstimateSource)} · legacy ${formatGB(entry.heavyRunWeightMB)} GB`,
@@ -310,12 +319,15 @@ function buildTelemetrySection(state: BerthViewState, nowMs: number): {
       .slice(0, 10)
 
     const avgDeltaMB =
-      sh.recent.length > 0
-        ? Math.round(
-            sh.recent.reduce((acc, e) => acc + (e.berthEstimateMB - e.heavyRunWeightMB), 0) /
-              sh.recent.length
-          )
-        : 0
+      typeof sh.avgSavedWeightMB === 'number'
+        ? -sh.avgSavedWeightMB || 0
+        : sh.recent.length > 0
+          ? Math.round(
+              sh.recent.reduce((acc, e) => acc + (e.berthEstimateMB - e.heavyRunWeightMB), 0) /
+                sh.recent.length
+            )
+          : 0
+    const shadowCritical = sh.criticalExcursions ?? tel.criticalExcursions
 
     return {
       mode: 'shadow',
@@ -332,7 +344,11 @@ function buildTelemetrySection(state: BerthViewState, nowMs: number): {
           value: `${avgDeltaMB >= 0 ? '+' : ''}${avgDeltaMB} MB`
         },
         { label: 'Counterfactual waits', value: sh.wouldWaitCount },
-        { label: 'Critical pressure events', value: tel.criticalExcursions }
+        {
+          label: 'Critical pressure events',
+          value: shadowCritical,
+          tone: shadowCritical > 0 ? 'danger' : 'success'
+        }
       ],
       recent
     }

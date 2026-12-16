@@ -269,7 +269,10 @@ function renderLiveTab(state: BerthViewState, busy: string | null) {
                     disabled={busy !== null}
                     onPress={() =>
                       void runAction(`release:${lease.label}`, () =>
-                        plugin.request('berth.releaseLease', { label: lease.label })
+                        plugin.request(
+                          'berth.releaseLease',
+                          lease.shadow ? { label: lease.label, shadow: true } : { label: lease.label }
+                        )
                       )
                     }
                   >

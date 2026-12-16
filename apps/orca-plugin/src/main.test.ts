@@ -159,7 +159,7 @@ describe('Berth worker lifecycle, polling & actions', () => {
               stderr: ''
             }
           }
-          if (args[0] === 'release') return { exitCode: 0, stdout: '', stderr: '' }
+          if (args[0] === 'release' || args[0] === 'observe') return { exitCode: 0, stdout: '', stderr: '' }
           return { exitCode: 1, stdout: '', stderr: 'unexpected' }
         }
       }),
@@ -180,6 +180,21 @@ describe('Berth worker lifecycle, polling & actions', () => {
     const releaseRes = await worker.request('berth.releaseLease', { label: 'local-compose-stack' })
     assert.equal(releaseRes.ok, true)
     assert.ok(calls.some((c) => c[0] === 'release' && c[1] === '--label' && c[2] === 'local-compose-stack'))
+
+    const shadowReleaseRes = await worker.request('berth.releaseLease', {
+      label: 'shadow-compose-stack',
+      shadow: true
+    })
+    assert.equal(shadowReleaseRes.ok, true)
+    assert.ok(
+      calls.some(
+        (c) =>
+          c[0] === 'observe' &&
+          c[1] === '--shadow-release' &&
+          c[2] === '--label' &&
+          c[3] === 'shadow-compose-stack'
+      )
+    )
 
     const resetRes = await worker.request('berth.resetStats')
     assert.equal(resetRes.ok, true)

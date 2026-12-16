@@ -194,6 +194,10 @@ export function makeBusyQueueState(): BerthViewState {
       totalRuns: 0,
       coveragePct: 0,
       wouldWaitCount: 0,
+      avgSavedWeightMB: 0,
+      avgWaitDeltaMs: 0,
+      criticalExcursions: 0,
+      footprintSuccessPct: 0,
       recent: []
     }
   }
@@ -291,6 +295,10 @@ export function makeShadowEvaluationState(): BerthViewState {
       totalRuns: 34,
       coveragePct: 94.1,
       wouldWaitCount: 5,
+      avgSavedWeightMB: 512,
+      avgWaitDeltaMs: 6000,
+      criticalExcursions: 0,
+      footprintSuccessPct: 100,
       recent: [
         {
           timestamp: isoAgo(180),

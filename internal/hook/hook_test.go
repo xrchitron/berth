@@ -425,3 +425,34 @@ func TestSplitToolTimeoutEdgeCases(t *testing.T) {
 		t.Fatalf("900s split = (%d, %v, %v)", newMs, cmdT, waitT)
 	}
 }
+
+func TestResolveHookBinaryUsesExecutableWhenPathPointsElsewhere(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil || exe == "" {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	t.Run("returns bare berth when PATH resolves to the running executable", func(t *testing.T) {
+		binDir := t.TempDir()
+		linkPath := filepath.Join(binDir, "berth")
+		if err := os.Symlink(exe, linkPath); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+		t.Setenv("PATH", binDir)
+		if got := ResolveHookBinary(); got != "berth" {
+			t.Fatalf("ResolveHookBinary() = %q, want %q", got, "berth")
+		}
+	})
+
+	t.Run("returns full executable path when PATH points to a different berth binary", func(t *testing.T) {
+		binDir := t.TempDir()
+		otherPath := filepath.Join(binDir, "berth")
+		if err := os.WriteFile(otherPath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatalf("write dummy berth: %v", err)
+		}
+		t.Setenv("PATH", binDir)
+		if got := ResolveHookBinary(); got != exe {
+			t.Fatalf("ResolveHookBinary() = %q, want running executable %q", got, exe)
+		}
+	})
+}

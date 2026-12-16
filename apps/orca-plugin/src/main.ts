@@ -192,8 +192,22 @@ export function createBerthWorker(
   let lastDoctorAt = 0
   let inFlightRefresh: Promise<BerthViewState> | null = null
 
-  const berthHome = resolveBerthHome(deps.env, deps.platform, deps.homedir())
+  const homeDir = deps.homedir()
+  const berthHome = resolveBerthHome(deps.env, deps.platform, homeDir)
+  const execEnv: Record<string, string | undefined> = {
+    ...deps.env,
+    HOME: deps.env.HOME || homeDir,
+    BERTH_HOME: berthHome
+  }
   const supportedTarget = resolvePlatformTarget(deps.platform, deps.arch)
+
+  function runCli(
+    binary: string,
+    args: readonly string[],
+    options?: { stdin?: string; timeoutMs?: number }
+  ): Promise<ExecResult> {
+    return deps.exec(binary, args, { ...options, env: execEnv })
+  }
 
   let settings: BerthSettingsState = {
     enableOrcaHook: true,
@@ -286,7 +300,7 @@ export function createBerthWorker(
 
     let version: string | null = null
     try {
-      const res = await deps.exec(binaryPath, ['version', '--json'], { timeoutMs: CLI_TIMEOUT_MS })
+      const res = await runCli(binaryPath, ['version', '--json'], { timeoutMs: CLI_TIMEOUT_MS })
       if (res.exitCode === 0) {
         const parsed = parseJsonSafe<VersionInfo>(res.stdout)
         version = parsed?.version ?? res.stdout.trim()
@@ -309,7 +323,7 @@ export function createBerthWorker(
 
   async function runDoctor(binaryPath: string): Promise<DoctorResponse | null> {
     try {
-      const res = await deps.exec(binaryPath, ['doctor', '--json'], { timeoutMs: CLI_TIMEOUT_MS })
+      const res = await runCli(binaryPath, ['doctor', '--json'], { timeoutMs: CLI_TIMEOUT_MS })
       // `berth doctor --json` exits 0 when healthy or 1 when checks warn/fail; parse stdout in both cases.
       if (res.exitCode === 0 || res.exitCode === 1) {
         const parsed = parseJsonSafe<DoctorResponse>(res.stdout)
@@ -355,12 +369,12 @@ export function createBerthWorker(
     let refreshError: string | null = null
 
     const [statusResult, statsResult, doctorResult] = await Promise.all([
-      deps
-        .exec(binaryPath, ['status', '--json'], { timeoutMs: CLI_TIMEOUT_MS })
-        .catch((err: unknown) => ({ error: errorMessage(err) })),
-      deps
-        .exec(binaryPath, ['stats', '--json'], { timeoutMs: CLI_TIMEOUT_MS })
-        .catch((err: unknown) => ({ error: errorMessage(err) })),
+      runCli(binaryPath, ['status', '--json'], { timeoutMs: CLI_TIMEOUT_MS }).catch((err: unknown) => ({
+        error: errorMessage(err)
+      })),
+      runCli(binaryPath, ['stats', '--json'], { timeoutMs: CLI_TIMEOUT_MS }).catch((err: unknown) => ({
+        error: errorMessage(err)
+      })),
       shouldRunDoctor ? runDoctor(binaryPath) : Promise.resolve(state.doctor)
     ])
 
@@ -467,7 +481,7 @@ export function createBerthWorker(
       }
 
       try {
-        const res = await deps.exec(binaryPath, ['hook', 'orca'], {
+        const res = await runCli(binaryPath, ['hook', 'orca'], {
           stdin: JSON.stringify(payload),
           timeoutMs: HOOK_TIMEOUT_MS
         })
@@ -552,7 +566,7 @@ export function createBerthWorker(
       }
       args.push('--json')
       try {
-        const res = await deps.exec(binaryPath, args, { timeoutMs: ACTION_TIMEOUT_MS })
+        const res = await runCli(binaryPath, args, { timeoutMs: ACTION_TIMEOUT_MS })
         const parsed = parseJsonSafe<SetupResponse>(res.stdout)
         const nextState = await refresh(true)
         if (res.exitCode !== 0 || (parsed && !parsed.ok)) {
@@ -599,7 +613,7 @@ export function createBerthWorker(
       }
       args.push('--json')
       try {
-        const res = await deps.exec(binaryPath, args, { timeoutMs: ACTION_TIMEOUT_MS })
+        const res = await runCli(binaryPath, args, { timeoutMs: ACTION_TIMEOUT_MS })
         const parsed = parseJsonSafe<SetupResponse>(res.stdout)
         const nextState = await refresh(true)
         if (res.exitCode !== 0 || (parsed && !parsed.ok)) {
@@ -636,8 +650,12 @@ export function createBerthWorker(
       if (!binaryPath) {
         return { ok: false, message: 'berth binary not found.', state }
       }
+      const isShadow = Boolean(input?.shadow)
+      const releaseArgs = isShadow
+        ? ['observe', '--shadow-release', '--label', label]
+        : ['release', '--label', label]
       try {
-        const res = await deps.exec(binaryPath, ['release', '--label', label], { timeoutMs: ACTION_TIMEOUT_MS })
+        const res = await runCli(binaryPath, releaseArgs, { timeoutMs: ACTION_TIMEOUT_MS })
         const nextState = await refresh(false)
         if (res.exitCode !== 0) {
           return {
@@ -668,7 +686,7 @@ export function createBerthWorker(
         return { ok: false, message: 'berth binary not found.', state }
       }
       try {
-        const res = await deps.exec(binaryPath, ['stats', '--reset', '--json'], { timeoutMs: ACTION_TIMEOUT_MS })
+        const res = await runCli(binaryPath, ['stats', '--reset', '--json'], { timeoutMs: ACTION_TIMEOUT_MS })
         const nextState = await refresh(false)
         if (res.exitCode !== 0) {
           return {

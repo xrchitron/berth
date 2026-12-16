@@ -174,4 +174,43 @@ describe('BerthPanel', () => {
     assert.deepEqual(panel.errors, [])
     assert.deepEqual(panel.refusals, [])
   })
+
+  test('passes shadow flag when releasing a shadow lease from the Queue tab', async () => {
+    const idle = makeIdleHealthyState()
+    const withShadow = {
+      ...idle,
+      status: {
+        ...idle.status!,
+        leases: [
+          {
+            id: 21,
+            label: 'shadow-compose',
+            weightMB: 1536,
+            since: new Date().toISOString(),
+            expiresAt: new Date(Date.now() + 600_000).toISOString(),
+            heldSec: 15,
+            expiresInSec: 585,
+            shadow: true
+          }
+        ]
+      }
+    }
+    const calls: unknown[] = []
+    const host = mockHost({
+      capabilities: ['settings:own'],
+      requests: {
+        'berth.view.get': () => withShadow,
+        'berth.releaseLease': (input) => {
+          calls.push(input)
+          return { ok: true, message: 'Released shadow lease "shadow-compose".', state: idle }
+        }
+      }
+    })
+
+    panel = await mount(panelModule, { host, persisted: { plugin: { activeTab: 'live' } } })
+    await panel.press({ role: 'button', text: 'Release' })
+    assert.deepEqual(calls, [{ label: 'shadow-compose', shadow: true }])
+    assert.deepEqual(panel.errors, [])
+    assert.deepEqual(panel.refusals, [])
+  })
 })
