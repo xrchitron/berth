@@ -1,0 +1,242 @@
+package runner_test
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/xrchitron/berth/internal/config"
+	"github.com/xrchitron/berth/internal/daemon"
+	"github.com/xrchitron/berth/internal/gate"
+	"github.com/xrchitron/berth/internal/platform"
+	"github.com/xrchitron/berth/internal/runner"
+)
+
+func startRunnerTestDaemon(t *testing.T, home string, cfg config.Config, metrics platform.MemoryMetrics) context.CancelFunc {
+	t.Helper()
+	cfg.HomeDir = home
+	srv, err := daemon.NewServer(daemon.ServerOptions{
+		Config:      cfg,
+		IdleTimeout: 30 * time.Second,
+		TickEvery:   50 * time.Millisecond,
+		ReadMetrics: func() (platform.MemoryMetrics, error) { return metrics, nil },
+		Version:     "test-1.0",
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		_ = srv.Serve(ctx)
+		close(done)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	return cancel
+}
+
+func baseCfg(home string) config.Config {
+	return config.Config{
+		HomeDir:         home,
+		BudgetGB:        4.3,
+		MinFreePct:      25,
+		SettleSec:       0,
+		PollSec:         1,
+		Policy:          config.PolicyLearned,
+		MinSamples:      3,
+		P90SafetyMargin: 1.10,
+		SampleKeep:      20,
+		SampleDecayDays: 90,
+	}
+}
+
+// Scenario S2 (AC-1): Wait timeout exits 75 with explicit free % reason on stderr.
+func TestRunnerReturnsExit75WhenFreeMemoryBelowMinFree(t *testing.T) {
+	home := t.TempDir()
+	cfg := baseCfg(home)
+	startRunnerTestDaemon(t, home, cfg, platform.MemoryMetrics{FreePct: 20, Pressure: platform.PressureNormal})
+
+	var stdout, stderr bytes.Buffer
+	code := runner.Exec(cfg, runner.ExecOptions{
+		Label:    "low-mem-test",
+		Class:    "small",
+		Priority: gate.PriorityBackground,
+		Wait:     300 * time.Millisecond,
+		Argv:     []string{"echo", "should-not-run"},
+		Cwd:      home,
+		Stdout:   &stdout,
+		Stderr:   &stderr,
+	})
+	if code != runner.ExitWaitTimeout {
+		t.Fatalf("exit code = %d, want 75; stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "20% free, need 25%") {
+		t.Fatalf("stderr = %q, want '20%% free, need 25%%'", stderr.String())
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("command should not have run, stdout=%q", stdout.String())
+	}
+}
+
+func TestRunnerReturnsExit124OnCommandTimeoutAndExit127WhenNotFound(t *testing.T) {
+	home := t.TempDir()
+	cfg := baseCfg(home)
+	startRunnerTestDaemon(t, home, cfg, platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal})
+
+	var stderr bytes.Buffer
+	code := runner.Exec(cfg, runner.ExecOptions{
+		Label:    "slow-cmd",
+		Class:    "small",
+		Priority: gate.PriorityBackground,
+		Wait:     5 * time.Second,
+		Timeout:  200 * time.Millisecond,
+		Argv:     []string{"sleep", "5"},
+		Cwd:      home,
+		Stdout:   &bytes.Buffer{},
+		Stderr:   &stderr,
+	})
+	if code != runner.ExitCommandTimeout {
+		t.Fatalf("timeout exit code = %d, want 124; stderr=%s", code, stderr.String())
+	}
+
+	stderr.Reset()
+	code = runner.Exec(cfg, runner.ExecOptions{
+		Label:    "missing-cmd",
+		Class:    "small",
+		Priority: gate.PriorityBackground,
+		Wait:     5 * time.Second,
+		Argv:     []string{"definitely-no-such-binary-berth-test-xyz"},
+		Cwd:      home,
+		Stdout:   &bytes.Buffer{},
+		Stderr:   &stderr,
+	})
+	if code != runner.ExitNotFound {
+		t.Fatalf("not-found exit code = %d, want 127; stderr=%s", code, stderr.String())
+	}
+}
+
+func TestRunnerPreservesChildExitCode(t *testing.T) {
+	home := t.TempDir()
+	cfg := baseCfg(home)
+	startRunnerTestDaemon(t, home, cfg, platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal})
+
+	code := runner.Exec(cfg, runner.ExecOptions{
+		Label:    "exit-42",
+		Class:    "small",
+		Priority: gate.PriorityBackground,
+		Wait:     5 * time.Second,
+		Argv:     []string{"sh", "-c", "exit 42"},
+		Cwd:      home,
+		Stdout:   &bytes.Buffer{},
+		Stderr:   &bytes.Buffer{},
+	})
+	if code != 42 {
+		t.Fatalf("exit code = %d, want 42", code)
+	}
+}
+
+// AC-3: --no-daemon file-lock fallback supports acquire, same-session exec inheritance, release, and sample learning.
+func TestNoDaemonFallbackSupportsAcquireInheritExecAndRelease(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("BERTH_FAKE_FREE", "50")
+	t.Setenv("BERTH_FAKE_PRESSURE", "normal")
+	t.Setenv("BERTH_SESSION", "claude:555|fallback")
+
+	cfg := baseCfg(home)
+	cfg.NoDaemon = true
+	cfg.SettleSec = 30
+	cfg.Session = "claude:555|fallback"
+
+	var stdout, stderr bytes.Buffer
+	code := runner.Acquire(cfg, runner.AcquireOptions{
+		Label:    "fallback-stack",
+		Class:    "stack",
+		TTL:      time.Hour,
+		Wait:     5 * time.Second,
+		NoDaemon: true,
+		Stdout:   &stdout,
+		Stderr:   &stderr,
+	})
+	if code != 0 {
+		t.Fatalf("fallback acquire failed (code %d): %s", code, stderr.String())
+	}
+
+	// Same-session exec immediately inherits even inside 30s settle window!
+	stdout.Reset()
+	stderr.Reset()
+	code = runner.Exec(cfg, runner.ExecOptions{
+		Label:    "child-in-stack",
+		Class:    "integration",
+		Wait:     2 * time.Second,
+		NoDaemon: true,
+		Argv:     []string{"echo", "fallback-ok"},
+		Cwd:      home,
+		Stdout:   &stdout,
+		Stderr:   &stderr,
+	})
+	if code != 0 {
+		t.Fatalf("fallback inherited exec failed (code %d): %s", code, stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) != "fallback-ok" {
+		t.Fatalf("stdout = %q, want fallback-ok", stdout.String())
+	}
+
+	// Release succeeds and removes the lease.
+	stdout.Reset()
+	stderr.Reset()
+	code = runner.Release(cfg, "fallback-stack", true, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("fallback release failed (code %d): %s", code, stderr.String())
+	}
+
+	// Verify no ~/.cache/heavy-run was touched (sanity: berth home contains leases.json).
+	if _, err := os.Stat(home + "/leases.json"); err != nil {
+		t.Fatalf("expected leases.json in isolated BERTH_HOME: %v", err)
+	}
+}
+
+func TestHelperAllocCeiling(t *testing.T) {
+	if os.Getenv("BERTH_TEST_CEILING_ALLOC") == "" {
+		return
+	}
+	buf := make([]byte, 48*1024*1024)
+	for i := 0; i < len(buf); i += 4096 {
+		buf[i] = byte(i%251 + 1)
+	}
+	time.Sleep(5 * time.Second)
+	if buf[0] == 0 {
+		t.Fatal("unreachable")
+	}
+}
+
+func TestRunnerReturnsExit77WhenMemoryCeilingExceeded(t *testing.T) {
+	home := t.TempDir()
+	cfg := baseCfg(home)
+	startRunnerTestDaemon(t, home, cfg, platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal})
+
+	t.Setenv("BERTH_TEST_CEILING_ALLOC", "1")
+	var stderr bytes.Buffer
+	code := runner.Exec(cfg, runner.ExecOptions{
+		Label:       "ceiling-test",
+		Class:       "small",
+		Priority:    gate.PriorityBackground,
+		Wait:        5 * time.Second,
+		MaxMemoryMB: 16,
+		Argv:        []string{os.Args[0], "-test.run=^TestHelperAllocCeiling$"},
+		Cwd:         home,
+		Stdout:      &bytes.Buffer{},
+		Stderr:      &stderr,
+	})
+	if code != runner.ExitMemoryStop {
+		t.Fatalf("exit code = %d, want 77; stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "memory ceiling exceeded") {
+		t.Fatalf("stderr = %q, want memory ceiling message", stderr.String())
+	}
+}

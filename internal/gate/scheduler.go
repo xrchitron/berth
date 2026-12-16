@@ -158,6 +158,18 @@ func (s *Scheduler) RestoreLeases(leases []store.Lease, now time.Time) {
 	}
 }
 
+// RestoreExecHolder reloads a persisted exec holder in --no-daemon fallback mode.
+func (s *Scheduler) RestoreExecHolder(h Holder) {
+	if h.ID == 0 {
+		h.ID = s.nextID
+	}
+	if h.ID >= s.nextID {
+		s.nextID = h.ID + 1
+	}
+	copied := h
+	s.holders = append(s.holders, &copied)
+}
+
 // ExportLeases returns all currently live acquire leases for atomic persistence in leases.json.
 func (s *Scheduler) ExportLeases(now time.Time) []store.Lease {
 	s.PruneExpired(now)
