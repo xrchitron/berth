@@ -1,5 +1,7 @@
 import type { ActionResult, BerthViewState } from './status'
 
+export type PanelTabId = 'live' | 'weights' | 'telemetry' | 'setup'
+
 export type { ActionResult, BerthViewState }
 
 declare module 'orca' {
@@ -29,9 +31,14 @@ declare module 'orca' {
     'berth.resetStats': {
       output: ActionResult
     }
+    'berth.selectTab': {
+      input: { tab: PanelTabId }
+      output: { ok: boolean; tab: PanelTabId }
+    }
   }
 
   interface PluginPanelEvents {
     'berth.state': BerthViewState
+    'berth.tab': { tab: PanelTabId }
   }
 }

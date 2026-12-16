@@ -11,7 +11,7 @@ import {
   type InstallOptions,
   type InstallResult
 } from './install'
-import './protocol'
+import { type PanelTabId } from './protocol'
 import {
   compareVersions,
   deriveStatusBar,
@@ -829,6 +829,18 @@ export function createBerthWorker(
           state: await refresh(false)
         }
       }
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('berth.selectTab', (input): { ok: boolean; tab: PanelTabId } => {
+      const validTabs: readonly PanelTabId[] = ['live', 'weights', 'telemetry', 'setup']
+      const requested = input?.tab
+      const tab: PanelTabId = validTabs.includes(requested as PanelTabId) ? (requested as PanelTabId) : 'live'
+      if (!disposed) {
+        orca.panels.post('berth.tab', { tab })
+      }
+      return { ok: validTabs.includes(requested as PanelTabId), tab }
     })
   )
 

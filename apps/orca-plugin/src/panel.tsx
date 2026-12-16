@@ -22,20 +22,16 @@ import {
   Skeleton,
   Stack,
   Tab,
-  Table,
   Tabs,
   Text,
-  ui,
   type PanelContext,
-  type TableColumn,
-  type TableSort,
   type Tone
 } from 'orca'
-import './protocol'
+import type { PanelTabId } from './protocol'
 import type { ActionResult, BerthViewState } from './status'
-import { buildPanelViewModel } from './view'
+import { buildPanelViewModel, safeItemKey, sanitizeLabel, type PanelViewModel } from './view'
 
-export type PanelTabId = 'live' | 'weights' | 'telemetry' | 'setup'
+export type { PanelTabId }
 
 interface NoticeBanner {
   tone: Tone
@@ -48,28 +44,6 @@ const busyActionAtom = atom<string | null>(null)
 const noticeAtom = atom<NoticeBanner | null>(null)
 const confirmResetAtom = atom<boolean>(false)
 const activeTabAtom = atom<PanelTabId>('activeTab', 'live', { persist: 'plugin' })
-const sortAtom = atom<TableSort>({ column: 'samples', direction: 'desc' })
-
-let componentAvailabilityCheck: ((name: string) => boolean) | null = null
-
-export function setComponentAvailabilityForTest(fn: ((name: string) => boolean) | null): void {
-  componentAvailabilityCheck = fn
-}
-
-function hasOrcaComponent(name: string): boolean {
-  if (componentAvailabilityCheck) {
-    return componentAvailabilityCheck(name)
-  }
-  return typeof ui?.has === 'function' && ui.has(name)
-}
-
-const LEARNED_COLUMNS: readonly TableColumn[] = [
-  { key: 'command', label: 'Command', width: 'auto', minWidth: 'sm', sortable: true },
-  { key: 'estimate', label: 'Est', align: 'end', width: 'xs', sortable: true },
-  { key: 'samples', label: 'n', align: 'end', width: 'xs', sortable: true },
-  { key: 'lastPeak', label: 'Peak', align: 'end', width: 'xs', hideBelow: 'sm', sortable: true },
-  { key: 'source', label: 'Source', align: 'end', width: 'xs', hideBelow: 'sm', sortable: true }
-]
 
 async function fetchInitial(signal: AbortSignal): Promise<void> {
   set(loadingAtom, true)
@@ -100,6 +74,11 @@ export function setup(ctx: PanelContext): void {
     plugin.on('berth.state', (next) => {
       set(stateAtom, next)
       set(loadingAtom, false)
+    }),
+    plugin.on('berth.tab', (next) => {
+      if (next && (next.tab === 'live' || next.tab === 'weights' || next.tab === 'telemetry' || next.tab === 'setup')) {
+        set(activeTabAtom, next.tab)
+      }
     })
   )
 
@@ -143,9 +122,7 @@ async function handleRefresh(): Promise<void> {
   }
 }
 
-function renderLiveTab(state: BerthViewState, busy: string | null) {
-  const vm = buildPanelViewModel(state, read(sortAtom))
-
+function renderLiveTab(state: BerthViewState, vm: PanelViewModel, busy: string | null) {
   if (state.binary.status === 'unsupported') {
     return (
       <Callout tone="warning" title="Unsupported operating system" icon="warning">
@@ -184,7 +161,7 @@ function renderLiveTab(state: BerthViewState, busy: string | null) {
     <Stack gap="md">
       {state.error ? (
         <Callout tone="warning" title="Daemon status unavailable" icon="warning">
-          <Text size="sm">{state.error}</Text>
+          <Text size="sm">{sanitizeLabel(state.error, 500)}</Text>
         </Callout>
       ) : null}
 
@@ -247,7 +224,7 @@ function renderLiveTab(state: BerthViewState, busy: string | null) {
           <List label="Running commands">
             {vm.running.map((job) => (
               <ListItem
-                key={`run-${job.id}`}
+                key={job.key}
                 title={job.label}
                 icon="play"
                 description={
@@ -281,7 +258,7 @@ function renderLiveTab(state: BerthViewState, busy: string | null) {
           <List label="Active stack leases">
             {vm.leases.map((lease) => (
               <ListItem
-                key={`lease-${lease.id}`}
+                key={lease.key}
                 title={lease.label}
                 icon="layers"
                 description={`${lease.weightGB} GB · expires in ${lease.expiresInLabel}${lease.sessionId ? ` · ${lease.sessionId}` : ''}`}
@@ -299,10 +276,10 @@ function renderLiveTab(state: BerthViewState, busy: string | null) {
                     tone="warning"
                     disabled={busy !== null}
                     onPress={() =>
-                      void runAction(`release:${lease.label}`, () =>
+                      void runAction(`release:${lease.rawLabel}`, () =>
                         plugin.request(
                           'berth.releaseLease',
-                          lease.shadow ? { label: lease.label, shadow: true } : { label: lease.label }
+                          lease.shadow ? { label: lease.rawLabel, shadow: true } : { label: lease.rawLabel }
                         )
                       )
                     }
@@ -325,7 +302,7 @@ function renderLiveTab(state: BerthViewState, busy: string | null) {
           <List label="Waiting queue">
             {vm.waiting.map((w) => (
               <ListItem
-                key={`wait-${w.position}-${w.label}`}
+                key={w.key}
                 title={`#${w.position} ${w.label}`}
                 icon="pause"
                 description={w.reason}
@@ -347,9 +324,7 @@ function renderLiveTab(state: BerthViewState, busy: string | null) {
   )
 }
 
-function renderWeightsTab(state: BerthViewState, busy: string | null) {
-  const sort = read(sortAtom)
-  const vm = buildPanelViewModel(state, sort)
+function renderWeightsTab(state: BerthViewState, vm: PanelViewModel, busy: string | null) {
   const confirming = read(confirmResetAtom)
 
   return (
@@ -399,40 +374,45 @@ function renderWeightsTab(state: BerthViewState, busy: string | null) {
           description="Run commands through berth to record physical memory peaks and build P90 estimates."
           icon="bar-chart-3"
         />
-      ) : hasOrcaComponent('Table') ? (
-        <Table
-          label="Learned command weights"
-          columns={LEARNED_COLUMNS}
-          rows={vm.learnedRows}
-          sort={sort}
-          maxHeight="md"
-          onSortChange={(nextSort) => set(sortAtom, nextSort)}
-        />
       ) : (
-        <List label="Learned command weights">
-          {vm.learnedItems.map((item) => (
-            <ListItem
-              key={item.key}
-              title={item.command}
-              description={`est ${item.estimateGB} GB · peak ${item.lastPeakGB} GB · ${item.samples} samples`}
-            >
-              <Row gap="xs" align="center" wrap>
-                <Badge tone={item.sourceTone}>{item.source}</Badge>
-                <Text size="xs" muted>
-                  {item.estimateGB} GB
-                </Text>
-              </Row>
-            </ListItem>
-          ))}
-        </List>
+        <Stack gap="xs">
+          <List label="Learned Command Weights">
+            {vm.learnedItems.map((item) => (
+              <ListItem
+                key={item.key}
+                title={item.command}
+                description={`est ${item.estimateGB} GB · peak ${item.lastPeakGB} GB · ${item.samples} ${item.samples === 1 ? 'sample' : 'samples'}`}
+              >
+                <Row gap="xs" align="center" justify="between" wrap>
+                  <Row gap="xs" align="center" wrap>
+                    <Badge tone={item.sourceTone}>{item.source}</Badge>
+                    {item.avgDurationLabel ? (
+                      <Text size="xs" muted>
+                        avg {item.avgDurationLabel}
+                      </Text>
+                    ) : null}
+                  </Row>
+                  {item.lastSeenMs !== null ? (
+                    <Text size="xs" muted>
+                      <RelativeTime at={item.lastSeenMs} format="short" />
+                    </Text>
+                  ) : null}
+                </Row>
+              </ListItem>
+            ))}
+          </List>
+          {vm.learnedCount > vm.learnedItems.length ? (
+            <Text size="xs" muted>
+              Showing top {vm.learnedItems.length} of {vm.learnedCount} learned commands by sample count.
+            </Text>
+          ) : null}
+        </Stack>
       )}
     </Stack>
   )
 }
 
-function renderTelemetryTab(state: BerthViewState) {
-  const vm = buildPanelViewModel(state, read(sortAtom))
-
+function renderTelemetryTab(vm: PanelViewModel) {
   return (
     <Stack gap="md">
       <Card
@@ -478,8 +458,7 @@ function renderTelemetryTab(state: BerthViewState) {
   )
 }
 
-function renderSetupTab(state: BerthViewState, busy: string | null) {
-  const vm = buildPanelViewModel(state, read(sortAtom))
+function renderSetupTab(state: BerthViewState, vm: PanelViewModel, busy: string | null) {
   const bin = state.binary
 
   return (
@@ -489,7 +468,7 @@ function renderSetupTab(state: BerthViewState, busy: string | null) {
           <Stack gap="sm">
             <Text size="sm">
               Download v{bin.expectedVersion} for {bin.platform}/{bin.arch} with SHA-256 verification into{' '}
-              {bin.berthHome}/bin/berth.
+              {sanitizeLabel(bin.berthHome, 300)}/bin/berth.
             </Text>
             <Row gap="sm">
               <Button
@@ -538,13 +517,13 @@ function renderSetupTab(state: BerthViewState, busy: string | null) {
           </Text>
         </Callout>
       ) : (
-        <Card title="Berth CLI Binary" description={bin.path ?? 'Detected on PATH'}>
+        <Card title="Berth CLI Binary" description={sanitizeLabel(bin.path, 300) || 'Detected on PATH'}>
           <KeyValue
             label="Binary info"
             items={[
-              { label: 'Version', value: bin.version ?? 'unknown', tone: 'success' },
+              { label: 'Version', value: sanitizeLabel(bin.version, 80) || 'unknown', tone: 'success' },
               { label: 'Platform', value: `${bin.platform}/${bin.arch}` },
-              { label: 'Data Dir', value: bin.berthHome, code: true }
+              { label: 'Data Dir', value: sanitizeLabel(bin.berthHome, 300), code: true }
             ]}
           />
         </Card>
@@ -595,8 +574,8 @@ function renderSetupTab(state: BerthViewState, busy: string | null) {
       {vm.doctorWarnings.length > 0 ? (
         <Callout tone="warning" title={`Doctor Checks (${vm.doctorWarnings.length} attention)`} icon="warning">
           <Stack gap="xs">
-            {vm.doctorWarnings.map((check) => (
-              <Text key={check.id} size="sm">
+            {vm.doctorWarnings.map((check, idx) => (
+              <Text key={safeItemKey('doc', idx, check.id)} size="sm">
                 {check.id}: {check.summary}
               </Text>
             ))}
@@ -631,7 +610,7 @@ export default function BerthPanel() {
       <Box padding="md" gap="md">
         <EmptyState
           title="Berth unavailable"
-          description={notice?.text ?? 'Could not connect to the Berth plugin worker.'}
+          description={sanitizeLabel(notice?.text, 300) || 'Could not connect to the Berth plugin worker.'}
           icon="warning"
         >
           <Button variant="solid" icon="refresh" onPress={() => void handleRefresh()}>
@@ -642,7 +621,7 @@ export default function BerthPanel() {
     )
   }
 
-  const vm = buildPanelViewModel(state, read(sortAtom))
+  const vm = buildPanelViewModel(state)
 
   return (
     <Box padding="md" gap="md">
@@ -667,7 +646,7 @@ export default function BerthPanel() {
       {notice ? (
         <Callout tone={notice.tone} icon={notice.tone === 'danger' ? 'error' : 'info'}>
           <Row justify="between" align="center" gap="sm">
-            <Text size="sm">{notice.text}</Text>
+            <Text size="sm">{sanitizeLabel(notice.text, 500)}</Text>
             <IconButton
               icon="close"
               label="Dismiss notice"
@@ -685,16 +664,16 @@ export default function BerthPanel() {
         onChange={(value) => set(activeTabAtom, value as PanelTabId)}
       >
         <Tab value="live" label="Queue" icon="gauge">
-          {renderLiveTab(state, busy)}
+          {renderLiveTab(state, vm, busy)}
         </Tab>
         <Tab value="weights" label="Weights" icon="bar-chart-3">
-          {renderWeightsTab(state, busy)}
+          {renderWeightsTab(state, vm, busy)}
         </Tab>
         <Tab value="telemetry" label="Telemetry" icon="activity">
-          {renderTelemetryTab(state)}
+          {renderTelemetryTab(vm)}
         </Tab>
         <Tab value="setup" label="Setup" icon="settings">
-          {renderSetupTab(state, busy)}
+          {renderSetupTab(state, vm, busy)}
         </Tab>
       </Tabs>
     </Box>

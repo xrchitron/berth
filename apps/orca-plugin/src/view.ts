@@ -1,4 +1,4 @@
-import type { KeyValueItem, TableRow, Tone } from 'orca'
+import type { KeyValueItem, Tone } from 'orca'
 import {
   extractCpuMetrics,
   formatDurationShort,
@@ -12,7 +12,37 @@ import {
   type WaiterSnapshot
 } from './status'
 
+// Orca's declarative panel validator caps label/title/description/key strings at 1,024 UTF-16
+// code units and total tree nodes at 5,000; exceeding maxLabelLength on a required collection
+// prop degrades the component to an Unsupported placeholder or rejects the render tree.
+const MAX_LABEL_CHARS = 300
+const MAX_KEY_SLUG_CHARS = 120
+const MAX_LEARNED_ITEMS = 200
+
+export function sanitizeLabel(raw: string | null | undefined, maxLen = MAX_LABEL_CHARS): string {
+  if (!raw) return ''
+  const collapsed = raw.replace(/\s+/g, ' ').trim()
+  if (collapsed.length <= maxLen) return collapsed
+  let end = Math.max(1, maxLen - 1)
+  const prev = collapsed.charCodeAt(end - 1)
+  if (prev >= 0xd800 && prev <= 0xdbff) {
+    end -= 1
+  }
+  return `${collapsed.slice(0, end)}…`
+}
+
+export function safeItemKey(prefix: string, index: number, raw: string | number): string {
+  const slug = sanitizeLabel(String(raw), MAX_KEY_SLUG_CHARS)
+  return slug ? `${prefix}-${index}-${slug}` : `${prefix}-${index}`
+}
+
+export interface LearnedSort {
+  column: 'command' | 'estimate' | 'samples' | 'lastPeak' | 'source'
+  direction: 'asc' | 'desc'
+}
+
 export interface RunningItemView {
+  key: string
   id: number
   label: string
   source: string
@@ -25,8 +55,10 @@ export interface RunningItemView {
 }
 
 export interface LeaseItemView {
+  key: string
   id: number
   label: string
+  rawLabel: string
   weightGB: string
   sessionId: string | null
   expiresInLabel: string
@@ -35,6 +67,7 @@ export interface LeaseItemView {
 }
 
 export interface WaiterItemView {
+  key: string
   position: number
   label: string
   priority: 'interactive' | 'background'
@@ -73,6 +106,8 @@ export interface LearnedWeightItemView {
   samples: number
   source: string
   sourceTone: Tone
+  avgDurationLabel: string | null
+  lastSeenMs: number | null
 }
 
 export interface PanelViewModel {
@@ -92,7 +127,6 @@ export interface PanelViewModel {
   leases: LeaseItemView[]
   waiting: WaiterItemView[]
   learnedItems: LearnedWeightItemView[]
-  learnedRows: TableRow[]
   learnedCount: number
   telemetryMode: 'shadow' | 'berth'
   telemetryItems: KeyValueItem[]
@@ -129,7 +163,7 @@ export function sourceBadgeLabel(source: string | undefined): string {
     case 'class':
       return 'class'
     default:
-      return source || 'default'
+      return sanitizeLabel(source, 32) || 'default'
   }
 }
 
@@ -139,46 +173,57 @@ function parseTimestampMs(iso: string | undefined, fallbackMs: number): number {
   return Number.isFinite(parsed) ? parsed : fallbackMs
 }
 
-function mapRunning(r: HolderView, nowMs: number): RunningItemView {
-  const startedAtMs = parseTimestampMs(r.since, nowMs - Math.max(0, r.elapsedSec) * 1000)
+function parseOptionalTimestampMs(iso: string | undefined): number | null {
+  if (!iso) return null
+  const parsed = Date.parse(iso)
+  return Number.isFinite(parsed) ? parsed : null
+}
+
+function mapRunning(r: HolderView, index: number, nowMs: number): RunningItemView {
+  const elapsedSec = Number.isFinite(r.elapsedSec) ? Math.max(0, r.elapsedSec) : 0
+  const startedAtMs = parseTimestampMs(r.since, nowMs - elapsedSec * 1000)
   let etaLabel: string | null = null
   if (r.avgDurationMs && r.avgDurationMs > 0) {
-    const remainingSec = Math.max(0, Math.round(r.avgDurationMs / 1000 - r.elapsedSec))
+    const remainingSec = Math.max(0, Math.round(r.avgDurationMs / 1000 - elapsedSec))
     etaLabel = remainingSec > 0 ? `~${formatDurationShort(remainingSec)} left` : 'finishing'
   }
   return {
+    key: safeItemKey('run', index, r.id ?? r.label),
     id: r.id,
-    label: r.label,
-    source: r.source || 'cli',
+    label: sanitizeLabel(r.label) || 'command',
+    source: sanitizeLabel(r.source, 48) || 'cli',
     liveGB: r.currentMB && r.currentMB > 0 ? formatGB(r.currentMB) : null,
     estimateGB: formatGB(r.estimateMB),
     estimateSource: sourceBadgeLabel(r.estimateSource),
     startedAtMs,
     etaLabel,
-    inheritedFrom: r.inheritedFrom || null
+    inheritedFrom: r.inheritedFrom ? sanitizeLabel(r.inheritedFrom, 80) : null
   }
 }
 
-function mapLease(l: LeaseView): LeaseItemView {
+function mapLease(l: LeaseView, index: number): LeaseItemView {
   return {
+    key: safeItemKey('lease', index, l.id ?? l.label),
     id: l.id,
-    label: l.label,
+    label: sanitizeLabel(l.label, 200) || 'stack',
+    rawLabel: l.label,
     weightGB: formatGB(l.weightMB),
-    sessionId: l.sessionId || null,
+    sessionId: l.sessionId ? sanitizeLabel(l.sessionId, 80) : null,
     expiresInLabel: formatDurationShort(l.expiresInSec),
     heldLabel: formatDurationShort(l.heldSec),
     shadow: Boolean(l.shadow)
   }
 }
 
-function mapWaiter(w: WaiterSnapshot, nowMs: number): WaiterItemView {
+function mapWaiter(w: WaiterSnapshot, index: number, nowMs: number): WaiterItemView {
   return {
+    key: safeItemKey('wait', index, `${w.position}-${w.label}`),
     position: w.position,
-    label: w.label,
+    label: sanitizeLabel(w.label) || 'command',
     priority: w.priority,
     priorityTone: w.priority === 'interactive' ? 'accent' : 'neutral',
     estimateGB: formatGB(w.estimateMB),
-    reason: w.reason,
+    reason: sanitizeLabel(w.reason, 240),
     queuedAtMs: parseTimestampMs(w.queuedAt, nowMs),
     etaLabel: w.etaSec && w.etaSec > 0 ? `~${formatDurationShort(w.etaSec)}` : null
   }
@@ -210,38 +255,27 @@ export function sortLearnedStats(
 
 export function buildLearnedItems(
   items: readonly LearnedKeyStat[],
-  sort?: { column: string; direction: 'asc' | 'desc' }
+  sort?: LearnedSort
 ): LearnedWeightItemView[] {
   const ordered = sort ? sortLearnedStats(items, sort.column, sort.direction) : items
-  return ordered.map((item) => {
+  return ordered.slice(0, MAX_LEARNED_ITEMS).map((item, idx) => {
     const source = sourceBadgeLabel(item.estimateSource)
+    const avgDurationLabel =
+      item.avgDurationMs && item.avgDurationMs > 0
+        ? formatDurationShort(Math.round(item.avgDurationMs / 1000))
+        : null
     return {
-      key: item.key,
-      command: item.display || item.label,
+      key: safeItemKey('weight', idx, item.key || item.display || item.label),
+      command: sanitizeLabel(item.display || item.label) || 'command',
       estimateGB: formatGB(item.estimateMB),
       lastPeakGB: formatGB(item.lastPeakMB),
-      samples: item.sampleCount,
+      samples: Number.isFinite(item.sampleCount) ? Math.max(0, Math.trunc(item.sampleCount)) : 0,
       source,
-      sourceTone: source === 'P90' ? 'success' : source === 'explicit' ? 'accent' : 'neutral'
+      sourceTone: source === 'P90' ? 'success' : source === 'explicit' ? 'accent' : 'neutral',
+      avgDurationLabel,
+      lastSeenMs: parseOptionalTimestampMs(item.lastSeen)
     }
   })
-}
-
-export function buildLearnedRows(
-  items: readonly LearnedKeyStat[],
-  sort?: { column: string; direction: 'asc' | 'desc' }
-): TableRow[] {
-  const ordered = sort ? sortLearnedStats(items, sort.column, sort.direction) : items
-  return ordered.map((item) => ({
-    key: item.key,
-    cells: {
-      command: item.display || item.label,
-      estimate: `${formatGB(item.estimateMB)} GB`,
-      samples: item.sampleCount,
-      lastPeak: `${formatGB(item.lastPeakMB)} GB`,
-      source: sourceBadgeLabel(item.estimateSource)
-    }
-  }))
 }
 
 function buildIntegrations(state: BerthViewState): AgentIntegrationView[] {
@@ -271,8 +305,8 @@ function buildIntegrations(state: BerthViewState): AgentIntegrationView[] {
       name,
       status: check.status,
       installed: Boolean(check.installed),
-      summary: check.summary,
-      path: check.path ?? null
+      summary: sanitizeLabel(check.summary, 200),
+      path: check.path ? sanitizeLabel(check.path, 200) : null
     }
   })
 
@@ -283,8 +317,8 @@ function buildIntegrations(state: BerthViewState): AgentIntegrationView[] {
       name: 'Agent Skills',
       status: skillsCheck.status,
       installed: Boolean(skillsCheck.installed),
-      summary: skillsCheck.summary,
-      path: skillsCheck.path ?? null
+      summary: sanitizeLabel(skillsCheck.summary, 200),
+      path: skillsCheck.path ? sanitizeLabel(skillsCheck.path, 200) : null
     })
   }
 
@@ -337,16 +371,17 @@ function buildTelemetrySection(state: BerthViewState, nowMs: number): {
               : entry.berthWouldAdmit
                 ? 'success'
                 : 'accent'
+        const rawDetail = entry.berthWaitReason
+          ? `${sourceBadgeLabel(entry.berthEstimateSource)} · ${entry.berthWaitReason}`
+          : `${sourceBadgeLabel(entry.berthEstimateSource)} · legacy ${formatGB(entry.heavyRunWeightMB)} GB`
         return {
-          key: `sh-${idx}-${entry.timestamp}`,
-          label: entry.label,
+          key: safeItemKey('sh', idx, entry.timestamp || entry.label),
+          label: sanitizeLabel(entry.label) || 'command',
           predictedGB: formatGB(entry.berthEstimateMB),
           actualGB: formatGB(entry.peakMB),
           outcome: entry.berthWouldAdmit ? 'would admit' : 'would wait',
           tone,
-          detail: entry.berthWaitReason
-            ? `${sourceBadgeLabel(entry.berthEstimateSource)} · ${entry.berthWaitReason}`
-            : `${sourceBadgeLabel(entry.berthEstimateSource)} · legacy ${formatGB(entry.heavyRunWeightMB)} GB`,
+          detail: sanitizeLabel(rawDetail, 180),
           timestampMs: parseTimestampMs(entry.timestamp, nowMs)
         }
       })
@@ -354,7 +389,7 @@ function buildTelemetrySection(state: BerthViewState, nowMs: number): {
       .slice(0, 10)
 
     const avgDeltaMB =
-      typeof sh.avgSavedWeightMB === 'number'
+      typeof sh.avgSavedWeightMB === 'number' && Number.isFinite(sh.avgSavedWeightMB)
         ? -sh.avgSavedWeightMB || 0
         : sh.recent.length > 0
           ? Math.round(
@@ -362,23 +397,25 @@ function buildTelemetrySection(state: BerthViewState, nowMs: number): {
                 sh.recent.length
             )
           : 0
-    const shadowCritical = sh.criticalExcursions ?? tel.criticalExcursions
+    const rawShadowCritical = sh.criticalExcursions ?? tel.criticalExcursions
+    const shadowCritical = Number.isFinite(rawShadowCritical) ? rawShadowCritical : 0
+    const shadowCoverage = Number.isFinite(sh.coveragePct) ? sh.coveragePct : 0
 
     return {
       mode: 'shadow',
       items: [
         { label: 'Mode', value: 'Shadow (counterfactual)', tone: 'accent' },
-        { label: 'Shadow runs', value: sh.totalRuns },
+        { label: 'Shadow runs', value: Number.isFinite(sh.totalRuns) ? sh.totalRuns : 0 },
         {
           label: 'P90 coverage (≤110%)',
-          value: `${sh.coveragePct.toFixed(1)}%`,
-          tone: sh.coveragePct >= 90 ? 'success' : 'warning'
+          value: `${shadowCoverage.toFixed(1)}%`,
+          tone: shadowCoverage >= 90 ? 'success' : 'warning'
         },
         {
           label: 'Avg weight delta vs static',
           value: `${avgDeltaMB >= 0 ? '+' : ''}${avgDeltaMB} MB`
         },
-        { label: 'Counterfactual waits', value: sh.wouldWaitCount },
+        { label: 'Counterfactual waits', value: Number.isFinite(sh.wouldWaitCount) ? sh.wouldWaitCount : 0 },
         {
           label: 'Critical pressure events',
           value: shadowCritical,
@@ -399,11 +436,11 @@ function buildTelemetrySection(state: BerthViewState, nowMs: number): {
             ? 'warning'
             : 'success'
       return {
-        key: `tel-${idx}-${entry.timestamp}`,
-        label: entry.label,
+        key: safeItemKey('tel', idx, entry.timestamp || entry.label),
+        label: sanitizeLabel(entry.label) || 'command',
         predictedGB: formatGB(entry.estimateMB),
         actualGB: formatGB(entry.peakMB),
-        outcome: entry.outcome,
+        outcome: sanitizeLabel(entry.outcome, 48) || 'ok',
         tone,
         detail: `${sourceBadgeLabel(entry.estimateSource)} · wait ${formatDurationShort(entry.waitMs / 1000)}`,
         timestampMs: parseTimestampMs(entry.timestamp, nowMs)
@@ -412,22 +449,26 @@ function buildTelemetrySection(state: BerthViewState, nowMs: number): {
     .sort((a, b) => b.timestampMs - a.timestampMs)
     .slice(0, 10)
 
+  const telCoverage = Number.isFinite(tel.coveragePct) ? tel.coveragePct : 0
+  const telCritical = Number.isFinite(tel.criticalExcursions) ? tel.criticalExcursions : 0
+  const avgErrorMB = Number.isFinite(tel.avgErrorMB) ? tel.avgErrorMB : 0
+
   return {
     mode: 'berth',
     items: [
-      { label: 'Mode', value: `Berth (${stats.policy})`, tone: 'success' },
+      { label: 'Mode', value: `Berth (${sanitizeLabel(stats.policy, 48) || 'learned'})`, tone: 'success' },
       { label: 'Total runs', value: `${tel.totalRuns} (${tel.learnedRuns} P90 / ${tel.staticRuns} static)` },
       {
         label: 'P90 coverage (≤110%)',
-        value: tel.totalRuns > 0 ? `${tel.coveragePct.toFixed(1)}%` : '—',
-        tone: tel.totalRuns === 0 ? 'neutral' : tel.coveragePct >= 90 ? 'success' : 'warning'
+        value: tel.totalRuns > 0 ? `${telCoverage.toFixed(1)}%` : '—',
+        tone: tel.totalRuns === 0 ? 'neutral' : telCoverage >= 90 ? 'success' : 'warning'
       },
-      { label: 'Avg abs error', value: `${tel.avgErrorMB} MB` },
+      { label: 'Avg abs error', value: `${avgErrorMB} MB` },
       { label: 'Total wait time', value: formatDurationShort(tel.totalWaitMs / 1000) },
       {
         label: 'Critical pressure events',
-        value: tel.criticalExcursions,
-        tone: tel.criticalExcursions > 0 ? 'danger' : 'success'
+        value: telCritical,
+        tone: telCritical > 0 ? 'danger' : 'success'
       }
     ],
     recent
@@ -436,14 +477,15 @@ function buildTelemetrySection(state: BerthViewState, nowMs: number): {
 
 export function buildPanelViewModel(
   state: BerthViewState,
-  sort?: { column: string; direction: 'asc' | 'desc' }
+  sort: LearnedSort = { column: 'samples', direction: 'desc' }
 ): PanelViewModel {
-  const nowMs = state.lastUpdatedAt ?? Date.now()
+  const nowMs = state.lastUpdatedAt && Number.isFinite(state.lastUpdatedAt) ? state.lastUpdatedAt : Date.now()
   const st = state.status
-  const budgetMB = st?.budgetMB ?? 0
-  const heldMB = st?.heldMB ?? 0
-  const budgetPct = budgetMB > 0 ? Math.min(100, Math.round((heldMB / budgetMB) * 100)) : 0
-  const freePct = st ? Math.max(0, Math.min(100, Math.round(st.memory.freePct))) : 0
+  const budgetMB = st && Number.isFinite(st.budgetMB) ? st.budgetMB : 0
+  const heldMB = st && Number.isFinite(st.heldMB) ? st.heldMB : 0
+  const budgetPct = budgetMB > 0 ? Math.max(0, Math.min(100, Math.round((heldMB / budgetMB) * 100))) : 0
+  const rawFreePct = st && Number.isFinite(st.memory.freePct) ? st.memory.freePct : 0
+  const freePct = st ? Math.max(0, Math.min(100, Math.round(rawFreePct))) : 0
   const ramUsedPct = st ? 100 - freePct : 0
   const cpu = extractCpuMetrics(st)
   const cpuOverLimit = cpu.cpuPct !== null && cpu.maxCpuPct !== null && cpu.maxCpuPct > 0 && cpu.cpuPct > cpu.maxCpuPct
@@ -464,7 +506,13 @@ export function buildPanelViewModel(
   }
 
   const integrations = buildIntegrations(state)
-  const doctorWarnings = (state.doctor?.checks ?? []).filter((c) => c.status !== 'ok')
+  const doctorWarnings = (state.doctor?.checks ?? [])
+    .filter((c) => c.status !== 'ok')
+    .map((c) => ({
+      ...c,
+      id: sanitizeLabel(c.id, 80) || 'check',
+      summary: sanitizeLabel(c.summary, 300)
+    }))
   const telemetry = buildTelemetrySection(state, nowMs)
   const learned = state.stats?.learned ?? []
 
@@ -481,13 +529,12 @@ export function buildPanelViewModel(
     cpuSummary,
     cpuTone,
     cpuOverLimit,
-    swapSummary: st?.swap || null,
-    policyLabel: st ? `${st.policy} · ${st.mode}` : state.stats?.policy || 'learned',
-    running: (st?.running ?? []).map((r) => mapRunning(r, nowMs)),
-    leases: (st?.leases ?? []).map(mapLease),
-    waiting: (st?.waiting ?? []).map((w) => mapWaiter(w, nowMs)),
+    swapSummary: st?.swap ? sanitizeLabel(st.swap, 200) : null,
+    policyLabel: sanitizeLabel(st ? `${st.policy} · ${st.mode}` : state.stats?.policy || 'learned', 120),
+    running: (st?.running ?? []).map((r, idx) => mapRunning(r, idx, nowMs)),
+    leases: (st?.leases ?? []).map((l, idx) => mapLease(l, idx)),
+    waiting: (st?.waiting ?? []).map((w, idx) => mapWaiter(w, idx, nowMs)),
     learnedItems: buildLearnedItems(learned, sort),
-    learnedRows: buildLearnedRows(learned, sort),
     learnedCount: learned.length,
     telemetryMode: telemetry.mode,
     telemetryItems: telemetry.items,

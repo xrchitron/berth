@@ -10,7 +10,6 @@ import * as panelModule from './panel'
 let panel: TestPanel | undefined
 
 afterEach(() => {
-  panelModule.setComponentAvailabilityForTest(null)
   panel?.unmount()
   panel = undefined
 })
@@ -53,7 +52,7 @@ describe('BerthPanel', () => {
     assert.deepEqual(panel.refusals, [])
   })
 
-  test('navigates to Weights tab, sorts table, and resets learned samples with confirmation', async () => {
+  test('renders learned weights as List and ListItem on Weights tab and resets samples with confirmation', async () => {
     const busy = makeBusyQueueState()
     let resetCalled = false
     const afterReset = {
@@ -75,10 +74,15 @@ describe('BerthPanel', () => {
     panel = await mount(panelModule, { host, persisted: { plugin: { activeTab: 'live' } } })
     await panel.select({ label: 'Berth sections' }, 'weights')
 
-    assert.equal(panel.rowsOf({ label: 'Learned command weights' }).length, 4)
-
-    await panel.sort({ label: 'Learned command weights' }, 'command')
-    assert.equal(panel.rowsOf({ label: 'Learned command weights' })[0], 'git:/repos/acme-api/.git\n.\nintegration-suite')
+    assert.equal(panel.find({ type: 'Table' }), null)
+    assert.equal(panel.find({ text: /is not available in this version of Orca/ }), null)
+    assert.ok(panel.find({ type: 'List', label: 'Learned Command Weights' }))
+    assert.equal(panel.findAll({ type: 'ListItem' }).length, 4)
+    assert.ok(panel.find({ type: 'ListItem', label: 'acme-api · npx jest' }))
+    assert.ok(panel.find({ type: 'ListItem', label: 'acme-web · pnpm build' }))
+    assert.ok(panel.find({ text: /est 3\.2 GB · peak 2\.8 GB · 7 samples/ }))
+    assert.ok(panel.find({ text: 'P90' }))
+    assert.ok(panel.find({ text: 'class' }))
 
     await panel.press({ role: 'button', text: 'Reset Samples' })
     assert.equal(resetCalled, false)
@@ -86,15 +90,93 @@ describe('BerthPanel', () => {
 
     await panel.press({ role: 'button', text: 'Confirm Reset' })
     assert.equal(resetCalled, true)
-    assert.ok(panel.find({ text: /No learned weights yet/ }))
+    assert.ok(panel.find({ type: 'EmptyState', label: 'No learned weights yet' }))
+    assert.equal(panel.find({ type: 'List', label: 'Learned Command Weights' }), null)
+    assert.equal(panel.find({ role: 'button', text: 'Reset Samples' })?.disabled, true)
     assert.deepEqual(panel.errors, [])
+    assert.deepEqual(panel.warnings, [])
     assert.deepEqual(panel.refusals, [])
   })
 
-  test('falls back from Table to List on Weights tab when ui.has("Table") is false', async () => {
+  test('renders EmptyState on Weights tab when no learned weights exist', async () => {
     const busy = makeBusyQueueState()
-    panelModule.setComponentAvailabilityForTest((name) => name !== 'Table')
+    const emptyWeights = {
+      ...busy,
+      stats: { ...busy.stats!, learned: [] }
+    }
 
+    const host = mockHost({
+      capabilities: ['settings:own'],
+      requests: {
+        'berth.view.get': () => emptyWeights
+      }
+    })
+
+    panel = await mount(panelModule, { host, persisted: { plugin: { activeTab: 'weights' } } })
+
+    assert.equal(panel.find({ type: 'Table' }), null)
+    assert.equal(panel.find({ type: 'List', label: 'Learned Command Weights' }), null)
+    assert.ok(panel.find({ type: 'EmptyState', label: 'No learned weights yet' }))
+    assert.equal(panel.find({ role: 'button', text: 'Reset Samples' })?.disabled, true)
+    assert.deepEqual(panel.errors, [])
+    assert.deepEqual(panel.warnings, [])
+    assert.deepEqual(panel.refusals, [])
+  })
+
+  test('renders multi-kilobyte multi-line command weights without Orca prop or key limit warnings', async () => {
+    const busy = makeBusyQueueState()
+    const sharedPrefix = `sh -c set -e\n${'echo step && CGO_ENABLED=0 go test ./... && '.repeat(45)}`
+    const oversizedWeights = {
+      ...busy,
+      stats: {
+        ...busy.stats!,
+        learned: [
+          {
+            key: `dir:/repos/acme-monorepo\n${sharedPrefix}--suite alpha`,
+            display: `acme-monorepo · ${sharedPrefix}--suite alpha`,
+            label: `${sharedPrefix}--suite alpha`,
+            sampleCount: 6,
+            estimateMB: 2560,
+            estimateSource: 'learned-p90',
+            lastPeakMB: 2150,
+            avgDurationMs: 42000,
+            lastSeen: new Date().toISOString()
+          },
+          {
+            key: `dir:/repos/acme-monorepo\n${sharedPrefix}--suite beta`,
+            display: `acme-monorepo · ${sharedPrefix}--suite beta`,
+            label: `${sharedPrefix}--suite beta`,
+            sampleCount: 4,
+            estimateMB: 1843,
+            estimateSource: 'learned-p90',
+            lastPeakMB: 1620,
+            avgDurationMs: 31000,
+            lastSeen: new Date().toISOString()
+          }
+        ]
+      }
+    }
+
+    const host = mockHost({
+      capabilities: ['settings:own'],
+      requests: {
+        'berth.view.get': () => oversizedWeights
+      }
+    })
+
+    panel = await mount(panelModule, { host, persisted: { plugin: { activeTab: 'weights' } } })
+
+    assert.equal(panel.find({ type: 'Unsupported' }), null)
+    assert.equal(panel.find({ text: /is not available in this version of Orca/ }), null)
+    assert.ok(panel.find({ type: 'List', label: 'Learned Command Weights' }))
+    assert.equal(panel.findAll({ type: 'ListItem' }).length, 2)
+    assert.deepEqual(panel.errors, [])
+    assert.deepEqual(panel.warnings, [])
+    assert.deepEqual(panel.refusals, [])
+  })
+
+  test('renders all four tabs without any unsupported component placeholders or warnings', async () => {
+    const busy = makeBusyQueueState()
     const host = mockHost({
       capabilities: ['settings:own'],
       requests: {
@@ -102,16 +184,19 @@ describe('BerthPanel', () => {
       }
     })
 
-    panel = await mount(panelModule, { host, persisted: { plugin: { activeTab: 'weights' } } })
+    panel = await mount(panelModule, { host, persisted: { plugin: { activeTab: 'live' } } })
 
-    assert.equal(panel.find({ type: 'Table' }), null)
-    assert.ok(panel.find({ type: 'List', label: 'Learned command weights' }))
-    assert.ok(panel.find({ text: /acme-web · pnpm build/ }))
-    assert.ok(panel.find({ text: /est 3\.2 GB · peak 2\.8 GB · 7 samples/ }))
-    assert.ok(panel.find({ text: 'P90' }))
-    assert.deepEqual(panel.errors, [])
-    assert.deepEqual(panel.warnings, [])
-    assert.deepEqual(panel.refusals, [])
+    for (const tab of ['live', 'weights', 'telemetry', 'setup'] as const) {
+      await panel.select({ label: 'Berth sections' }, tab)
+      assert.equal(panel.find({ type: 'Unsupported' }), null, `unexpected Unsupported stub on tab ${tab}`)
+      assert.equal(
+        panel.find({ text: /is not available in this version of Orca/ }),
+        null,
+        `unexpected unsupported message on tab ${tab}`
+      )
+      assert.deepEqual(panel.errors, [], `unexpected errors on tab ${tab}`)
+      assert.deepEqual(panel.warnings, [], `unexpected warnings on tab ${tab}`)
+    }
   })
 
   test('displays Shadow Mode counterfactual metrics and recent comparisons on Telemetry tab', async () => {
@@ -196,6 +281,10 @@ describe('BerthPanel', () => {
     await panel.settled()
 
     assert.ok(panel.find({ text: /#1 acme-web: production build/ }))
+
+    await panel.post('berth.tab', { tab: 'weights' })
+    await panel.settled()
+    assert.ok(panel.find({ type: 'List', label: 'Learned Command Weights' }))
     assert.deepEqual(panel.errors, [])
     assert.deepEqual(panel.refusals, [])
   })

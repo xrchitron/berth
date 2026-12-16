@@ -6,7 +6,7 @@ import {
   makeShadowEvaluationState
 } from './fixtures'
 import { compareVersions, deriveStatusBar, formatDurationShort, formatGB } from './status'
-import { buildPanelViewModel, sortLearnedStats } from './view'
+import { buildLearnedItems, buildPanelViewModel, sanitizeLabel, sortLearnedStats } from './view'
 
 describe('status formatting & statusBar derivation', () => {
   test('formats megabytes to one-decimal gigabytes', () => {
@@ -93,7 +93,7 @@ describe('status formatting & statusBar derivation', () => {
 })
 
 describe('buildPanelViewModel', () => {
-  test('maps busy queue, leases, running jobs, and learned table rows', () => {
+  test('maps busy queue, leases, running jobs, and learned weight items', () => {
     const vm = buildPanelViewModel(makeBusyQueueState())
     assert.equal(vm.pressureTone, 'success')
     assert.equal(vm.budgetPct, 74)
@@ -108,7 +108,10 @@ describe('buildPanelViewModel', () => {
     assert.equal(vm.leases[0].label, 'local-compose-stack')
     assert.equal(vm.waiting.length, 2)
     assert.equal(vm.waiting[0].priorityTone, 'accent')
-    assert.equal(vm.learnedRows.length, 4)
+    assert.equal(vm.learnedItems.length, 4)
+    assert.equal(vm.learnedItems[0].command, 'acme-api · npx jest')
+    assert.equal(vm.learnedItems[0].source, 'P90')
+    assert.equal(vm.learnedItems[3].source, 'class')
   })
 
   test('sorts learned weights by estimate ascending and descending', () => {
@@ -210,5 +213,47 @@ describe('buildPanelViewModel', () => {
     assert.equal(hotVm.cpuPct, 95)
     assert.equal(hotVm.cpuOverLimit, true)
     assert.equal(hotVm.cpuTone, 'danger')
+  })
+
+  test('normalizes multi-line command labels, preserves surrogate pairs, and generates unique bounded keys', () => {
+    const emojiBoundary = `${'a'.repeat(18)}🚀extra`
+    const truncated = sanitizeLabel(emojiBoundary, 20)
+    assert.equal(truncated, `${'a'.repeat(18)}…`)
+
+    const longA = `sh -c\n  ${'go test ./... && '.repeat(120)}echo alpha`
+    const longB = `sh -c\n  ${'go test ./... && '.repeat(120)}echo beta`
+    const items = buildLearnedItems(
+      [
+        {
+          key: `dir:/repos/acme\n${longA}`,
+          display: `acme · ${longA}`,
+          label: longA,
+          sampleCount: 3,
+          estimateMB: 1536,
+          estimateSource: 'learned-p90',
+          lastPeakMB: 1280,
+          avgDurationMs: 25000
+        },
+        {
+          key: `dir:/repos/acme\n${longB}`,
+          display: `acme · ${longB}`,
+          label: longB,
+          sampleCount: 9,
+          estimateMB: 2048,
+          estimateSource: 'learned-p90',
+          lastPeakMB: 1792,
+          avgDurationMs: 41000
+        }
+      ],
+      { column: 'samples', direction: 'desc' }
+    )
+
+    assert.equal(items.length, 2)
+    assert.equal(items[0].samples, 9)
+    assert.equal(items[0].avgDurationLabel, '41s')
+    assert.notEqual(items[0].key, items[1].key)
+    assert.ok(items[0].key.length < 200)
+    assert.ok(items[0].command.length <= 300)
+    assert.ok(!items[0].command.includes('\n'))
   })
 })
