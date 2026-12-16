@@ -32,7 +32,9 @@ jobs:
           go-version-file: go.mod
 
       - name: Run unit tests before release
-        run: CGO_ENABLED=0 go test -race ./...
+        run: |
+          CGO_ENABLED=0 go test -count=1 ./...
+          CGO_ENABLED=1 go test -race -count=1 ./...
 
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v6
