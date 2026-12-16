@@ -6,6 +6,9 @@ declare const process: {
   readonly platform: string
   readonly arch: string
   readonly pid: number
+  cwd(): string
+  kill(pid: number, signal?: string | number): boolean
+  on(event: 'exit', listener: () => void): void
 }
 
 interface Buffer extends Uint8Array {
@@ -20,6 +23,7 @@ declare const Buffer: {
 
 declare module 'node:child_process' {
   export interface ExecFileOptions {
+    cwd?: string
     timeout?: number
     maxBuffer?: number
     env?: Record<string, string | undefined>
@@ -60,6 +64,7 @@ declare module 'node:fs' {
     readonly X_OK: number
   }
   export function accessSync(path: string, mode?: number): void
+  export function rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void
 }
 
 declare module 'node:fs/promises' {
@@ -85,4 +90,5 @@ declare module 'node:path' {
   export const delimiter: string
   export function dirname(p: string): string
   export function join(...paths: string[]): string
+  export function resolve(...paths: string[]): string
 }
