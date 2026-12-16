@@ -529,3 +529,42 @@ func TestOfflineObserveRemainsFailOpenWhenFallbackLockHeld(t *testing.T) {
 		t.Fatalf("Observe took %v while fallback.lock held, want bounded fail-open < 2s", elapsed)
 	}
 }
+
+func TestFallbackLockTimeoutCompletesAllCallersWhenHoldersMakeProgress(t *testing.T) {
+	home := t.TempDir()
+	const callers = 8
+	const idleTimeout = 150 * time.Millisecond
+	const perHolderWork = 50 * time.Millisecond // 8 * 50ms = 400ms > 150ms idleTimeout
+
+	barrier := make(chan struct{})
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	completed := 0
+	var errs []error
+
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-barrier
+			err := withFallbackLockTimeout(home, idleTimeout, func() error {
+				time.Sleep(perHolderWork)
+				mu.Lock()
+				completed++
+				mu.Unlock()
+				return nil
+			})
+			if err != nil {
+				mu.Lock()
+				errs = append(errs, err)
+				mu.Unlock()
+			}
+		}()
+	}
+	close(barrier)
+	wg.Wait()
+
+	if len(errs) > 0 || completed != callers {
+		t.Fatalf("completed = %d/%d, errs = %v; want all %d callers to succeed while lock makes progress", completed, callers, errs, callers)
+	}
+}

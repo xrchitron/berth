@@ -23,7 +23,7 @@ import (
 
 const (
 	observeDaemonTimeout       = 200 * time.Millisecond
-	observeFallbackLockTimeout = 300 * time.Millisecond
+	observeFallbackLockTimeout = 600 * time.Millisecond
 )
 
 // ObserveOptions configures a non-blocking Shadow Mode `berth observe` run.

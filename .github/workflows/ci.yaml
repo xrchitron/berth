@@ -26,7 +26,12 @@ jobs:
       - name: Go test (zero-CGO)
         run: CGO_ENABLED=0 go test -count=1 ./...
       - name: Go test (race)
-        run: CGO_ENABLED=1 go test -race -count=1 ./...
+        run: |
+          if [ "$(uname -s)" = "Darwin" ]; then
+            CGO_ENABLED=0 go test -race -count=1 ./...
+          else
+            CGO_ENABLED=1 go test -race -count=1 ./...
+          fi
 
   cross-build:
     name: Cross-Compile Binaries

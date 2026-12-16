@@ -3,9 +3,11 @@
 package platform
 
 import (
+	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -70,4 +72,30 @@ func (l *FileLock) Close() error {
 	err := l.file.Close()
 	l.file = nil
 	return err
+}
+
+// ReadProgress reads the 8-byte monotonic progress token from offset 0.
+func (l *FileLock) ReadProgress() uint64 {
+	if l == nil || l.file == nil {
+		return 0
+	}
+	var buf [8]byte
+	if _, err := l.file.ReadAt(buf[:], 0); err != nil {
+		return 0
+	}
+	return binary.LittleEndian.Uint64(buf[:])
+}
+
+// TouchProgress advances the 8-byte monotonic progress token while holding LOCK_EX.
+func (l *FileLock) TouchProgress() {
+	if l == nil || l.file == nil {
+		return
+	}
+	next := l.ReadProgress() + 1
+	if now := uint64(time.Now().UnixNano()); now > next {
+		next = now
+	}
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], next)
+	_, _ = l.file.WriteAt(buf[:], 0)
 }

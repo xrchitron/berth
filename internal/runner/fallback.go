@@ -35,6 +35,8 @@ func withFallbackLock(home string, fn func() error) error {
 	if err := fl.Lock(); err != nil {
 		return err
 	}
+	fl.TouchProgress()
+	defer fl.TouchProgress()
 	return fn()
 }
 
@@ -45,20 +47,34 @@ func withFallbackLockTimeout(home string, timeout time.Duration, fn func() error
 	}
 	defer fl.Close()
 
-	deadline := time.Now().Add(timeout)
+	now := time.Now()
+	idleDeadline := now.Add(timeout)
+	hardDeadline := now.Add(max(10*timeout, 5*time.Second))
+	lastProgress := fl.ReadProgress()
+
 	for {
 		locked, err := fl.TryLock()
 		if err != nil {
 			return err
 		}
 		if locked {
+			fl.TouchProgress()
+			defer fl.TouchProgress()
 			return fn()
 		}
-		if !time.Now().Before(deadline) {
+		if cur := fl.ReadProgress(); cur != lastProgress {
+			lastProgress = cur
+			nextIdle := time.Now().Add(timeout)
+			if hardDeadline.Before(nextIdle) {
+				nextIdle = hardDeadline
+			}
+			idleDeadline = nextIdle
+		}
+		if !time.Now().Before(idleDeadline) {
 			return errors.New("fallback lock timeout")
 		}
 		sleep := 5 * time.Millisecond
-		if rem := time.Until(deadline); rem < sleep {
+		if rem := time.Until(idleDeadline); rem < sleep {
 			sleep = rem
 		}
 		if sleep > 0 {

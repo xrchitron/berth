@@ -28,5 +28,7 @@ func (*FileLock) TryLock() (bool, error)     { return false, ErrUnsupportedOS }
 func (*FileLock) Lock() error                { return ErrUnsupportedOS }
 func (*FileLock) Unlock() error              { return ErrUnsupportedOS }
 func (*FileLock) Close() error               { return ErrUnsupportedOS }
+func (*FileLock) ReadProgress() uint64       { return 0 }
+func (*FileLock) TouchProgress()             {}
 
 func lookupProcessInfo(int) (int, string, string, bool) { return 0, "", "", false }
