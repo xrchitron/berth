@@ -1,0 +1,191 @@
+package com.github.xrchitron.berth
+
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+
+class BerthJsonParserTest {
+
+    @Test
+    fun `parses berth status JSON with running jobs, leases, waiting queue, and escaped strings`() {
+        val raw = """
+            {
+              "daemonVersion": "0.1.0",
+              "daemonPid": 4242,
+              "mode": "daemon",
+              "policy": "learned",
+              "budgetMB": 4403,
+              "heldMB": 2150,
+              "remainingMB": 2253,
+              "minFreePct": 25,
+              "settleSec": 30,
+              "memory": {
+                "freePct": 44,
+                "pressure": "normal",
+                "totalBytes": 17179869184,
+                "freeSource": "memory_pressure",
+                "pressureSource": "sysctl"
+              },
+              "swap": "total = 1024M",
+              "running": [
+                {
+                  "id": 1,
+                  "label": "repo \"core\" \u00b7 go test",
+                  "source": "hook-claude",
+                  "estimateMB": 2150,
+                  "currentMB": 1024,
+                  "estimateSource": "learned-p90",
+                  "pid": 9001,
+                  "since": "2026-01-01T00:00:00Z",
+                  "elapsedSec": 45
+                }
+              ],
+              "leases": [
+                {
+                  "id": 2,
+                  "label": "dev-stack",
+                  "weightMB": 1024,
+                  "sessionId": "sess-1",
+                  "since": "2026-01-01T00:00:00Z",
+                  "expiresAt": "2026-01-01T00:30:00Z",
+                  "heldSec": 60,
+                  "expiresInSec": 1740,
+                  "shadow": false
+                }
+              ],
+              "waiting": [
+                {
+                  "position": 1,
+                  "label": "npm test",
+                  "priority": "interactive",
+                  "estimateMB": 1536,
+                  "queuedAt": "2026-01-01T00:00:10Z",
+                  "reason": "budget full",
+                  "etaSec": 30
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val status = BerthJsonParser.parseStatusResponse(raw)
+        assertNotNull(status)
+        status!!
+        assertEquals("0.1.0", status.daemonVersion)
+        assertEquals(4403, status.budgetMB)
+        assertEquals(44, status.memory.freePct)
+        assertEquals(17179869184L, status.memory.totalBytes)
+        assertEquals(1, status.running.size)
+        assertEquals("repo \"core\" \u00b7 go test", status.running[0].label)
+        assertEquals(1, status.leases.size)
+        assertEquals("dev-stack", status.leases[0].label)
+        assertEquals(1, status.waiting.size)
+        assertEquals("budget full", status.waiting[0].reason)
+    }
+
+    @Test
+    fun `treats null status arrays as empty lists and rejects malformed JSON`() {
+        val raw = """
+            {
+              "daemonVersion": "0.1.0",
+              "mode": "fallback",
+              "policy": "learned",
+              "budgetMB": 4096,
+              "heldMB": 0,
+              "remainingMB": 4096,
+              "minFreePct": 25,
+              "settleSec": 30,
+              "memory": { "freePct": 50, "pressure": "normal", "totalBytes": 8589934592, "freeSource": "vm_stat", "pressureSource": "sysctl" },
+              "running": null,
+              "leases": null,
+              "waiting": null
+            }
+        """.trimIndent()
+
+        val status = BerthJsonParser.parseStatusResponse(raw)
+        assertNotNull(status)
+        assertTrue(status!!.running.isEmpty())
+        assertTrue(status.leases.isEmpty())
+        assertTrue(status.waiting.isEmpty())
+
+        assertNull(BerthJsonParser.parseStatusResponse("not-json"))
+        assertNull(BerthJsonParser.parseStatusResponse("{}"))
+    }
+
+    @Test
+    fun `parses stats, doctor, setup, and version JSON payloads`() {
+        val statsRaw = """
+            {
+              "policy": "learned",
+              "minSamples": 3,
+              "p90SafetyMargin": 1.1,
+              "learned": [
+                {
+                  "key": "k1",
+                  "display": "berth · go test",
+                  "label": "go test",
+                  "sampleCount": 5,
+                  "estimateMB": 1024,
+                  "estimateSource": "learned-p90",
+                  "lastPeakMB": 920
+                }
+              ],
+              "telemetry": {
+                "totalRuns": 5,
+                "learnedRuns": 4,
+                "staticRuns": 1,
+                "coveragePct": 96.5,
+                "avgErrorMB": 35,
+                "totalWaitMs": 4000,
+                "criticalExcursions": 0,
+                "recent": []
+              },
+              "shadow": {
+                "totalRuns": 0,
+                "coveragePct": 0,
+                "wouldWaitCount": 0,
+                "recent": []
+              }
+            }
+        """.trimIndent()
+        val stats = BerthJsonParser.parseStatsResponse(statsRaw)
+        assertNotNull(stats)
+        assertEquals(1, stats!!.learned.size)
+        assertEquals(96.5, stats.telemetry.coveragePct, 0.01)
+
+        val doctorRaw = """
+            {
+              "ok": true,
+              "version": "0.1.0",
+              "os": "darwin",
+              "arch": "arm64",
+              "berthHome": "/tmp/berth",
+              "checks": [
+                { "id": "hook.claude", "status": "ok", "installed": true, "path": "/home/u/.claude/settings.json", "summary": "installed" }
+              ]
+            }
+        """.trimIndent()
+        val doctor = BerthJsonParser.parseDoctorResponse(doctorRaw)
+        assertNotNull(doctor)
+        assertEquals(true, doctor!!.checks[0].installed)
+
+        val setupRaw = """
+            {
+              "ok": true,
+              "action": "install",
+              "dryRun": false,
+              "binaryPath": "/usr/local/bin/berth",
+              "agents": [
+                { "agent": "codex", "hookInstalled": true, "skillInstalled": true, "configPath": "/home/u/.codex/hooks.json", "note": "Run /hooks" }
+              ]
+            }
+        """.trimIndent()
+        val setup = BerthJsonParser.parseSetupResponse(setupRaw)
+        assertNotNull(setup)
+        assertEquals("Run /hooks", setup!!.agents[0].note)
+
+        val ver = BerthJsonParser.parseVersionInfo("""{"version":"0.1.0","goos":"darwin","goarch":"arm64"}""")
+        assertEquals("0.1.0", ver?.version)
+    }
+}

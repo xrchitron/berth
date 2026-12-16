@@ -1,0 +1,245 @@
+import * as assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { describe, it } from 'node:test'
+import { createDefaultCliDeps, findBerthBinary } from '../src/cli'
+import { BerthController, type QuickPickItemLike, type VsCodeHostAdapter } from '../src/controller'
+import type { BerthConfig, HostToWebviewMessage, StatusBarSnapshot } from '../src/types'
+
+interface RecordedHost {
+  adapter: VsCodeHostAdapter
+  statusBars: StatusBarSnapshot[]
+  webviewMessages: HostToWebviewMessage[]
+  infos: string[]
+  warnings: string[]
+  errors: string[]
+  tuiCalls: Array<{ binaryPath: string; berthHome: string }>
+  sidebarFocused: number
+  confirmAnswer: boolean
+  pickIndex: number | null
+}
+
+function createMockHost(configOverrides: Partial<BerthConfig> = {}): RecordedHost {
+  const rec: RecordedHost = {
+    statusBars: [],
+    webviewMessages: [],
+    infos: [],
+    warnings: [],
+    errors: [],
+    tuiCalls: [],
+    sidebarFocused: 0,
+    confirmAnswer: true,
+    pickIndex: 0,
+    adapter: {
+      getConfig: () => ({
+        binaryPath: '',
+        berthHome: '',
+        pollIntervalMs: 5000,
+        ...configOverrides
+      }),
+      updateStatusBar: (snap) => {
+        rec.statusBars.push(snap)
+      },
+      postWebviewMessage: (msg) => {
+        rec.webviewMessages.push(msg)
+      },
+      focusSidebar: async () => {
+        rec.sidebarFocused++
+      },
+      openTuiTerminal: (binaryPath, berthHome) => {
+        rec.tuiCalls.push({ binaryPath, berthHome })
+      },
+      showInfo: (msg) => {
+        rec.infos.push(msg)
+      },
+      showWarning: (msg) => {
+        rec.warnings.push(msg)
+      },
+      showError: (msg) => {
+        rec.errors.push(msg)
+      },
+      confirmModal: async () => rec.confirmAnswer,
+      pickLease: async (items: readonly QuickPickItemLike[]) => {
+        if (rec.pickIndex === null) return undefined
+        return items[rec.pickIndex]
+      }
+    }
+  }
+  return rec
+}
+
+describe('BerthController with mock VS Code host', () => {
+  it('refreshes status, updates status bar, releases picked lease, and respects reset confirmation', async () => {
+    const calls: string[][] = []
+    const host = createMockHost({ binaryPath: '/fake/bin/berth', berthHome: '/tmp/fake-berth' })
+
+    const controller = new BerthController(host.adapter, {
+      platform: 'darwin',
+      arch: 'arm64',
+      env: {},
+      homedir: () => '/Users/demo',
+      now: () => 1700000000000,
+      isExecutable: (p) => p === '/fake/bin/berth',
+      disablePolling: true,
+      exec: async (_bin, args) => {
+        calls.push([...args])
+        if (args[0] === 'version') {
+          return { exitCode: 0, stdout: JSON.stringify({ version: '0.1.0' }), stderr: '' }
+        }
+        if (args[0] === 'status') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              daemonVersion: '0.1.0',
+              mode: 'daemon',
+              policy: 'learned',
+              budgetMB: 4096,
+              heldMB: 1024,
+              remainingMB: 3072,
+              minFreePct: 25,
+              settleSec: 30,
+              memory: {
+                freePct: 55,
+                pressure: 'normal',
+                totalBytes: 17179869184,
+                freeSource: 'memory_pressure',
+                pressureSource: 'sysctl'
+              },
+              running: [],
+              leases: [
+                {
+                  id: 7,
+                  label: 'dev-stack',
+                  weightMB: 1024,
+                  since: '2026-01-01T00:00:00Z',
+                  expiresAt: '2026-01-01T00:30:00Z',
+                  heldSec: 30,
+                  expiresInSec: 1770
+                }
+              ],
+              waiting: []
+            }),
+            stderr: ''
+          }
+        }
+        if (args[0] === 'stats' && args.includes('--reset')) {
+          return { exitCode: 0, stdout: '{}', stderr: '' }
+        }
+        if (args[0] === 'stats') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              policy: 'learned',
+              minSamples: 3,
+              p90SafetyMargin: 1.1,
+              learned: [],
+              telemetry: {
+                totalRuns: 0,
+                learnedRuns: 0,
+                staticRuns: 0,
+                coveragePct: 0,
+                avgErrorMB: 0,
+                totalWaitMs: 0,
+                criticalExcursions: 0,
+                recent: []
+              },
+              shadow: { totalRuns: 0, coveragePct: 0, wouldWaitCount: 0, recent: [] }
+            }),
+            stderr: ''
+          }
+        }
+        if (args[0] === 'doctor') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              version: '0.1.0',
+              os: 'darwin',
+              arch: 'arm64',
+              berthHome: '/tmp/fake-berth',
+              checks: [{ id: 'daemon', status: 'ok', summary: 'running' }]
+            }),
+            stderr: ''
+          }
+        }
+        if (args[0] === 'release') {
+          return { exitCode: 0, stdout: 'released', stderr: '' }
+        }
+        return { exitCode: 0, stdout: '{}', stderr: '' }
+      }
+    })
+
+    try {
+      const state = await controller.refresh(true)
+      assert.equal(state.binary.status, 'ready')
+      assert.equal(host.statusBars.at(-1)?.text, '$(pulse) Berth 1.0/4.0 GB · 1 lease')
+
+      // Release lease via QuickPick
+      const releaseRes = await controller.releaseLeaseInteractive()
+      assert.ok(releaseRes?.ok)
+      assert.ok(calls.some((c) => c[0] === 'release' && c[1] === '--label' && c[2] === 'dev-stack'))
+
+      // Open TUI terminal
+      await controller.openTui()
+      assert.deepEqual(host.tuiCalls, [{ binaryPath: '/fake/bin/berth', berthHome: '/tmp/fake-berth' }])
+
+      // Reset stats cancelled -> should not call berth stats --reset
+      host.confirmAnswer = false
+      const cancelled = await controller.resetStatsWithConfirm()
+      assert.equal(cancelled, null)
+      assert.equal(
+        calls.some((c) => c.includes('--reset')),
+        false
+      )
+
+      // Reset stats confirmed -> calls berth stats --reset --json
+      host.confirmAnswer = true
+      const confirmed = await controller.resetStatsWithConfirm()
+      assert.ok(confirmed?.ok)
+      assert.equal(
+        calls.some((c) => c[0] === 'stats' && c.includes('--reset')),
+        true
+      )
+    } finally {
+      controller.dispose()
+    }
+  })
+})
+
+describe('Berth CLI E2E integration (isolated BERTH_HOME)', () => {
+  const defaultDeps = createDefaultCliDeps()
+  const berthBin = process.env.BERTH_E2E_BIN?.trim() || findBerthBinary(defaultDeps)
+
+  it('refreshes status, stats, and doctor against real berth binary in an isolated temp dir', async (t) => {
+    if (!berthBin) {
+      t.skip('berth binary not installed in this environment')
+      return
+    }
+
+    const tmpBerthHome = await mkdtemp(path.join(os.tmpdir(), 'berth-vscode-e2e-'))
+    const host = createMockHost({ binaryPath: berthBin, berthHome: tmpBerthHome })
+    const controller = new BerthController(host.adapter, {
+      env: { ...process.env, BERTH_HOME: tmpBerthHome, BERTH_NO_DAEMON: '1' },
+      disablePolling: true
+    })
+
+    try {
+      const state = await controller.refresh(true)
+      assert.equal(state.binary.status, 'ready')
+      assert.ok(state.status, 'expected parsed StatusResponse from real berth CLI')
+      assert.equal(state.status.mode, 'fallback')
+      assert.ok(state.status.budgetMB > 0)
+      assert.ok(state.stats, 'expected parsed StatsResponse from real berth CLI')
+      assert.ok(state.doctor, 'expected parsed DoctorResponse from real berth CLI')
+      assert.ok(state.doctor.checks.length > 0)
+      assert.match(state.statusBar.text, /^\$\(pulse\) Berth/)
+
+      const resetRes = await controller.resetStatsWithConfirm()
+      assert.ok(resetRes?.ok, `expected resetStats to succeed, got: ${resetRes?.message}`)
+    } finally {
+      controller.dispose()
+      await rm(tmpBerthHome, { recursive: true, force: true })
+    }
+  })
+})

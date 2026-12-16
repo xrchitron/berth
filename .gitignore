@@ -17,3 +17,13 @@ node_modules/
 .vscode/
 *.swp
 *.swo
+
+# VS Code & JetBrains extension build artifacts
+apps/vscode-extension/dist/
+apps/vscode-extension/out/
+apps/vscode-extension/out-test/
+apps/vscode-extension/node_modules/
+apps/vscode-extension/*.vsix
+apps/jetbrains-plugin/.gradle/
+apps/jetbrains-plugin/.intellijPlatform/
+apps/jetbrains-plugin/build/
