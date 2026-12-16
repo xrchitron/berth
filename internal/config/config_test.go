@@ -9,30 +9,111 @@ import (
 	"github.com/xrchitron/berth/internal/config"
 )
 
-func TestDefaultBudgetGBForCommonRAMCapacities(t *testing.T) {
+func TestRAMScaledDefaultsAcrossHostCapacities(t *testing.T) {
 	const gib = uint64(1024 * 1024 * 1024)
 
 	cases := []struct {
-		name     string
-		ramBytes uint64
-		wantGB   float64
+		name           string
+		ramBytes       uint64
+		wantBudgetGB   float64
+		wantBudgetMB   int
+		wantMinFreePct int
 	}{
-		{name: "16 GB machine uses calibrated 4.3 GB default", ramBytes: 16 * gib, wantGB: 4.3},
-		{name: "8 GB machine clamps to at least 2.0 GB", ramBytes: 8 * gib, wantGB: 2.2},
-		{name: "4 GB machine clamps to 2.0 GB floor", ramBytes: 4 * gib, wantGB: 2.0},
-		{name: "32 GB machine scales at 27 percent", ramBytes: 32 * gib, wantGB: 8.6},
-		{name: "64 GB machine scales at 27 percent", ramBytes: 64 * gib, wantGB: 17.3},
-		{name: "unknown zero RAM falls back to 4.3 GB", ramBytes: 0, wantGB: 4.3},
+		{name: "unknown zero RAM falls back to 16 GB equivalent", ramBytes: 0, wantBudgetGB: 4.3, wantBudgetMB: 4403, wantMinFreePct: 25},
+		{name: "4 GB host clamps budget to 2.0 GB and minFreePct to 30%", ramBytes: 4 * gib, wantBudgetGB: 2.0, wantBudgetMB: 2048, wantMinFreePct: 30},
+		{name: "8 GB host clamps budget to 2.0 GB and minFreePct to 30%", ramBytes: 8 * gib, wantBudgetGB: 2.0, wantBudgetMB: 2048, wantMinFreePct: 30},
+		{name: "16 GB host derives 4.3 GB budget and 25% minFreePct naturally", ramBytes: 16 * gib, wantBudgetGB: 4.3, wantBudgetMB: 4403, wantMinFreePct: 25},
+		{name: "24 GB host derives 7.7 GB budget and 20% minFreePct", ramBytes: 24 * gib, wantBudgetGB: 7.7, wantBudgetMB: 7885, wantMinFreePct: 20},
+		{name: "32 GB host derives 11.0 GB budget and 18% minFreePct", ramBytes: 32 * gib, wantBudgetGB: 11.0, wantBudgetMB: 11264, wantMinFreePct: 18},
+		{name: "64 GB host derives 24.5 GB budget and 14% minFreePct", ramBytes: 64 * gib, wantBudgetGB: 24.5, wantBudgetMB: 25088, wantMinFreePct: 14},
+		{name: "128 GB host derives 51.4 GB budget and 12% minFreePct", ramBytes: 128 * gib, wantBudgetGB: 51.4, wantBudgetMB: 52634, wantMinFreePct: 12},
+		{name: "256 GB host clamps minFreePct floor to 12%", ramBytes: 256 * gib, wantBudgetGB: 105.1, wantBudgetMB: 107622, wantMinFreePct: 12},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := config.DefaultBudgetGB(tc.ramBytes)
-			if got != tc.wantGB {
-				t.Fatalf("DefaultBudgetGB(%d) = %.1f, want %.1f", tc.ramBytes, got, tc.wantGB)
+			home := t.TempDir()
+			t.Setenv("BERTH_HOME", home)
+			t.Setenv("BERTH_BUDGET_GB", "")
+			t.Setenv("BERTH_MIN_FREE", "")
+
+			if got := config.DefaultBudgetGB(tc.ramBytes); got != tc.wantBudgetGB {
+				t.Fatalf("DefaultBudgetGB(%d) = %.1f, want %.1f", tc.ramBytes, got, tc.wantBudgetGB)
+			}
+			if got := config.DefaultMinFreePct(tc.ramBytes); got != tc.wantMinFreePct {
+				t.Fatalf("DefaultMinFreePct(%d) = %d, want %d", tc.ramBytes, got, tc.wantMinFreePct)
+			}
+
+			cfg, err := config.Load(tc.ramBytes)
+			if err != nil {
+				t.Fatalf("Load(%d) unexpected error: %v", tc.ramBytes, err)
+			}
+			if cfg.BudgetGB != tc.wantBudgetGB || cfg.BudgetMB() != tc.wantBudgetMB {
+				t.Fatalf("Load(%d) budget = %.1f GB (%d MB), want %.1f GB (%d MB)",
+					tc.ramBytes, cfg.BudgetGB, cfg.BudgetMB(), tc.wantBudgetGB, tc.wantBudgetMB)
+			}
+			if cfg.MinFreePct != tc.wantMinFreePct {
+				t.Fatalf("Load(%d) MinFreePct = %d, want %d", tc.ramBytes, cfg.MinFreePct, tc.wantMinFreePct)
 			}
 		})
 	}
+}
+
+func TestExplicitZeroMinFreeOverrideIsNotOverwrittenByRAMScaling(t *testing.T) {
+	const gib = uint64(1024 * 1024 * 1024)
+
+	t.Run("BERTH_MIN_FREE=0 preserves explicit zero on 64 GB host", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("BERTH_HOME", home)
+		t.Setenv("BERTH_BUDGET_GB", "")
+		t.Setenv("BERTH_MIN_FREE", "0")
+
+		cfg, err := config.Load(64 * gib)
+		if err != nil {
+			t.Fatalf("Load() unexpected error: %v", err)
+		}
+		resolved := cfg.WithResolvedDefaults(64 * gib)
+		if resolved.MinFreePct != 0 {
+			t.Fatalf("MinFreePct = %d, want explicit 0", resolved.MinFreePct)
+		}
+		if resolved.BudgetGB != 24.5 {
+			t.Fatalf("BudgetGB = %.1f, want 24.5", resolved.BudgetGB)
+		}
+	})
+
+	t.Run("config.json minFreePct=0 preserves explicit zero on 64 GB host", func(t *testing.T) {
+		home := t.TempDir()
+		if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"minFreePct": 0}`), 0o600); err != nil {
+			t.Fatalf("write config.json: %v", err)
+		}
+		t.Setenv("BERTH_HOME", home)
+		t.Setenv("BERTH_BUDGET_GB", "")
+		t.Setenv("BERTH_MIN_FREE", "")
+
+		cfg, err := config.Load(64 * gib)
+		if err != nil {
+			t.Fatalf("Load() unexpected error: %v", err)
+		}
+		resolved := cfg.WithResolvedDefaults(64 * gib)
+		if resolved.MinFreePct != 0 {
+			t.Fatalf("MinFreePct = %d, want explicit 0", resolved.MinFreePct)
+		}
+	})
+
+	t.Run("zero-value Config struct resolves defaults from host RAM", func(t *testing.T) {
+		var unset config.Config
+		resolved64 := unset.WithResolvedDefaults(64 * gib)
+		if resolved64.BudgetGB != 24.5 || resolved64.MinFreePct != 14 {
+			t.Fatalf("WithResolvedDefaults(64 GiB) = (%.1f GB, %d%%), want (24.5 GB, 14%%)",
+				resolved64.BudgetGB, resolved64.MinFreePct)
+		}
+
+		resolvedZero := unset.WithResolvedDefaults(0)
+		if resolvedZero.BudgetGB != 4.3 || resolvedZero.MinFreePct != 25 {
+			t.Fatalf("WithResolvedDefaults(0) = (%.1f GB, %d%%), want (4.3 GB, 25%%)",
+				resolvedZero.BudgetGB, resolvedZero.MinFreePct)
+		}
+	})
 }
 
 func TestLoadUsesDefaultsWhenConfigFileIsAbsent(t *testing.T) {

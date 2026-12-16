@@ -47,15 +47,55 @@ jobs:
               ./cmd/berth
           done
 
+  vscode-extension:
+    name: VS Code Extension
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/vscode-extension
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: apps/vscode-extension/package-lock.json
+      - name: Install devDependencies
+        run: npm ci
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Build
+        run: npm run build
+      - name: Run unit tests
+        run: npm test
+
+  jetbrains-plugin:
+    name: JetBrains Plugin
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/jetbrains-plugin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.12'
+      - name: Run unit tests and build plugin archive
+        run: gradle test buildPlugin
+
   plugin-hygiene:
     name: Plugin Manifest & Hygiene
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Verify zero runtime npm dependencies and manifest structure
+      - name: Verify zero runtime npm dependencies and manifest version parity
         run: |
           python3 - <<'PY'
-          import json, os, sys
+          import json, os, re, sys
 
           if os.path.exists("package.json") or os.path.exists("apps/orca-plugin/package.json"):
               sys.exit("Unexpected package.json: Berth Orca plugin must remain zero-dependency.")
@@ -74,7 +114,28 @@ jobs:
           for shot in manifest.get("screenshots", []):
               assert os.path.isfile(shot["path"]), f"Missing screenshot: {shot['path']}"
 
-          print("orca-plugin.json verified cleanly.")
+          with open("herdr-plugin.toml", "r", encoding="utf-8") as f:
+              herdr_ver = re.search(r'^version\s*=\s*"([^"]+)"', f.read(), re.M)
+          assert herdr_ver, "herdr-plugin.toml missing version"
+
+          with open("apps/vscode-extension/package.json", "r", encoding="utf-8") as f:
+              vscode_pkg = json.load(f)
+          assert not vscode_pkg.get("dependencies"), "VS Code extension must have zero runtime dependencies"
+
+          with open("apps/jetbrains-plugin/gradle.properties", "r", encoding="utf-8") as f:
+              jb_ver = re.search(r'^pluginVersion\s*=\s*(\S+)', f.read(), re.M)
+          assert jb_ver, "gradle.properties missing pluginVersion"
+
+          versions = {
+              "orca-plugin.json": manifest.get("version"),
+              "herdr-plugin.toml": herdr_ver.group(1),
+              "apps/vscode-extension/package.json": vscode_pkg.get("version"),
+              "apps/jetbrains-plugin/gradle.properties": jb_ver.group(1),
+          }
+          if len(set(versions.values())) != 1:
+              sys.exit(f"Manifest version mismatch: {versions}")
+
+          print(f"All 4 manifests verified cleanly at v{manifest['version']}.")
           PY
       - name: Check for private SSH git URLs or committed secrets
         run: |

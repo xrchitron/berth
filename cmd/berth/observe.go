@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/xrchitron/berth/internal/config"
+	"github.com/xrchitron/berth/internal/platform"
 	"github.com/xrchitron/berth/internal/runner"
 )
 
@@ -31,9 +32,10 @@ func cmdObserve(args []string) int {
 		if req.shadowAcquire || req.shadowRelease {
 			return runner.ExitOK
 		}
+		ramBytes := platform.TotalRAMBytes()
 		cfg = config.Config{
-			BudgetGB:        4.3,
-			MinFreePct:      config.DefaultMinFreePct,
+			BudgetGB:        config.DefaultBudgetGB(ramBytes),
+			MinFreePct:      config.DefaultMinFreePct(ramBytes),
 			SettleSec:       config.DefaultSettleSec,
 			Policy:          config.PolicyLearned,
 			MinSamples:      config.DefaultMinSamples,

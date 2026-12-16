@@ -640,3 +640,43 @@ func TestDevAndOlderClientsNeverRetireRunningDaemon(t *testing.T) {
 		})
 	}
 }
+
+func TestServerResolvesRAMScaledDefaultsWhenConfigFieldsAreUnset(t *testing.T) {
+	const gib = uint64(1024 * 1024 * 1024)
+
+	home := t.TempDir()
+	cfg := config.Config{
+		HomeDir:         home,
+		Policy:          config.PolicyLearned,
+		MinSamples:      3,
+		P90SafetyMargin: 1.10,
+	}
+	_, cancel, done := startTestServer(t, home, cfg, 10*time.Minute, func() (platform.MemoryMetrics, error) {
+		return platform.MemoryMetrics{
+			FreePct:    50,
+			Pressure:   platform.PressureNormal,
+			TotalBytes: 64 * gib,
+		}, nil
+	})
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	c, err := daemon.DialTimeout(home, time.Second)
+	if err != nil {
+		t.Fatalf("DialTimeout: %v", err)
+	}
+	defer c.Close()
+
+	st, err := c.Status()
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if st.BudgetMB != 25088 {
+		t.Fatalf("BudgetMB = %d, want 25088 (24.5 GB)", st.BudgetMB)
+	}
+	if st.MinFreePct != 14 {
+		t.Fatalf("MinFreePct = %d, want 14", st.MinFreePct)
+	}
+}

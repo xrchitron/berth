@@ -93,6 +93,32 @@ func TestManifestVersionsStayInSyncAndHerdrSchemaIsValid(t *testing.T) {
 		t.Fatalf("herdr-plugin.toml version %q is not a valid release semver", herdrVersion)
 	}
 
+	vscodeRaw, err := os.ReadFile(filepath.Join(root, "apps", "vscode-extension", "package.json"))
+	if err != nil {
+		t.Fatalf("read apps/vscode-extension/package.json: %v", err)
+	}
+	var vscodeManifest struct {
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(vscodeRaw, &vscodeManifest); err != nil {
+		t.Fatalf("parse apps/vscode-extension/package.json: %v", err)
+	}
+	if vscodeManifest.Version != orcaManifest.Version {
+		t.Fatalf("manifest version drift: apps/vscode-extension/package.json=%q != orca-plugin.json=%q", vscodeManifest.Version, orcaManifest.Version)
+	}
+
+	gradleRaw, err := os.ReadFile(filepath.Join(root, "apps", "jetbrains-plugin", "gradle.properties"))
+	if err != nil {
+		t.Fatalf("read apps/jetbrains-plugin/gradle.properties: %v", err)
+	}
+	gradleMatch := regexp.MustCompile(`(?m)^pluginVersion\s*=\s*(\S+)`).FindStringSubmatch(string(gradleRaw))
+	if len(gradleMatch) != 2 {
+		t.Fatal("apps/jetbrains-plugin/gradle.properties missing pluginVersion")
+	}
+	if gradleMatch[1] != orcaManifest.Version {
+		t.Fatalf("manifest version drift: apps/jetbrains-plugin/gradle.properties=%q != orca-plugin.json=%q", gradleMatch[1], orcaManifest.Version)
+	}
+
 	for _, key := range []string{"id", "name", "min_herdr_version", "description"} {
 		if extractTopLevel(key) == "" {
 			t.Errorf("herdr-plugin.toml missing required top-level field %q", key)

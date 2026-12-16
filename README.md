@@ -1,6 +1,6 @@
 # Berth
 
-Memory-aware command scheduler, stack leases, and live queue panel for parallel coding agents in [Orca](https://orca.stably.ai).
+Memory-aware command scheduler, stack leases, and live queue dashboard for parallel coding agents across [Orca](https://orca.stably.ai), VS Code / Cursor, JetBrains IDEs, `tmux`, Herdr, and standalone terminals.
 
 ![Berth Overview](docs/images/cover.png)
 
@@ -8,16 +8,17 @@ Memory-aware command scheduler, stack leases, and live queue panel for parallel 
 
 When multiple coding agents (Claude Code, Codex, Antigravity) run test suites, compilers, headless browsers, and local Docker Compose stacks concurrently on the same developer machine, overlapping memory peaks can trigger swap storms or freeze the host.
 
-**Berth** coordinates heavy commands machine-wide through a single zero-CGO Go daemon (`berth`) and a zero-dependency Orca plugin (`xrchitron.berth`):
+**Berth** coordinates heavy commands machine-wide through a single zero-CGO Go daemon (`berth`) with native dashboards for every terminal and IDE workflow:
 
 - **Real physical footprint + automatic P90 learning**: Measures process-tree `phys_footprint` on macOS via `purego` + `proc_pid_rusage(RUSAGE_INFO_V4)` (capturing compressed memory that `ps` RSS undercounts by 2–3×) and `Pss + SwapPss` from `/proc/<pid>/smaps_rollup` on Linux. Keys share samples across git worktrees (`git rev-parse --git-common-dir`) and graduate to P90 (`× 1.10` safety margin) once `minSamples` (default `3`) are collected.
-- **Admission control tuned for real laptops**:
-  - **Lone-run exemption**: When nothing else holds budget, a command launches as soon as host free memory is ≥ `minFreePct` (default `25%`), even under macOS `warn` pressure.
-  - **Concurrent four-way gate**: Additional concurrent jobs require shared budget headroom (counting `max(estimate, live footprint)`), a post-launch settle window (`30s`), `normal` kernel memory pressure, and ≥ `25%` free RAM.
+- **Admission control auto-scaled to 8–128 GB hosts**:
+  - **RAM-scaled defaults**: `minFreePct` defaults to `clamp(round(10 + 240 / totalGB), 12, 30)` (`10%` critical floor + `2.4 GB` launch ramp-up buffer) and `budgetGB` defaults to `clamp(round1(totalGB * 0.42 - 2.4), 2.0, totalGB * 0.50)` (`25%` / `4.3 GB` on 16 GB hosts, `18%` / `11.0 GB` on 32 GB, `14%` / `24.5 GB` on 64 GB).
+  - **Lone-run exemption**: When nothing else holds budget, a command launches as soon as host free memory is ≥ `minFreePct`, even under macOS `warn` pressure.
+  - **Concurrent four-way gate**: Additional concurrent jobs require shared budget headroom (counting `max(estimate, live footprint)`), a post-launch settle window (`30s`), `normal` kernel memory pressure, and ≥ `minFreePct` free RAM.
   - **FIFO + priority + head-of-line blocking**: `interactive` jobs queue ahead of `background` jobs (`nice +10`), while head-of-line blocking prevents large builds from starving behind smaller runs.
 - **Stack leases with session inheritance**: `berth acquire` reserves budget for long-lived stacks (e.g. `docker compose up`) with TTL persistence across daemon restarts. Child `berth run` / `berth exec` calls matching the same label or agent session pass through immediately without double-counting budget.
 - **Multi-agent shell-AST hooks**: Rewrites only heavy subcommands in-place using `mvdan.cc/sh/v3`, preserving `cd`, env prefixes, pipes, quotes, and heredocs. Supports Claude Code, Codex, Antigravity (`agy`), and Orca's `agent.tool.before` hook—never double-wrapping (`isSelf`) and never modifying external agent configs unless you explicitly run `berth setup` or click **Setup Hooks**.
-- **Zero-dependency Orca plugin**: Live status bar indicator (`Berth · 42% free`, `Berth 2.5/4.3 GB · 1 running`, `Berth · 2 waiting`, `Berth · critical`) and a 4-tab TSX components panel for queue, learned weights, telemetry, and one-click SHA-256-verified binary installation.
+- **Everywhere you work**: Zero-dependency Orca plugin (`orca-plugin.json`), interactive terminal TUI (`berth top`), `tmux` / TPM plugin (`berth.tmux`), Herdr plugin (`herdr-plugin.toml`), VS Code / Cursor extension (`apps/vscode-extension`), and JetBrains IDEs plugin (`apps/jetbrains-plugin`).
 
 ## Orca Plugin Panel
 
@@ -28,22 +29,66 @@ When multiple coding agents (Claude Code, Codex, Antigravity) run test suites, c
 - **Telemetry**: Mode indicator, P90 coverage (`actual <= predicted × 1.10`), average error, critical pressure excursions, and collapsible recent run comparisons.
 - **Setup**: Binary status + SHA-256-verified **Install / Update Berth** button, Claude Code / Codex / Antigravity / Orca hook status + **Setup Hooks** / **Remove Hooks**, and `berth doctor` diagnostics.
 
-## Installation
+## Installation & Host Integrations
 
-### Inside Orca
+### Orca (`orca-plugin.json`)
 
 1. Install `xrchitron.berth` from Orca Plugins (requires Orca `>= 1.4.248`).
 2. Open the **Berth** sidebar panel (or click the **Berth** status bar item).
-3. Click **Install Berth** to download the release binary for your platform (`darwin/{arm64,amd64}` or `linux/{amd64,arm64}`), verify its SHA-256 digest against `checksums.txt`, and install it into `$BERTH_HOME/bin/berth`.
+3. Click **Install Berth** to download the release binary (`darwin/{arm64,amd64}` or `linux/{amd64,arm64}`), verify its SHA-256 digest against `checksums.txt`, and install it into `$BERTH_HOME/bin/berth`.
 4. Optionally click **Setup Hooks** to register CLI hooks and skills for Claude Code, Codex, and Antigravity.
 
-### Standalone CLI
+### Standalone CLI & Interactive TUI (`berth top`)
 
 Download the archive or raw binary from [GitHub Releases](https://github.com/xrchitron/berth/releases), or build from source (Go 1.23+, `CGO_ENABLED=0`):
 
 ```sh
 CGO_ENABLED=0 go build -trimpath -o ~/.local/bin/berth ./cmd/berth
+
+# Launch the 4-tab interactive terminal dashboard (aliases: `berth ui`, `berth watch`)
+berth top
+berth top --once --no-color   # single snapshot frame without raw mode
 ```
+
+Inside `berth top`, press `1`–`4` or `Tab` to switch between **Queue & Leases**, **Learned P90**, **Telemetry & Shadow**, and **Setup & Doctor**; `j`/`k` to select rows; `x` to release a lease; `X` to reset learned samples; `i`/`u` to install or remove agent hooks; and `q` to exit.
+
+### `tmux` / TPM (`berth.tmux`)
+
+Add to `~/.tmux.conf` and press `prefix + I` (binds `prefix + B` to a floating `berth top` popup and exposes `#{berth_status}`):
+
+```tmux
+set -g @plugin 'xrchitron/berth'
+set -g status-right '#{berth_status} | %H:%M '
+set -g status-interval 5
+```
+
+### Herdr (`herdr-plugin.toml`)
+
+```sh
+herdr plugin install github:xrchitron/berth
+```
+
+Provides `top` (floating popup) and `sidebar` (split) panes plus `open-popup`, `open-split`, `setup`, and `doctor` actions. Full `tmux`, TPM, and Herdr configuration details are in [`docs/herdr-and-tmux.md`](docs/herdr-and-tmux.md).
+
+### VS Code, Cursor, Windsurf & VSCodium (`apps/vscode-extension`)
+
+Zero-runtime-dependency extension (`engines.vscode: ^1.85.0`) providing a live status bar item, 4-tab Activity Bar webview, integrated terminal `berth top` launcher, and SHA-256 binary installer:
+
+```sh
+cd apps/vscode-extension && npm ci && npm run package
+code --install-extension berth-0.1.0.vsix     # or: cursor --install-extension berth-0.1.0.vsix
+```
+
+### JetBrains IDEs (`apps/jetbrains-plugin`)
+
+Native Swing plugin (zero JCEF overhead) for IntelliJ IDEA, GoLand, WebStorm, PyCharm, Android Studio, CLion, and RustRover (`2024.1+`) with a bottom-right status bar widget and 4-tab **Berth** tool window:
+
+```sh
+cd apps/jetbrains-plugin && gradle buildPlugin
+# Install build/distributions/berth-jetbrains-plugin-0.1.0.zip via Settings -> Plugins -> Install Plugin from Disk...
+```
+
+Full build, settings, and Marketplace publishing instructions for both IDE plugins are in [`docs/vscode-and-jetbrains.md`](docs/vscode-and-jetbrains.md).
 
 ## CLI Usage
 
@@ -63,6 +108,11 @@ berth release --label "local-compose"
 # Inspect live queue, budget, memory pressure, and active processes
 berth status
 berth status --json
+berth status --short   # compact status-bar text (skips slow scans, never spawns daemon)
+berth status --tmux    # tmux-formatted status segment
+
+# Launch interactive 4-tab terminal dashboard
+berth top
 
 # Inspect learned P90 weights and telemetry (or reset samples)
 berth stats
@@ -104,18 +154,29 @@ Used before a command accumulates `minSamples` (`3`) real footprint observations
 | `127` | Executable not found |
 | Other | Child process exit status (`128 + signal` when terminated by signal) |
 
-### Environment Variables
+### Environment Variables & RAM-Scaled Defaults
 
 | Variable | Purpose | Default |
 |---|---|---|
 | `BERTH_HOME` | Isolated state & data directory | macOS: `~/Library/Application Support/berth`<br>Linux: `${XDG_DATA_HOME:-~/.local/share}/berth` |
-| `BERTH_BUDGET_GB` | Shared machine-wide memory budget (GB) | `4.3` on 16 GB hosts (`clamp(total * 0.27, 2.0, total * 0.5)`) |
-| `BERTH_MIN_FREE` | Minimum host free memory % required to launch | `25` |
+| `BERTH_BUDGET_GB` | Shared machine-wide memory budget (GB) | `clamp(round1(totalGB * 0.42 - 2.4), 2.0, totalGB * 0.50)` |
+| `BERTH_MIN_FREE` | Minimum host free memory % required to launch | `clamp(round(10 + 240 / totalGB), 12, 30)` |
 | `BERTH_SETTLE` | Post-launch settle window (seconds) before next concurrent job | `30` |
 | `BERTH_SESSION` | Explicit agent session ID for stack lease inheritance | Auto-detected from ancestor process tree |
 | `BERTH_POLICY` | Weight strategy: `learned` or `static` | `learned` |
 | `BERTH_DISABLE` | Set to `1` to bypass hook rewriting for a single command | Unset |
 | `BERTH_NO_DAEMON` | Set to `1` to use file-lock fallback instead of daemon | Unset |
+
+Default scaling across common host RAM sizes (when `config.json`, `BERTH_BUDGET_GB`, and `BERTH_MIN_FREE` are unset):
+
+| Host RAM | Default `minFreePct` | Free Reserve | Default `budgetGB` |
+|---|---|---|---|
+| `8 GB` | `30%` | `2.4 GB` | `2.0 GB` |
+| `16 GB` | `25%` | `4.0 GB` | `4.3 GB` |
+| `24 GB` | `20%` | `4.8 GB` | `7.7 GB` |
+| `32 GB` | `18%` | `5.8 GB` | `11.0 GB` |
+| `64 GB` | `14%` | `9.0 GB` | `24.5 GB` |
+| `128 GB` | `12%` | `15.4 GB` | `51.4 GB` |
 
 ## Multi-Agent Hook Integration
 
@@ -126,14 +187,14 @@ Used before a command accumulates `minSamples` (`3`) real footprint observations
 | **Antigravity (`agy`)** | `~/.gemini/config/hooks.json` | `PreToolUse` (`run_command`) | Preserves permission prompting (`decision: "ask"`) with `overwrite.CommandLine` |
 | **Orca Plugin** | `orca-plugin.json` | `agent.tool.before` | Delegates to `berth hook orca` with 1.5s timeout and fail-open error handling |
 
-`berth` never modifies any file outside `BERTH_HOME` until you explicitly run `berth setup` or click **Setup Hooks** in the Orca panel. `berth setup --remove` cleanly removes all Berth entries while preserving other tools' hooks and JSON key order.
+`berth` never modifies any file outside `BERTH_HOME` until you explicitly run `berth setup` or click **Setup Hooks** in an IDE panel or `berth top`. `berth setup --remove` cleanly removes all Berth entries while preserving other tools' hooks and JSON key order.
 
 ## Development & Verification
 
 ```sh
-# Go core & daemon tests (zero CGO)
+# Go core, daemon, and TUI tests (zero CGO)
+CGO_ENABLED=0 go vet ./...
 CGO_ENABLED=0 go test -race ./...
-go vet ./...
 
 # Orca plugin types, typecheck, validation, unit tests, and scenario checks
 orca plugin types .
@@ -141,6 +202,12 @@ npx -y -p typescript tsc --noEmit -p apps/orca-plugin/tsconfig.json
 orca plugin validate . --json
 orca plugin test . --json
 orca plugin check . --json
+
+# VS Code / Cursor extension typecheck, build, and unit tests
+(cd apps/vscode-extension && npm ci && npm run typecheck && npm run build && npm test)
+
+# JetBrains IDEs plugin unit tests and distribution archive
+(cd apps/jetbrains-plugin && gradle test buildPlugin)
 ```
 
 ## License

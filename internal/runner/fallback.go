@@ -158,11 +158,12 @@ func execFallback(cfg config.Config, opts ExecOptions, label, key, normCmd, sess
 			fmt.Fprintf(opts.Stderr, "berth: read memory metrics: %v\n", err)
 			return ExitError
 		}
+		effCfg := cfg.WithResolvedDefaults(metrics.TotalBytes)
 		now := time.Now().UTC()
 
 		var dec gate.Decision
 		lockErr := withFallbackLock(cfg.HomeDir, func() error {
-			sched, err := loadFallbackScheduler(cfg, st, now)
+			sched, err := loadFallbackScheduler(effCfg, st, now)
 			if err != nil {
 				return err
 			}
@@ -295,11 +296,12 @@ func acquireFallback(cfg config.Config, opts AcquireOptions, sessionID string) i
 			fmt.Fprintf(opts.Stderr, "berth: read memory metrics: %v\n", err)
 			return ExitError
 		}
+		effCfg := cfg.WithResolvedDefaults(metrics.TotalBytes)
 		now := time.Now().UTC()
 
 		var dec gate.Decision
 		lockErr := withFallbackLock(cfg.HomeDir, func() error {
-			sched, err := loadFallbackScheduler(cfg, st, now)
+			sched, err := loadFallbackScheduler(effCfg, st, now)
 			if err != nil {
 				return err
 			}
@@ -390,6 +392,7 @@ func StatusFallback(cfg config.Config) (*daemon.StatusResponse, error) {
 		return nil, err
 	}
 	metrics, _ := platform.ReadMemoryMetrics()
+	cfg = cfg.WithResolvedDefaults(metrics.TotalBytes)
 	now := time.Now().UTC()
 	var resp *daemon.StatusResponse
 	err = withFallbackLock(cfg.HomeDir, func() error {

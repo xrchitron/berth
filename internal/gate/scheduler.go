@@ -652,18 +652,20 @@ func (s *Scheduler) canAdmitWithShadow(req Request, metrics platform.MemoryMetri
 		heldDescs = append(heldDescs, describeHolder(*h, now))
 	}
 
+	effCfg := s.cfg.WithResolvedDefaults(metrics.TotalBytes)
+
 	// Case A: Lone-run exemption — only require free % >= minFreePct.
 	// Deliberately skips the normal-pressure check because a 16 GB host idles at warn pressure.
 	if len(heldDescs) == 0 {
-		if metrics.FreePct < s.cfg.MinFreePct {
-			return false, fmt.Sprintf("memory: %d%% free, need %d%%", metrics.FreePct, s.cfg.MinFreePct), poll
+		if metrics.FreePct < effCfg.MinFreePct {
+			return false, fmt.Sprintf("memory: %d%% free, need %d%%", metrics.FreePct, effCfg.MinFreePct), poll
 		}
 		return true, "", 0
 	}
 
 	// Case B: Concurrent admission — all four checks must pass.
 	heldList := strings.Join(heldDescs, ", ")
-	budgetMB := s.cfg.BudgetMB()
+	budgetMB := effCfg.BudgetMB()
 
 	// 1. Budget check (with live usage growth factored into heldMB).
 	if heldMB+req.EstimateMB > budgetMB {
@@ -672,13 +674,13 @@ func (s *Scheduler) canAdmitWithShadow(req Request, metrics platform.MemoryMetri
 	}
 
 	// 2. Settle window after the most recent admission.
-	settle := time.Duration(s.cfg.SettleSec) * time.Second
+	settle := time.Duration(effCfg.SettleSec) * time.Second
 	if settle > 0 {
 		elapsed := now.Sub(newest)
 		if elapsed < settle {
 			rem := settle - elapsed
 			return false, fmt.Sprintf("settle: last job started %ds ago, next start %ds after it",
-				int(elapsed.Seconds()), s.cfg.SettleSec), rem
+				int(elapsed.Seconds()), effCfg.SettleSec), rem
 		}
 	}
 
@@ -687,8 +689,8 @@ func (s *Scheduler) canAdmitWithShadow(req Request, metrics platform.MemoryMetri
 	if metrics.Pressure != platform.PressureNormal {
 		reasons = append(reasons, fmt.Sprintf("memory pressure %s, need normal to start next to %s", metrics.Pressure, heldList))
 	}
-	if metrics.FreePct < s.cfg.MinFreePct {
-		reasons = append(reasons, fmt.Sprintf("memory: %d%% free, need %d%%", metrics.FreePct, s.cfg.MinFreePct))
+	if metrics.FreePct < effCfg.MinFreePct {
+		reasons = append(reasons, fmt.Sprintf("memory: %d%% free, need %d%%", metrics.FreePct, effCfg.MinFreePct))
 	}
 	if len(reasons) > 0 {
 		return false, strings.Join(reasons, "; "), poll

@@ -199,12 +199,14 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	}
 
 	now := time.Now().UTC()
+	initialMetrics, _ := readMetrics()
+	opts.Config = opts.Config.WithResolvedDefaults(initialMetrics.TotalBytes)
+
 	sched := gate.NewScheduler(opts.Config)
 	if liveLeases, err := st.LoadLiveLeases(now); err == nil && len(liveLeases) > 0 {
 		sched.RestoreLeases(liveLeases, now)
 	}
 
-	initialMetrics, _ := readMetrics()
 	var cfgMod time.Time
 	if fi, err := os.Stat(filepath.Join(home, "config.json")); err == nil {
 		cfgMod = fi.ModTime()
