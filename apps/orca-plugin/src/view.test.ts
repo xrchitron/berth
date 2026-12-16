@@ -1,0 +1,108 @@
+import { assert, describe, test } from 'orca/testing'
+import {
+  makeBusyQueueState,
+  makeIdleHealthyState,
+  makeSetupNeededState,
+  makeShadowEvaluationState
+} from './fixtures'
+import { compareVersions, deriveStatusBar, formatDurationShort, formatGB } from './status'
+import { buildPanelViewModel, sortLearnedStats } from './view'
+
+describe('status formatting & statusBar derivation', () => {
+  test('formats megabytes to one-decimal gigabytes', () => {
+    assert.equal(formatGB(4403), '4.3')
+    assert.equal(formatGB(512), '0.5')
+    assert.equal(formatGB(0), '0.0')
+  })
+
+  test('formats durations into compact human labels', () => {
+    assert.equal(formatDurationShort(42), '42s')
+    assert.equal(formatDurationShort(125), '2m 5s')
+    assert.equal(formatDurationShort(6120), '1h 42m')
+  })
+
+  test('compares semver versions and treats local dev builds as up to date', () => {
+    assert.equal(compareVersions('0.0.9', '0.1.0'), -1)
+    assert.equal(compareVersions('v0.1.0', '0.1.0'), 0)
+    assert.equal(compareVersions('0.2.0', '0.1.0'), 1)
+    assert.equal(compareVersions('dev-abc1234', '0.1.0'), 0)
+    assert.equal(compareVersions(null, '0.1.0'), -1)
+  })
+
+  test('shows free memory percent in neutral tone when idle and healthy', () => {
+    const idle = makeIdleHealthyState()
+    assert.equal(idle.statusBar.text, 'Berth · 54% free')
+    assert.equal(idle.statusBar.tone, 'neutral')
+  })
+
+  test('shows waiting count in warning tone when jobs are queued', () => {
+    const busy = makeBusyQueueState()
+    assert.equal(busy.statusBar.text, 'Berth · 2 waiting')
+    assert.equal(busy.statusBar.tone, 'warning')
+  })
+
+  test('shows held/budget and running count when running without queue', () => {
+    const busy = makeBusyQueueState()
+    const runningOnly = { ...busy.status!, waiting: [] }
+    const bar = deriveStatusBar(busy.binary, runningOnly, null)
+    assert.equal(bar.text, 'Berth 3.2/4.3 GB · 1 running')
+    assert.equal(bar.tone, 'neutral')
+  })
+
+  test('shows critical pressure in danger tone even when queue is empty', () => {
+    const idle = makeIdleHealthyState()
+    const criticalStatus = {
+      ...idle.status!,
+      memory: { ...idle.status!.memory, freePct: 6, pressure: 'critical' as const }
+    }
+    const bar = deriveStatusBar(idle.binary, criticalStatus, null)
+    assert.equal(bar.text, 'Berth · critical')
+    assert.equal(bar.tone, 'danger')
+  })
+
+  test('shows setup needed in warning tone when binary is missing', () => {
+    const setup = makeSetupNeededState()
+    assert.equal(setup.statusBar.text, 'Berth · setup needed')
+    assert.equal(setup.statusBar.tone, 'warning')
+  })
+})
+
+describe('buildPanelViewModel', () => {
+  test('maps busy queue, leases, running jobs, and learned table rows', () => {
+    const vm = buildPanelViewModel(makeBusyQueueState())
+    assert.equal(vm.pressureTone, 'success')
+    assert.equal(vm.budgetPct, 74)
+    assert.equal(vm.ramUsedPct, 62)
+    assert.equal(vm.running.length, 1)
+    assert.equal(vm.running[0].liveGB, '1.4')
+    assert.equal(vm.running[0].estimateSource, 'P90')
+    assert.equal(vm.leases.length, 1)
+    assert.equal(vm.leases[0].label, 'local-compose-stack')
+    assert.equal(vm.waiting.length, 2)
+    assert.equal(vm.waiting[0].priorityTone, 'accent')
+    assert.equal(vm.learnedRows.length, 4)
+  })
+
+  test('sorts learned weights by estimate ascending and descending', () => {
+    const learned = makeBusyQueueState().stats!.learned
+    const asc = sortLearnedStats(learned, 'estimate', 'asc')
+    assert.equal(asc[0].display, 'acme-web · npx playwright test')
+    const desc = sortLearnedStats(learned, 'estimate', 'desc')
+    assert.equal(desc[0].display, 'acme-web · pnpm build')
+  })
+
+  test('switches telemetry summary to shadow mode when only shadow runs exist', () => {
+    const vm = buildPanelViewModel(makeShadowEvaluationState())
+    assert.equal(vm.telemetryMode, 'shadow')
+    assert.equal(vm.telemetryItems[0].value, 'Shadow (counterfactual)')
+    assert.equal(vm.recentComparisons.length, 3)
+    assert.equal(vm.recentComparisons[0].label, 'acme-api: unit tests')
+  })
+
+  test('collects doctor warnings and marks install required when binary is missing', () => {
+    const vm = buildPanelViewModel(makeSetupNeededState())
+    assert.equal(vm.needsInstall, true)
+    assert.equal(vm.canSetupHooks, false)
+    assert.ok(vm.doctorWarnings.length >= 4)
+  })
+})

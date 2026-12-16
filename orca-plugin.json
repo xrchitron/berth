@@ -1,0 +1,99 @@
+{
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "berth",
+  "name": "Berth",
+  "version": "0.1.0",
+  "description": "Memory-aware command scheduler, stack leases, and live queue panel for parallel coding agents.",
+  "author": {
+    "name": "Chester Chen",
+    "url": "https://github.com/xrchitron"
+  },
+  "repository": "https://github.com/xrchitron/berth",
+  "homepage": "https://github.com/xrchitron/berth",
+  "license": "MIT",
+  "icon": "docs/images/icon.png",
+  "cover": {
+    "path": "docs/images/cover.png",
+    "alt": "Berth memory-aware command scheduler overview with live budget gauge and queue preview"
+  },
+  "screenshots": [
+    {
+      "path": "docs/images/panel-dark.png",
+      "alt": "Berth Orca sidebar panel in dark theme showing live queue, stack leases, and learned P90 weights",
+      "caption": "Live queue, stack leases, and learned P90 weights in dark theme",
+      "theme": "dark"
+    },
+    {
+      "path": "docs/images/panel-light.png",
+      "alt": "Berth Orca sidebar panel in light theme showing live queue, stack leases, and learned P90 weights",
+      "caption": "Live queue, stack leases, and learned P90 weights in light theme",
+      "theme": "light"
+    }
+  ],
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "pluginApi": 1,
+  "main": "apps/orca-plugin/src/main.ts",
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    }
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "id": "details",
+        "title": "Berth: Show Queue & Memory",
+        "action": "sidebar.right.toggle"
+      },
+      {
+        "id": "refresh",
+        "title": "Berth: Refresh Status"
+      }
+    ],
+    "panels": [
+      {
+        "id": "details",
+        "title": "Berth",
+        "icon": "gauge",
+        "entry": "apps/orca-plugin/src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "capacity",
+        "text": "Berth",
+        "icon": "gauge",
+        "tooltip": "Berth: starting",
+        "command": "details"
+      }
+    ],
+    "hooks": [
+      {
+        "event": "agent.tool.before",
+        "onError": "pass"
+      }
+    ],
+    "settings": [
+      {
+        "key": "enableOrcaHook",
+        "title": "Enable Orca Tool Hook",
+        "description": "Rewrite heavy shell commands through berth via Orca's agent.tool.before hook.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "pollIntervalMs",
+        "title": "Poll Interval (ms)",
+        "description": "How often the Berth worker refreshes queue, memory, and learned weight metrics.",
+        "type": "integer",
+        "default": 5000,
+        "minimum": 1000,
+        "maximum": 60000
+      }
+    ]
+  }
+}

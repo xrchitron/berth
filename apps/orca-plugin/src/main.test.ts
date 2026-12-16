@@ -1,0 +1,356 @@
+import { afterEach, assert, describe, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
+import { makeBusyQueueState, makeSetupNeededState } from './fixtures'
+import {
+  candidateBinaryPaths,
+  createBerthWorker,
+  findBerthBinary,
+  type BerthWorkerController,
+  type ExecResult,
+  type WorkerRuntimeDeps
+} from './main'
+
+let worker: TestWorker | undefined
+let controller: BerthWorkerController | undefined
+
+afterEach(async () => {
+  controller?.dispose()
+  controller = undefined
+  if (worker) {
+    await worker.deactivate()
+    worker = undefined
+  }
+})
+
+function makeWorkerModule(deps: Partial<WorkerRuntimeDeps>) {
+  return {
+    default(orca: Parameters<typeof createBerthWorker>[0]) {
+      controller = createBerthWorker(orca, { disablePolling: true, ...deps })
+    },
+    deactivate() {
+      controller?.dispose()
+      controller = undefined
+    }
+  }
+}
+
+describe('binary discovery', () => {
+  test('prefers $BERTH_HOME/bin/berth ahead of PATH and standard install locations', () => {
+    const candidates = candidateBinaryPaths({
+      env: { BERTH_HOME: '/custom/berth', PATH: '/usr/bin:/opt/bin' },
+      platform: 'darwin',
+      homedir: () => '/Users/dev'
+    })
+    assert.equal(candidates[0], '/custom/berth/bin/berth')
+    assert.ok(candidates.includes('/usr/bin/berth'))
+    assert.ok(candidates.includes('/opt/homebrew/bin/berth'))
+
+    const found = findBerthBinary({
+      env: { BERTH_HOME: '/custom/berth', PATH: '/usr/bin' },
+      platform: 'darwin',
+      homedir: () => '/Users/dev',
+      isExecutable: (p) => p === '/opt/homebrew/bin/berth'
+    })
+    assert.equal(found, '/opt/homebrew/bin/berth')
+  })
+})
+
+describe('Berth worker lifecycle, polling & actions', () => {
+  test('polls status, stats, and doctor (including exit code 1 JSON) and updates status bar', async () => {
+    const fixture = makeBusyQueueState()
+    const doctorWarn = makeSetupNeededState().doctor!
+
+    const host = mockHost({
+      capabilities: ['settings:own'],
+      settings: { enableOrcaHook: true, pollIntervalMs: 5000 }
+    })
+
+    worker = await mountWorker(
+      makeWorkerModule({
+        env: { BERTH_HOME: '/tmp/berth-test' },
+        platform: 'darwin',
+        arch: 'arm64',
+        homedir: () => '/Users/dev',
+        isExecutable: (p) => p === '/tmp/berth-test/bin/berth',
+        exec: async (_bin, args): Promise<ExecResult> => {
+          if (args[0] === 'version') {
+            return { exitCode: 0, stdout: JSON.stringify({ version: '0.1.0' }), stderr: '' }
+          }
+          if (args[0] === 'status') {
+            return { exitCode: 0, stdout: JSON.stringify(fixture.status), stderr: '' }
+          }
+          if (args[0] === 'stats') {
+            return { exitCode: 0, stdout: JSON.stringify(fixture.stats), stderr: '' }
+          }
+          if (args[0] === 'doctor') {
+            return { exitCode: 1, stdout: JSON.stringify(doctorWarn), stderr: '' }
+          }
+          return { exitCode: 1, stdout: '', stderr: 'unexpected' }
+        }
+      }),
+      { host }
+    )
+
+    const view = await worker.request('berth.view.get')
+    assert.equal(view.binary.status, 'ready')
+    assert.equal(view.status?.waiting.length, 2)
+    assert.equal(view.doctor?.ok, false)
+    assert.equal(view.doctor?.checks.length, doctorWarn.checks.length)
+    assert.equal(view.statusBar.text, 'Berth · 2 waiting')
+    assert.equal(view.statusBar.tone, 'warning')
+
+    const statusBarCalls = host.callsOf('statusBar.update')
+    assert.ok(statusBarCalls.length >= 1)
+    const lastBar = statusBarCalls[statusBarCalls.length - 1] as { text: string; tone: string }
+    assert.equal(lastBar.text, 'Berth · 2 waiting')
+    assert.equal(lastBar.tone, 'warning')
+    assert.deepEqual(worker.refusals, [])
+  })
+
+  test('executes setupHooks, removeHooks, releaseLease, resetStats, and installBinary requests', async () => {
+    const fixture = makeBusyQueueState()
+    const calls: string[][] = []
+    let installed = false
+
+    const host = mockHost({
+      capabilities: ['settings:own'],
+      settings: { enableOrcaHook: true, pollIntervalMs: 5000 }
+    })
+
+    worker = await mountWorker(
+      makeWorkerModule({
+        env: { BERTH_HOME: '/tmp/berth-actions' },
+        platform: 'darwin',
+        arch: 'arm64',
+        homedir: () => '/Users/dev',
+        isExecutable: (p) => installed && p === '/tmp/berth-actions/bin/berth',
+        installBinary: async () => {
+          installed = true
+          return {
+            binaryPath: '/tmp/berth-actions/bin/berth',
+            version: '0.1.0',
+            sha256: 'a'.repeat(64),
+            assetName: 'berth_0.1.0_darwin_arm64'
+          }
+        },
+        exec: async (_bin, args): Promise<ExecResult> => {
+          calls.push([...args])
+          if (args[0] === 'version') return { exitCode: 0, stdout: '{"version":"0.1.0"}', stderr: '' }
+          if (args[0] === 'status') return { exitCode: 0, stdout: JSON.stringify(fixture.status), stderr: '' }
+          if (args[0] === 'stats') return { exitCode: 0, stdout: JSON.stringify(fixture.stats), stderr: '' }
+          if (args[0] === 'doctor') return { exitCode: 0, stdout: JSON.stringify(fixture.doctor), stderr: '' }
+          if (args[0] === 'setup') {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                ok: true,
+                action: args.includes('--remove') ? 'remove' : 'install',
+                dryRun: false,
+                binaryPath: '/tmp/berth-actions/bin/berth',
+                agents: [
+                  {
+                    agent: 'codex',
+                    hookInstalled: !args.includes('--remove'),
+                    skillInstalled: !args.includes('--remove'),
+                    configPath: '~/.codex/hooks.json',
+                    note: args.includes('--remove') ? '' : 'Run /hooks in Codex once to trust the hook'
+                  }
+                ]
+              }),
+              stderr: ''
+            }
+          }
+          if (args[0] === 'release') return { exitCode: 0, stdout: '', stderr: '' }
+          return { exitCode: 1, stdout: '', stderr: 'unexpected' }
+        }
+      }),
+      { host }
+    )
+
+    const initial = await worker.request('berth.view.get')
+    assert.equal(initial.binary.status, 'missing')
+
+    const installRes = await worker.request('berth.installBinary')
+    assert.equal(installRes.ok, true)
+    assert.equal(installRes.state.binary.status, 'ready')
+
+    const setupRes = await worker.request('berth.setupHooks')
+    assert.equal(setupRes.ok, true)
+    assert.match(setupRes.message, /Codex/)
+
+    const releaseRes = await worker.request('berth.releaseLease', { label: 'local-compose-stack' })
+    assert.equal(releaseRes.ok, true)
+    assert.ok(calls.some((c) => c[0] === 'release' && c[1] === '--label' && c[2] === 'local-compose-stack'))
+
+    const resetRes = await worker.request('berth.resetStats')
+    assert.equal(resetRes.ok, true)
+    assert.ok(calls.some((c) => c[0] === 'stats' && c[1] === '--reset'))
+
+    const removeRes = await worker.request('berth.removeHooks')
+    assert.equal(removeRes.ok, true)
+    assert.ok(calls.some((c) => c[0] === 'setup' && c[1] === '--remove'))
+
+    const cmdOutput = await worker.command('refresh')
+    assert.equal(cmdOutput, 'Berth · 2 waiting')
+    assert.deepEqual(worker.refusals, [])
+  })
+})
+
+describe('agent.tool.before hook delegation', () => {
+  test('rewrites heavy tool command when berth hook orca returns rewritten input', async () => {
+    const host = mockHost({
+      capabilities: ['settings:own'],
+      settings: { enableOrcaHook: true, pollIntervalMs: 5000 }
+    })
+
+    worker = await mountWorker(
+      makeWorkerModule({
+        env: { BERTH_HOME: '/tmp/berth-hook' },
+        platform: 'darwin',
+        arch: 'arm64',
+        homedir: () => '/Users/dev',
+        isExecutable: (p) => p === '/tmp/berth-hook/bin/berth',
+        exec: async (_bin, args, opts): Promise<ExecResult> => {
+          if (args[0] === 'hook' && args[1] === 'orca') {
+            const req = JSON.parse(opts?.stdin ?? '{}')
+            assert.equal(req.tool, 'Bash')
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                rewritten: true,
+                input: { command: 'berth run --class unit -- npx jest' }
+              }),
+              stderr: ''
+            }
+          }
+          return { exitCode: 1, stdout: '', stderr: '' }
+        }
+      }),
+      { host, hooks: [{ event: 'agent.tool.before', onError: 'pass' }] }
+    )
+
+    const decision = await worker.hooks.fire('agent.tool.before', {
+      agent: 'claude',
+      workspaceId: 'ws-1',
+      tool: 'Bash',
+      input: { command: 'npx jest' }
+    })
+
+    assert.equal(decision.kind, 'continue')
+    if (decision.kind === 'continue') {
+      assert.deepEqual(decision.event.input, { command: 'berth run --class unit -- npx jest' })
+    }
+    assert.deepEqual(worker.refusals, [])
+  })
+
+  test('passes through unchanged when enableOrcaHook setting is false', async () => {
+    let hookInvoked = false
+    const host = mockHost({
+      capabilities: ['settings:own'],
+      settings: { enableOrcaHook: false, pollIntervalMs: 5000 }
+    })
+
+    worker = await mountWorker(
+      makeWorkerModule({
+        env: { BERTH_HOME: '/tmp/berth-hook' },
+        platform: 'darwin',
+        arch: 'arm64',
+        homedir: () => '/Users/dev',
+        isExecutable: (p) => p === '/tmp/berth-hook/bin/berth',
+        exec: async (_bin, args): Promise<ExecResult> => {
+          if (args[0] === 'hook') hookInvoked = true
+          return { exitCode: 0, stdout: '{}', stderr: '' }
+        }
+      }),
+      { host, hooks: [{ event: 'agent.tool.before', onError: 'pass' }] }
+    )
+
+    // Allow initial async settings sync to finish.
+    await worker.request('berth.view.get')
+
+    const decision = await worker.hooks.fire('agent.tool.before', {
+      agent: 'claude',
+      workspaceId: 'ws-1',
+      tool: 'Bash',
+      input: { command: 'npx jest' }
+    })
+
+    assert.equal(decision.kind, 'continue')
+    assert.equal(hookInvoked, false)
+  })
+
+  test('fails open when berth hook orca throws or times out', async () => {
+    const host = mockHost({
+      capabilities: ['settings:own'],
+      settings: { enableOrcaHook: true, pollIntervalMs: 5000 }
+    })
+
+    worker = await mountWorker(
+      makeWorkerModule({
+        env: { BERTH_HOME: '/tmp/berth-hook' },
+        platform: 'darwin',
+        arch: 'arm64',
+        homedir: () => '/Users/dev',
+        isExecutable: (p) => p === '/tmp/berth-hook/bin/berth',
+        exec: async (_bin, args): Promise<ExecResult> => {
+          if (args[0] === 'hook') {
+            throw new Error('ETIMEDOUT')
+          }
+          return { exitCode: 1, stdout: '', stderr: '' }
+        }
+      }),
+      { host, hooks: [{ event: 'agent.tool.before', onError: 'pass' }] }
+    )
+
+    const decision = await worker.hooks.fire('agent.tool.before', {
+      agent: 'claude',
+      workspaceId: 'ws-1',
+      tool: 'Bash',
+      input: { command: 'pnpm build' }
+    })
+
+    assert.equal(decision.kind, 'continue')
+    if (decision.kind === 'continue') {
+      assert.deepEqual(decision.event.input, { command: 'pnpm build' })
+    }
+  })
+
+  test('forwards explicit deny decision from berth hook orca', async () => {
+    const host = mockHost({
+      capabilities: ['settings:own'],
+      settings: { enableOrcaHook: true, pollIntervalMs: 5000 }
+    })
+
+    worker = await mountWorker(
+      makeWorkerModule({
+        env: { BERTH_HOME: '/tmp/berth-hook' },
+        platform: 'darwin',
+        arch: 'arm64',
+        homedir: () => '/Users/dev',
+        isExecutable: (p) => p === '/tmp/berth-hook/bin/berth',
+        exec: async (_bin, args): Promise<ExecResult> => {
+          if (args[0] === 'hook') {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({ rewritten: false, deny: 'Blocked by policy' }),
+              stderr: ''
+            }
+          }
+          return { exitCode: 1, stdout: '', stderr: '' }
+        }
+      }),
+      { host, hooks: [{ event: 'agent.tool.before', onError: 'pass' }] }
+    )
+
+    const decision = await worker.hooks.fire('agent.tool.before', {
+      agent: 'claude',
+      workspaceId: 'ws-1',
+      tool: 'Bash',
+      input: { command: 'rm -rf /' }
+    })
+
+    assert.equal(decision.kind, 'deny')
+    if (decision.kind === 'deny') {
+      assert.equal(decision.reason, 'Blocked by policy')
+    }
+  })
+})

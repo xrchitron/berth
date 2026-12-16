@@ -1,0 +1,373 @@
+import type { Tone } from 'orca'
+
+export type PressureLevel = 'normal' | 'warn' | 'critical'
+export type JobPriority = 'interactive' | 'background'
+
+export interface MemoryMetrics {
+  freePct: number
+  pressure: PressureLevel
+  totalBytes: number
+  freeSource: string
+  pressureSource: string
+}
+
+export interface HolderView {
+  id: number
+  label: string
+  key?: string
+  source?: string
+  priority?: JobPriority
+  estimateMB: number
+  currentMB?: number
+  estimateSource?: string
+  pid?: number
+  since: string
+  elapsedSec: number
+  avgDurationMs?: number
+  inheritedFrom?: string
+}
+
+export interface LeaseView {
+  id: number
+  label: string
+  source?: string
+  weightMB: number
+  sessionId?: string
+  since: string
+  expiresAt: string
+  heldSec: number
+  expiresInSec: number
+  shadow?: boolean
+}
+
+export interface WaiterSnapshot {
+  position: number
+  label: string
+  priority: JobPriority
+  source?: string
+  estimateMB: number
+  estimateSource?: string
+  queuedAt: string
+  reason: string
+  etaSec?: number
+}
+
+export interface RunningProcess {
+  pid: number
+  elapsed: string
+  command: string
+}
+
+export interface ComposeProject {
+  project: string
+  containers: number
+  oldestStatus: string
+}
+
+export interface StatusResponse {
+  daemonVersion: string
+  daemonPid?: number
+  mode: string
+  policy: string
+  budgetMB: number
+  heldMB: number
+  remainingMB: number
+  minFreePct: number
+  settleSec: number
+  memory: MemoryMetrics
+  swap?: string
+  running: HolderView[]
+  leases: LeaseView[]
+  waiting: WaiterSnapshot[]
+  testProcesses?: RunningProcess[]
+  composeProjects?: ComposeProject[]
+  composeError?: string
+}
+
+export interface LearnedKeyStat {
+  key: string
+  display: string
+  label: string
+  sampleCount: number
+  estimateMB: number
+  estimateSource: string
+  lastPeakMB: number
+  avgDurationMs?: number
+  lastSeen?: string
+}
+
+export interface TelemetryEntry {
+  timestamp: string
+  label: string
+  key: string
+  class?: string
+  policy: string
+  estimateMB: number
+  estimateSource: string
+  learnedEstimateMB?: number
+  staticEstimateMB?: number
+  peakMB: number
+  waitMs: number
+  durationMs: number
+  exitCode: number
+  outcome: string
+  inherited?: boolean
+  pressureAtStart?: string
+  pressureAtEnd?: string
+}
+
+export interface TelemetrySummary {
+  totalRuns: number
+  learnedRuns: number
+  staticRuns: number
+  coveragePct: number
+  avgErrorMB: number
+  totalWaitMs: number
+  criticalExcursions: number
+  recent: TelemetryEntry[]
+}
+
+export interface ShadowEntry {
+  timestamp: string
+  label: string
+  key: string
+  class?: string
+  heavyRunWeightMB: number
+  heavyRunWaitMs: number
+  berthEstimateMB: number
+  berthEstimateSource: string
+  berthWouldAdmit: boolean
+  berthWaitReason?: string
+  peakMB: number
+  durationMs: number
+  outcome: string
+}
+
+export interface ShadowSummary {
+  totalRuns: number
+  coveragePct: number
+  wouldWaitCount: number
+  recent: ShadowEntry[]
+}
+
+export interface StatsResponse {
+  policy: string
+  minSamples: number
+  p90SafetyMargin: number
+  learned: LearnedKeyStat[]
+  telemetry: TelemetrySummary
+  shadow: ShadowSummary
+}
+
+export interface VersionInfo {
+  version: string
+  revision?: string
+  goos?: string
+  goarch?: string
+}
+
+export type DoctorCheckStatus = 'ok' | 'warn' | 'error'
+
+export interface DoctorCheck {
+  id: string
+  status: DoctorCheckStatus
+  installed?: boolean
+  path?: string
+  summary: string
+}
+
+export interface DoctorResponse {
+  ok: boolean
+  version: string
+  os: string
+  arch: string
+  berthHome: string
+  checks: DoctorCheck[]
+}
+
+export interface SetupAgentResult {
+  agent: string
+  hookInstalled: boolean
+  skillInstalled: boolean
+  configPath: string
+  note: string
+}
+
+export interface SetupResponse {
+  ok: boolean
+  action: string
+  dryRun: boolean
+  binaryPath: string
+  agents: SetupAgentResult[]
+}
+
+export interface HookOrcaRequest {
+  agent: string
+  workspaceId: string | null
+  terminalId?: string
+  tool: string
+  input: unknown
+}
+
+export interface HookOrcaResponse {
+  rewritten: boolean
+  input?: unknown
+  deny?: string
+}
+
+export interface BinaryState {
+  status: 'ready' | 'outdated' | 'missing' | 'unsupported'
+  path: string | null
+  version: string | null
+  expectedVersion: string
+  platform: string
+  arch: string
+  berthHome: string
+}
+
+export interface StatusBarSnapshot {
+  text: string
+  tone: Tone
+  tooltip: string
+}
+
+export interface BerthSettingsState {
+  enableOrcaHook: boolean
+  pollIntervalMs: number
+}
+
+export interface BerthViewState {
+  binary: BinaryState
+  status: StatusResponse | null
+  stats: StatsResponse | null
+  doctor: DoctorResponse | null
+  settings: BerthSettingsState
+  statusBar: StatusBarSnapshot
+  lastUpdatedAt: number | null
+  error: string | null
+}
+
+export interface ActionResult {
+  ok: boolean
+  message: string
+  state: BerthViewState
+  setup?: SetupResponse | null
+}
+
+export function formatGB(mb: number): string {
+  const gb = Math.max(0, mb) / 1024
+  return gb.toFixed(1)
+}
+
+export function formatDurationShort(totalSec: number): string {
+  const sec = Math.max(0, Math.floor(totalSec))
+  if (sec < 60) {
+    return `${sec}s`
+  }
+  const mins = Math.floor(sec / 60)
+  const remSec = sec % 60
+  if (mins < 60) {
+    return remSec > 0 ? `${mins}m ${remSec}s` : `${mins}m`
+  }
+  const hours = Math.floor(mins / 60)
+  const remMins = mins % 60
+  return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`
+}
+
+export function parseSemver(raw: string | null | undefined): [number, number, number] | null {
+  if (!raw) return null
+  const cleaned = raw.trim().replace(/^v/, '')
+  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(cleaned)
+  if (!match) return null
+  return [Number(match[1]), Number(match[2]), Number(match[3])]
+}
+
+/**
+ * Returns -1 when a < b, 0 when equal (or when a is a local dev build), and 1 when a > b.
+ */
+export function compareVersions(installed: string | null, expected: string): number {
+  if (!installed) return -1
+  if (installed === 'dev' || installed.startsWith('dev-')) return 0
+  const a = parseSemver(installed)
+  const b = parseSemver(expected)
+  if (!a || !b) return 0
+  for (let i = 0; i < 3; i++) {
+    if (a[i] < b[i]) return -1
+    if (a[i] > b[i]) return 1
+  }
+  return 0
+}
+
+export function deriveStatusBar(
+  binary: BinaryState,
+  status: StatusResponse | null,
+  error: string | null
+): StatusBarSnapshot {
+  if (binary.status === 'unsupported') {
+    return {
+      text: 'Berth · unsupported OS',
+      tone: 'warning',
+      tooltip: `Berth supports macOS and Linux (detected ${binary.platform}/${binary.arch}).`
+    }
+  }
+  if (binary.status === 'missing') {
+    return {
+      text: 'Berth · setup needed',
+      tone: 'warning',
+      tooltip: 'Berth binary not installed. Open the Berth panel to install.'
+    }
+  }
+  if (!status) {
+    return {
+      text: 'Berth · setup needed',
+      tone: 'warning',
+      tooltip: error ? `Berth status unavailable: ${error}` : 'Berth daemon not reachable yet.'
+    }
+  }
+
+  const runningCount = status.running.length
+  const leaseCount = status.leases.length
+  const waitingCount = status.waiting.length
+  const held = formatGB(status.heldMB)
+  const budget = formatGB(status.budgetMB)
+  const freePct = Math.max(0, Math.min(100, Math.round(status.memory.freePct)))
+
+  if (status.memory.pressure === 'critical') {
+    return {
+      text: 'Berth · critical',
+      tone: 'danger',
+      tooltip: `Critical memory pressure (${freePct}% free, ${held}/${budget} GB held, ${runningCount} running, ${waitingCount} waiting).`
+    }
+  }
+
+  if (waitingCount > 0) {
+    return {
+      text: `Berth · ${waitingCount} waiting`,
+      tone: 'warning',
+      tooltip: `${held}/${budget} GB held · ${runningCount} running · ${leaseCount} leases · ${waitingCount} waiting (${freePct}% free, pressure ${status.memory.pressure}).`
+    }
+  }
+
+  if (runningCount > 0) {
+    return {
+      text: `Berth ${held}/${budget} GB · ${runningCount} running`,
+      tone: 'neutral',
+      tooltip: `${held}/${budget} GB held · ${runningCount} running · ${leaseCount} leases · ${freePct}% free (pressure ${status.memory.pressure}).`
+    }
+  }
+
+  if (leaseCount > 0) {
+    const label = leaseCount === 1 ? '1 lease' : `${leaseCount} leases`
+    return {
+      text: `Berth ${held}/${budget} GB · ${label}`,
+      tone: 'neutral',
+      tooltip: `${held}/${budget} GB held by stack leases · ${freePct}% free (pressure ${status.memory.pressure}).`
+    }
+  }
+
+  return {
+    text: `Berth · ${freePct}% free`,
+    tone: 'neutral',
+    tooltip: `Idle · ${budget} GB budget available · ${freePct}% free (pressure ${status.memory.pressure}).`
+  }
+}
