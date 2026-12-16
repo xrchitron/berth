@@ -1,0 +1,78 @@
+<idea-plugin>
+    <id>com.github.xrchitron.berth</id>
+    <name>Berth</name>
+    <vendor url="https://github.com/xrchitron/berth">Chester Chen</vendor>
+    <description><![CDATA[
+        Memory-aware command scheduler, stack leases, and live queue panel for parallel coding agents
+        across IntelliJ IDEA, GoLand, WebStorm, PyCharm, Android Studio, CLion, and RustRover.
+        <ul>
+            <li>Live bottom-right status bar widget showing memory pressure, budget held, running jobs, and queue depth</li>
+            <li>Native Swing Tool Window (zero JCEF overhead) with Queue &amp; Leases, Learned P90, Telemetry &amp; Shadow, and Setup &amp; Doctor tabs</li>
+            <li>SHA-256 verified GitHub Release installer for the <code>berth</code> CLI binary</li>
+            <li>One-click Setup / Remove Agent Hooks (Claude Code, Codex, Antigravity) and integrated Terminal TUI launcher</li>
+        </ul>
+    ]]></description>
+
+    <depends>com.intellij.modules.platform</depends>
+    <depends optional="true">org.jetbrains.plugins.terminal</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <applicationService
+                serviceImplementation="com.github.xrchitron.berth.BerthSettingsState"/>
+        <applicationService
+                serviceImplementation="com.github.xrchitron.berth.BerthService"/>
+
+        <statusBarWidgetFactory
+                id="BerthStatusBarWidget"
+                implementation="com.github.xrchitron.berth.BerthStatusBarWidgetFactory"
+                order="last"/>
+
+        <toolWindow
+                id="Berth"
+                anchor="right"
+                secondary="true"
+                icon="/icons/berthToolWindow.svg"
+                factoryClass="com.github.xrchitron.berth.BerthToolWindowFactory"/>
+
+        <applicationConfigurable
+                parentId="tools"
+                instance="com.github.xrchitron.berth.BerthConfigurable"
+                id="com.github.xrchitron.berth.settings"
+                displayName="Berth"/>
+
+        <notificationGroup
+                id="Berth"
+                displayType="BALLOON"/>
+    </extensions>
+
+    <actions>
+        <group id="Berth.ToolsGroup" text="Berth" description="Berth memory-aware agent queue actions" popup="true">
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+            <action id="Berth.OpenDashboard"
+                    class="com.github.xrchitron.berth.OpenDashboardAction"
+                    text="Open Dashboard"
+                    description="Show the Berth Queue &amp; Memory tool window"/>
+            <action id="Berth.OpenTui"
+                    class="com.github.xrchitron.berth.OpenTuiAction"
+                    text="Open TUI in Terminal"
+                    description="Launch berth top inside the IDE terminal"/>
+            <action id="Berth.Refresh"
+                    class="com.github.xrchitron.berth.RefreshStatusAction"
+                    text="Refresh Status"
+                    description="Refresh Berth queue, memory, and doctor checks"/>
+            <separator/>
+            <action id="Berth.SetupHooks"
+                    class="com.github.xrchitron.berth.SetupHooksAction"
+                    text="Setup Agent Hooks"
+                    description="Install Berth hooks and skills for Claude Code, Codex, and Antigravity"/>
+            <action id="Berth.RemoveHooks"
+                    class="com.github.xrchitron.berth.RemoveHooksAction"
+                    text="Remove Agent Hooks"
+                    description="Remove Berth hooks and skills cleanly"/>
+            <action id="Berth.InstallBinary"
+                    class="com.github.xrchitron.berth.InstallBinaryAction"
+                    text="Install / Update Berth Binary"
+                    description="Download and SHA-256 verify the berth CLI binary"/>
+        </group>
+    </actions>
+</idea-plugin>

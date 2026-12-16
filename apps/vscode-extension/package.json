@@ -1,0 +1,152 @@
+{
+  "name": "berth",
+  "publisher": "xrchitron",
+  "displayName": "Berth — Memory-Aware Agent Queue",
+  "description": "Memory-aware command scheduler, stack leases, and live queue panel for parallel coding agents in VS Code, Cursor, Windsurf, and VSCodium.",
+  "version": "0.1.0",
+  "license": "MIT",
+  "icon": "media/icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/xrchitron/berth.git"
+  },
+  "homepage": "https://github.com/xrchitron/berth",
+  "bugs": {
+    "url": "https://github.com/xrchitron/berth/issues"
+  },
+  "categories": [
+    "Other",
+    "Debuggers",
+    "Testing"
+  ],
+  "keywords": [
+    "berth",
+    "agent",
+    "memory",
+    "queue",
+    "scheduler",
+    "cursor",
+    "claude",
+    "codex",
+    "antigravity"
+  ],
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onStartupFinished",
+    "onView:berth.sidebarView"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "berth",
+          "title": "Berth",
+          "icon": "media/berth-activity.svg"
+        }
+      ]
+    },
+    "views": {
+      "berth": [
+        {
+          "type": "webview",
+          "id": "berth.sidebarView",
+          "name": "Queue & Memory"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "berth.openDashboard",
+        "title": "Show Queue & Memory",
+        "category": "Berth"
+      },
+      {
+        "command": "berth.openTui",
+        "title": "Open Interactive TUI in Terminal",
+        "category": "Berth",
+        "icon": "$(terminal)"
+      },
+      {
+        "command": "berth.refresh",
+        "title": "Refresh Status",
+        "category": "Berth",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "berth.releaseLease",
+        "title": "Release Stack Lease...",
+        "category": "Berth"
+      },
+      {
+        "command": "berth.installBinary",
+        "title": "Install / Update Berth Binary",
+        "category": "Berth"
+      },
+      {
+        "command": "berth.setupHooks",
+        "title": "Setup Agent Hooks (Claude, Codex, Antigravity)",
+        "category": "Berth"
+      },
+      {
+        "command": "berth.removeHooks",
+        "title": "Remove Agent Hooks",
+        "category": "Berth"
+      },
+      {
+        "command": "berth.resetStats",
+        "title": "Reset Learned Memory Weights",
+        "category": "Berth"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "berth.refresh",
+          "when": "view == berth.sidebarView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "berth.openTui",
+          "when": "view == berth.sidebarView",
+          "group": "navigation@2"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Berth",
+      "properties": {
+        "berth.binaryPath": {
+          "type": "string",
+          "default": "",
+          "description": "Custom path to the berth binary. Leave empty for automatic discovery."
+        },
+        "berth.berthHome": {
+          "type": "string",
+          "default": "",
+          "description": "Custom BERTH_HOME data directory. Leave empty for the platform default."
+        },
+        "berth.pollIntervalMs": {
+          "type": "integer",
+          "default": 5000,
+          "minimum": 1000,
+          "maximum": 60000,
+          "description": "Polling interval in milliseconds for refreshing Berth queue, memory, and learned weight metrics."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "test": "tsc -p tsconfig.test.json && node --test out-test/test/*.test.js",
+    "package": "npm run build && npx --yes @vscode/vsce package"
+  },
+  "devDependencies": {
+    "@types/node": "^20.17.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.7.3"
+  }
+}
