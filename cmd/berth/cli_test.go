@@ -1,10 +1,16 @@
 package main
 
 import (
+	"bytes"
+	"io"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/xrchitron/berth/internal/daemon"
 	"github.com/xrchitron/berth/internal/gate"
+	"github.com/xrchitron/berth/internal/platform"
 	"github.com/xrchitron/berth/internal/runner"
 )
 
@@ -119,5 +125,170 @@ func TestParseSetupArgsValidatesAgents(t *testing.T) {
 	}
 	if _, _, code := parseSetupArgs([]string{"--agents", "invalid"}); code != runner.ExitUsage {
 		t.Fatalf("expected exit 2 for invalid agent, got %d", code)
+	}
+}
+
+func TestParseStatusArgsRejectsConflictingOutputModes(t *testing.T) {
+	if opts, code := parseStatusArgs([]string{"--short"}); code != 0 || opts.mode != statusOutputShort {
+		t.Fatalf("parseStatusArgs(--short) = (%+v, %d)", opts, code)
+	}
+	if opts, code := parseStatusArgs([]string{"--tmux", "--no-daemon"}); code != 0 || opts.mode != statusOutputTmux || !opts.noDaemon {
+		t.Fatalf("parseStatusArgs(--tmux --no-daemon) = (%+v, %d)", opts, code)
+	}
+	if _, code := parseStatusArgs([]string{"--short", "--tmux"}); code != runner.ExitUsage {
+		t.Fatalf("expected exit 2 for --short + --tmux, got %d", code)
+	}
+	if _, code := parseStatusArgs([]string{"--json", "--short"}); code != runner.ExitUsage {
+		t.Fatalf("expected exit 2 for --json + --short, got %d", code)
+	}
+}
+
+func TestFormatShortAndTmuxStatusAcrossStates(t *testing.T) {
+	cases := []struct {
+		name      string
+		status    daemon.StatusResponse
+		wantShort string
+		wantTmux  string
+	}{
+		{
+			name: "idle normal pressure",
+			status: daemon.StatusResponse{
+				BudgetMB: 4403,
+				Memory:   platform.MemoryMetrics{FreePct: 46, Pressure: platform.PressureNormal},
+			},
+			wantShort: "Berth 46%",
+			wantTmux:  "#[fg=green]●#[default] Berth 46%",
+		},
+		{
+			name: "idle warn pressure",
+			status: daemon.StatusResponse{
+				BudgetMB: 4403,
+				Memory:   platform.MemoryMetrics{FreePct: 24, Pressure: platform.PressureWarn},
+			},
+			wantShort: "Berth 24%",
+			wantTmux:  "#[fg=yellow]●#[default] Berth 24%",
+		},
+		{
+			name: "active lease ignores shadow leases",
+			status: daemon.StatusResponse{
+				BudgetMB: 4403,
+				HeldMB:   2048,
+				Memory:   platform.MemoryMetrics{FreePct: 42, Pressure: platform.PressureNormal},
+				Leases: []daemon.LeaseView{
+					{Label: "dev-stack", WeightMB: 2048},
+					{Label: "shadow-stack", WeightMB: 1024, Shadow: true},
+				},
+			},
+			wantShort: "Berth 2.0/4.3G (1 lease)",
+			wantTmux:  "#[fg=cyan]●#[default] Berth 2.0/4.3G · 1 lease",
+		},
+		{
+			name: "running jobs",
+			status: daemon.StatusResponse{
+				BudgetMB: 4403,
+				HeldMB:   2150,
+				Memory:   platform.MemoryMetrics{FreePct: 38, Pressure: platform.PressureNormal},
+				Running:  []daemon.HolderView{{Label: "go test"}},
+			},
+			wantShort: "Berth 2.1/4.3G (1 run)",
+			wantTmux:  "#[fg=cyan]●#[default] Berth 2.1/4.3G · 1 run",
+		},
+		{
+			name: "waiting queue with running job",
+			status: daemon.StatusResponse{
+				BudgetMB: 4403,
+				HeldMB:   3686,
+				Memory:   platform.MemoryMetrics{FreePct: 28, Pressure: platform.PressureWarn},
+				Running:  []daemon.HolderView{{Label: "go test"}},
+				Waiting:  []gate.WaiterSnapshot{{Label: "build"}, {Label: "lint"}},
+			},
+			wantShort: "Berth 3.6/4.3G (1 run, 2 wait)",
+			wantTmux:  "#[fg=yellow,bold]⏳ Berth 3.6/4.3G · +2 wait#[default]",
+		},
+		{
+			name: "critical pressure overrides active jobs",
+			status: daemon.StatusResponse{
+				BudgetMB: 4403,
+				HeldMB:   3686,
+				Memory:   platform.MemoryMetrics{FreePct: 9, Pressure: platform.PressureCritical},
+				Running:  []daemon.HolderView{{Label: "go test"}},
+				Waiting:  []gate.WaiterSnapshot{{Label: "build"}},
+			},
+			wantShort: "Berth CRIT 9%",
+			wantTmux:  "#[fg=red,bold]▲ Berth CRIT 9%#[default]",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := formatShortStatus(&tc.status); got != tc.wantShort {
+				t.Errorf("formatShortStatus() = %q, want %q", got, tc.wantShort)
+			}
+			if got := formatTmuxStatus(&tc.status); got != tc.wantTmux {
+				t.Errorf("formatTmuxStatus() = %q, want %q", got, tc.wantTmux)
+			}
+		})
+	}
+}
+
+func TestParseTopArgsValidatesFlags(t *testing.T) {
+	opts, code := parseTopArgs([]string{"--interval", "1s", "--once", "--no-color", "--no-daemon"})
+	if code != 0 || opts.interval != time.Second || !opts.once || !opts.noColor || !opts.noDaemon {
+		t.Fatalf("unexpected parseTopArgs result: opts=%+v code=%d", opts, code)
+	}
+	if _, code := parseTopArgs([]string{"--interval=0s"}); code != runner.ExitUsage {
+		t.Fatalf("expected exit 2 for zero interval, got %d", code)
+	}
+	if _, code := parseTopArgs([]string{"--unknown"}); code != runner.ExitUsage {
+		t.Fatalf("expected exit 2 for unknown flag, got %d", code)
+	}
+}
+
+func captureStdout(t *testing.T, fn func() int) (int, string) {
+	t.Helper()
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	os.Stdout = w
+	code := fn()
+	_ = w.Close()
+	os.Stdout = orig
+	var buf bytes.Buffer
+	_, _ = io.Copy(&buf, r)
+	_ = r.Close()
+	return code, buf.String()
+}
+
+func TestCLIStatusShortTmuxAndTopOnceInIsolatedHome(t *testing.T) {
+	t.Setenv("BERTH_HOME", t.TempDir())
+	t.Setenv("BERTH_FAKE_FREE", "48")
+	t.Setenv("BERTH_FAKE_PRESSURE", "normal")
+
+	code, shortOut := captureStdout(t, func() int {
+		return runCLI([]string{"status", "--short", "--no-daemon"})
+	})
+	if code != runner.ExitOK || strings.TrimSpace(shortOut) != "Berth 48%" {
+		t.Fatalf("status --short = (code=%d, %q), want (0, %q)", code, shortOut, "Berth 48%")
+	}
+
+	code, tmuxOut := captureStdout(t, func() int {
+		return runCLI([]string{"status", "--tmux", "--no-daemon"})
+	})
+	if code != runner.ExitOK || strings.TrimSpace(tmuxOut) != "#[fg=green]●#[default] Berth 48%" {
+		t.Fatalf("status --tmux = (code=%d, %q)", code, tmuxOut)
+	}
+
+	for _, alias := range []string{"top", "ui", "watch"} {
+		code, topOut := captureStdout(t, func() int {
+			return runCLI([]string{alias, "--once", "--no-color", "--no-daemon"})
+		})
+		if code != runner.ExitOK {
+			t.Fatalf("%s --once exited %d", alias, code)
+		}
+		if !strings.Contains(topOut, "BERTH ") || !strings.Contains(topOut, "RAM 48% free") || strings.Contains(topOut, "\x1b[") {
+			t.Fatalf("unexpected %s --once output:\n%s", alias, topOut)
+		}
 	}
 }

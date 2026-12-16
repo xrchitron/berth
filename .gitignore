@@ -1,6 +1,7 @@
 # Go build outputs & test artifacts
 /berth
 /berth.exe
+/bin/
 /dist/
 *.test
 *.out
