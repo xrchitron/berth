@@ -1,0 +1,101 @@
+package platform
+
+import (
+	"errors"
+	"os"
+	"strconv"
+	"strings"
+)
+
+// ErrUnsupportedOS is returned on operating systems other than macOS and Linux.
+var ErrUnsupportedOS = errors.New("berth is only supported on macOS and Linux")
+
+// PressureLevel represents host kernel memory pressure.
+type PressureLevel string
+
+const (
+	PressureNormal   PressureLevel = "normal"
+	PressureWarn     PressureLevel = "warn"
+	PressureCritical PressureLevel = "critical"
+)
+
+// MemoryMetrics holds a snapshot of host memory availability and kernel pressure.
+type MemoryMetrics struct {
+	FreePct        int           `json:"freePct"`
+	Pressure       PressureLevel `json:"pressure"`
+	TotalBytes     uint64        `json:"totalBytes"`
+	FreeSource     string        `json:"freeSource"`
+	PressureSource string        `json:"pressureSource"`
+}
+
+// FootprintSample holds physical memory usage across a process tree.
+type FootprintSample struct {
+	CurrentBytes     uint64 `json:"currentBytes"`
+	LifetimeMaxBytes uint64 `json:"lifetimeMaxBytes"`
+	ProcessCount     int    `json:"processCount"`
+	Method           string `json:"method"`
+}
+
+// RunningProcess summarizes an observed test runner process for status output.
+type RunningProcess struct {
+	PID     int    `json:"pid"`
+	Elapsed string `json:"elapsed"`
+	Command string `json:"command"`
+}
+
+// ComposeProject summarizes a running docker compose project for status output.
+type ComposeProject struct {
+	Project      string `json:"project"`
+	Containers   int    `json:"containers"`
+	OldestStatus string `json:"oldestStatus"`
+}
+
+// ParsePressureLevel parses either named levels or Darwin numeric codes (1/2/4).
+func ParsePressureLevel(raw string) (PressureLevel, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "normal":
+		return PressureNormal, true
+	case "2", "warn", "warning":
+		return PressureWarn, true
+	case "4", "critical":
+		return PressureCritical, true
+	default:
+		return "", false
+	}
+}
+
+// pressureFromDarwinCode maps kern.memorystatus_vm_pressure_level (1/2/4) to PressureLevel.
+func pressureFromDarwinCode(level uint32) PressureLevel {
+	switch {
+	case level <= 1:
+		return PressureNormal
+	case level == 2:
+		return PressureWarn
+	default:
+		return PressureCritical
+	}
+}
+
+func readFakeFreePct() (int, bool) {
+	raw := strings.TrimSpace(os.Getenv("BERTH_FAKE_FREE"))
+	if raw == "" {
+		return 0, false
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v < 0 || v > 100 {
+		return 0, false
+	}
+	return v, true
+}
+
+func readFakePressure() (PressureLevel, bool) {
+	raw := strings.TrimSpace(os.Getenv("BERTH_FAKE_PRESSURE"))
+	if raw == "" {
+		return "", false
+	}
+	return ParsePressureLevel(raw)
+}
+
+func itoa(n int) string {
+	return strconv.Itoa(n)
+}

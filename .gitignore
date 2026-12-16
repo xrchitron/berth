@@ -8,6 +8,7 @@ coverage.txt
 
 # Orca plugin generated types & Node artifacts
 .orca/
+.worktrees/
 node_modules/
 
 # OS & editor files

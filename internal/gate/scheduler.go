@@ -1,0 +1,653 @@
+package gate
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/xrchitron/berth/internal/config"
+	"github.com/xrchitron/berth/internal/platform"
+	"github.com/xrchitron/berth/internal/store"
+)
+
+// Mode distinguishes single-command execution holders from TTL-backed stack leases.
+type Mode string
+
+const (
+	ModeExec    Mode = "exec"
+	ModeAcquire Mode = "acquire"
+)
+
+// Priority orders queued jobs: interactive runs ahead of background.
+type Priority string
+
+const (
+	PriorityInteractive Priority = "interactive"
+	PriorityBackground  Priority = "background"
+)
+
+// Holder is an admitted job or active acquire lease.
+type Holder struct {
+	ID             uint64    `json:"id"`
+	Mode           Mode      `json:"mode"`
+	Label          string    `json:"label"`
+	Key            string    `json:"key,omitempty"`
+	EstimateMB     int       `json:"estimateMB"`
+	CurrentMB      int       `json:"currentMB,omitempty"`
+	EstimateSource string    `json:"estimateSource,omitempty"`
+	Priority       Priority  `json:"priority,omitempty"`
+	Source         string    `json:"source,omitempty"`
+	SessionID      string    `json:"sessionId,omitempty"`
+	PID            int       `json:"pid,omitempty"`
+	PIDStart       string    `json:"pidStart,omitempty"`
+	Since          time.Time `json:"since"`
+	ExpiresAt      time.Time `json:"expiresAt,omitempty"`
+	InheritedFrom  string    `json:"inheritedFrom,omitempty"`
+	Shadow         bool      `json:"shadow,omitempty"`
+	AvgDurationMs  int64     `json:"avgDurationMs,omitempty"`
+}
+
+// EffectiveMB returns max(EstimateMB, CurrentMB) so growing jobs cannot cause oversubscription.
+func (h Holder) EffectiveMB() int {
+	if h.InheritedFrom != "" || h.Shadow {
+		return 0
+	}
+	if h.CurrentMB > h.EstimateMB {
+		return h.CurrentMB
+	}
+	return h.EstimateMB
+}
+
+// Request represents an incoming exec/run or acquire admission request.
+type Request struct {
+	Token          uint64
+	Mode           Mode
+	Label          string
+	Key            string
+	EstimateMB     int
+	EstimateSource string
+	Priority       Priority
+	Source         string
+	SessionID      string
+	PID            int
+	PIDStart       string
+	TTL            time.Duration
+	AvgDurationMs  int64
+	QueuedAt       time.Time
+}
+
+// Decision is the result of evaluating a Request against the scheduler state.
+type Decision struct {
+	Token      uint64
+	Granted    bool
+	Holder     Holder
+	Inherited  bool
+	Renewed    bool
+	Position   int
+	Reason     string
+	RetryAfter time.Duration
+	ETASec     int
+}
+
+// WaiterSnapshot describes one queued request for status display.
+type WaiterSnapshot struct {
+	Position       int       `json:"position"`
+	Label          string    `json:"label"`
+	Priority       Priority  `json:"priority"`
+	Source         string    `json:"source,omitempty"`
+	EstimateMB     int       `json:"estimateMB"`
+	EstimateSource string    `json:"estimateSource,omitempty"`
+	QueuedAt       time.Time `json:"queuedAt"`
+	Reason         string    `json:"reason"`
+	ETASec         int       `json:"etaSec,omitempty"`
+}
+
+// Scheduler is a pure, deterministic state machine implementing Berth's admission rules.
+// Concurrency protection is owned by the caller (e.g. daemon mutex).
+type Scheduler struct {
+	cfg     config.Config
+	nextID  uint64
+	holders []*Holder
+	queue   []Request
+}
+
+// NewScheduler creates a new Scheduler with the given configuration.
+func NewScheduler(cfg config.Config) *Scheduler {
+	return &Scheduler{
+		cfg:    cfg,
+		nextID: 1,
+	}
+}
+
+// UpdateConfig hot-reloads scheduler parameters (budget, minFree, settle, poll).
+func (s *Scheduler) UpdateConfig(cfg config.Config) {
+	s.cfg = cfg
+}
+
+// Config returns the active scheduler configuration.
+func (s *Scheduler) Config() config.Config {
+	return s.cfg
+}
+
+// RestoreLeases loads persisted non-expired acquire leases on daemon startup.
+func (s *Scheduler) RestoreLeases(leases []store.Lease, now time.Time) {
+	for _, l := range leases {
+		if !l.ExpiresAt.IsZero() && !now.Before(l.ExpiresAt) {
+			continue
+		}
+		id := l.ID
+		if id == 0 {
+			id = s.nextID
+		}
+		if id >= s.nextID {
+			s.nextID = id + 1
+		}
+		s.holders = append(s.holders, &Holder{
+			ID:             id,
+			Mode:           ModeAcquire,
+			Label:          l.Label,
+			EstimateMB:     l.WeightMB,
+			EstimateSource: "lease",
+			Source:         l.Source,
+			SessionID:      l.SessionID,
+			Since:          l.Since,
+			ExpiresAt:      l.ExpiresAt,
+			Shadow:         l.Shadow,
+		})
+	}
+}
+
+// ExportLeases returns all currently live acquire leases for atomic persistence in leases.json.
+func (s *Scheduler) ExportLeases(now time.Time) []store.Lease {
+	s.PruneExpired(now)
+	var out []store.Lease
+	for _, h := range s.holders {
+		if h.Mode != ModeAcquire {
+			continue
+		}
+		out = append(out, store.Lease{
+			ID:        h.ID,
+			Label:     h.Label,
+			WeightMB:  h.EstimateMB,
+			Source:    h.Source,
+			SessionID: h.SessionID,
+			Since:     h.Since,
+			ExpiresAt: h.ExpiresAt,
+			Shadow:    h.Shadow,
+		})
+	}
+	return out
+}
+
+// PruneExpired removes acquire leases whose TTL has elapsed. Returns true if any were removed.
+func (s *Scheduler) PruneExpired(now time.Time) bool {
+	removed := false
+	kept := s.holders[:0]
+	for _, h := range s.holders {
+		if h.Mode == ModeAcquire && !h.ExpiresAt.IsZero() && !now.Before(h.ExpiresAt) {
+			removed = true
+			continue
+		}
+		kept = append(kept, h)
+	}
+	s.holders = kept
+	return removed
+}
+
+// PruneDeadExecHolders removes exec holders whose PID+startTime is no longer alive.
+func (s *Scheduler) PruneDeadExecHolders(isAlive func(pid int, start string) bool) bool {
+	removed := false
+	kept := s.holders[:0]
+	for _, h := range s.holders {
+		if h.Mode == ModeExec && h.PID > 0 && !isAlive(h.PID, h.PIDStart) {
+			removed = true
+			continue
+		}
+		kept = append(kept, h)
+	}
+	s.holders = kept
+	return removed
+}
+
+// TryAdmitOrEnqueue checks lease inheritance/renewal first, otherwise enqueues and evaluates
+// head-of-line admission against budget, settle, pressure, and free %.
+func (s *Scheduler) TryAdmitOrEnqueue(req Request, metrics platform.MemoryMetrics, now time.Time) Decision {
+	s.PruneExpired(now)
+	if req.Priority == "" {
+		req.Priority = PriorityBackground
+	}
+	if req.QueuedAt.IsZero() {
+		req.QueuedAt = now
+	}
+
+	// 1. Check active acquire lease inheritance (same label or same session) and same-label renewal.
+	if lease := s.matchingLease(req); lease != nil {
+		if req.Mode == ModeExec {
+			h := s.addHolder(req, now, lease.Label)
+			return Decision{
+				Token:     req.Token,
+				Granted:   true,
+				Holder:    h,
+				Inherited: true,
+			}
+		}
+		// Same-label acquire renews TTL while keeping original Since and weight.
+		lease.ExpiresAt = now.Add(req.TTL)
+		if req.SessionID != "" {
+			lease.SessionID = req.SessionID
+		}
+		return Decision{
+			Token:   req.Token,
+			Granted: true,
+			Holder:  *lease,
+			Renewed: true,
+		}
+	}
+
+	// 2. Insert into priority queue: interactive > background, then FIFO by QueuedAt / Token.
+	s.enqueue(req)
+
+	// 3. Head-of-line evaluation: only the front waiter can be admitted so large jobs never starve.
+	if len(s.queue) > 0 && s.queue[0].Token == req.Token {
+		ok, reason, retry := s.canAdmit(req, metrics, now)
+		if ok {
+			s.queue = s.queue[1:]
+			h := s.addHolder(req, now, "")
+			return Decision{
+				Token:   req.Token,
+				Granted: true,
+				Holder:  h,
+			}
+		}
+		return Decision{
+			Token:      req.Token,
+			Granted:    false,
+			Position:   1,
+			Reason:     reason,
+			RetryAfter: retry,
+			ETASec:     s.estimateWaitETA(now, retry),
+		}
+	}
+
+	pos, reason, retry := s.waiterStatus(req.Token, metrics, now)
+	return Decision{
+		Token:      req.Token,
+		Granted:    false,
+		Position:   pos,
+		Reason:     reason,
+		RetryAfter: retry,
+		ETASec:     s.estimateWaitETA(now, retry),
+	}
+}
+
+// EvaluateQueue attempts to admit queued requests from the head of the queue.
+func (s *Scheduler) EvaluateQueue(metrics platform.MemoryMetrics, now time.Time) []Decision {
+	s.PruneExpired(now)
+	var granted []Decision
+	for len(s.queue) > 0 {
+		head := s.queue[0]
+		ok, _, _ := s.canAdmit(head, metrics, now)
+		if !ok {
+			break
+		}
+		s.queue = s.queue[1:]
+		h := s.addHolder(head, now, "")
+		granted = append(granted, Decision{
+			Token:   head.Token,
+			Granted: true,
+			Holder:  h,
+		})
+	}
+	return granted
+}
+
+// SimulateAdmit evaluates whether req would be admitted right now without mutating scheduler state
+// (used by Shadow Mode observe_query).
+func (s *Scheduler) SimulateAdmit(req Request, metrics platform.MemoryMetrics, now time.Time) (wouldAdmit bool, reason string) {
+	if s.matchingLease(req) != nil {
+		return true, ""
+	}
+	if len(s.queue) > 0 {
+		head := s.queue[0]
+		if priorityRank(req.Priority) <= priorityRank(head.Priority) {
+			return false, fmt.Sprintf("queued behind \"%s\"", head.Label)
+		}
+	}
+	ok, why, _ := s.canAdmit(req, metrics, now)
+	return ok, why
+}
+
+// UpdateUsage updates the live observed physical footprint of an active holder.
+func (s *Scheduler) UpdateUsage(holderID uint64, currentMB int) {
+	for _, h := range s.holders {
+		if h.ID == holderID {
+			h.CurrentMB = currentMB
+			return
+		}
+	}
+}
+
+// ReleaseHolder removes a holder by ID. Returns true if it existed.
+func (s *Scheduler) ReleaseHolder(holderID uint64) bool {
+	for i, h := range s.holders {
+		if h.ID == holderID {
+			s.holders = append(s.holders[:i], s.holders[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+// ReleaseLeaseByLabel removes all live acquire leases matching label.
+// If not found, remainingSummary describes any other live holders (empty if nothing is held).
+func (s *Scheduler) ReleaseLeaseByLabel(label string, now time.Time) (released bool, remainingSummary string) {
+	s.PruneExpired(now)
+	var others []string
+	kept := s.holders[:0]
+	for _, h := range s.holders {
+		if h.Mode == ModeAcquire && h.Label == label {
+			released = true
+			continue
+		}
+		kept = append(kept, h)
+		if !h.Shadow {
+			others = append(others, describeHolder(*h, now))
+		}
+	}
+	s.holders = kept
+	return released, strings.Join(others, ", ")
+}
+
+// RemoveWaiter removes a queued request by token (e.g. client timeout or disconnect).
+func (s *Scheduler) RemoveWaiter(token uint64) bool {
+	for i, w := range s.queue {
+		if w.Token == token {
+			s.queue = append(s.queue[:i], s.queue[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+// HeldMB returns the total effective MB held by non-inherited, non-shadow holders.
+func (s *Scheduler) HeldMB() int {
+	total := 0
+	for _, h := range s.holders {
+		total += h.EffectiveMB()
+	}
+	return total
+}
+
+// Holders returns a snapshot slice of all active holders.
+func (s *Scheduler) Holders() []Holder {
+	out := make([]Holder, len(s.holders))
+	for i, h := range s.holders {
+		out[i] = *h
+	}
+	return out
+}
+
+// ActiveExecCount returns the count of active exec holders (including inherited execs).
+func (s *Scheduler) ActiveExecCount() int {
+	n := 0
+	for _, h := range s.holders {
+		if h.Mode == ModeExec {
+			n++
+		}
+	}
+	return n
+}
+
+// Waiters returns a snapshot of the priority queue with live reasons.
+func (s *Scheduler) Waiters(metrics platform.MemoryMetrics, now time.Time) []WaiterSnapshot {
+	if len(s.queue) == 0 {
+		return nil
+	}
+	_, headReason, headRetry := s.canAdmit(s.queue[0], metrics, now)
+	out := make([]WaiterSnapshot, len(s.queue))
+	for i, w := range s.queue {
+		reason := headReason
+		if i > 0 {
+			reason = fmt.Sprintf("queued behind #1 \"%s\" (%s)", s.queue[0].Label, headReason)
+		}
+		out[i] = WaiterSnapshot{
+			Position:       i + 1,
+			Label:          w.Label,
+			Priority:       w.Priority,
+			Source:         w.Source,
+			EstimateMB:     w.EstimateMB,
+			EstimateSource: w.EstimateSource,
+			QueuedAt:       w.QueuedAt,
+			Reason:         reason,
+			ETASec:         s.estimateWaitETA(now, headRetry),
+		}
+	}
+	return out
+}
+
+// WaiterStatus returns the current position, reason, and retry hint for a specific queued token.
+func (s *Scheduler) WaiterStatus(token uint64, metrics platform.MemoryMetrics, now time.Time) (int, string, time.Duration) {
+	return s.waiterStatus(token, metrics, now)
+}
+
+// LargestBackgroundExecHolder returns the background exec holder with the highest current/estimated footprint
+// when at least 2 background exec jobs are running (for critical-pressure protection).
+func (s *Scheduler) LargestBackgroundExecHolder() (Holder, bool) {
+	var best *Holder
+	bgCount := 0
+	for _, h := range s.holders {
+		if h.Mode != ModeExec || h.Priority == PriorityInteractive || h.Shadow {
+			continue
+		}
+		bgCount++
+		hFoot := h.CurrentMB
+		if hFoot == 0 {
+			hFoot = h.EstimateMB
+		}
+		if best == nil {
+			best = h
+			continue
+		}
+		bestFoot := best.CurrentMB
+		if bestFoot == 0 {
+			bestFoot = best.EstimateMB
+		}
+		if hFoot > bestFoot {
+			best = h
+		}
+	}
+	if bgCount < 2 || best == nil {
+		return Holder{}, false
+	}
+	return *best, true
+}
+
+func (s *Scheduler) matchingLease(req Request) *Holder {
+	for _, h := range s.holders {
+		if h.Mode != ModeAcquire || h.Shadow {
+			continue
+		}
+		if h.Label == req.Label {
+			return h
+		}
+		if req.Mode == ModeExec && req.SessionID != "" && h.SessionID == req.SessionID {
+			return h
+		}
+	}
+	return nil
+}
+
+func (s *Scheduler) addHolder(req Request, now time.Time, inheritedFrom string) Holder {
+	id := s.nextID
+	s.nextID++
+	h := &Holder{
+		ID:             id,
+		Mode:           req.Mode,
+		Label:          req.Label,
+		Key:            req.Key,
+		EstimateMB:     req.EstimateMB,
+		EstimateSource: req.EstimateSource,
+		Priority:       req.Priority,
+		Source:         req.Source,
+		SessionID:      req.SessionID,
+		PID:            req.PID,
+		PIDStart:       req.PIDStart,
+		Since:          now,
+		InheritedFrom:  inheritedFrom,
+		AvgDurationMs:  req.AvgDurationMs,
+	}
+	if req.Mode == ModeAcquire {
+		h.ExpiresAt = now.Add(req.TTL)
+	}
+	s.holders = append(s.holders, h)
+	return *h
+}
+
+func (s *Scheduler) enqueue(req Request) {
+	s.queue = append(s.queue, req)
+	sort.SliceStable(s.queue, func(i, j int) bool {
+		ri, rj := priorityRank(s.queue[i].Priority), priorityRank(s.queue[j].Priority)
+		if ri != rj {
+			return ri > rj
+		}
+		if !s.queue[i].QueuedAt.Equal(s.queue[j].QueuedAt) {
+			return s.queue[i].QueuedAt.Before(s.queue[j].QueuedAt)
+		}
+		return s.queue[i].Token < s.queue[j].Token
+	})
+}
+
+func priorityRank(p Priority) int {
+	if p == PriorityInteractive {
+		return 2
+	}
+	return 1
+}
+
+func (s *Scheduler) waiterStatus(token uint64, metrics platform.MemoryMetrics, now time.Time) (int, string, time.Duration) {
+	if len(s.queue) == 0 {
+		return 0, "", time.Duration(s.cfg.PollSec) * time.Second
+	}
+	_, headReason, headRetry := s.canAdmit(s.queue[0], metrics, now)
+	for i, w := range s.queue {
+		if w.Token == token {
+			if i == 0 {
+				return 1, headReason, headRetry
+			}
+			return i + 1, fmt.Sprintf("queued behind #1 \"%s\" (%s)", s.queue[0].Label, headReason), headRetry
+		}
+	}
+	return 0, "", time.Duration(s.cfg.PollSec) * time.Second
+}
+
+func (s *Scheduler) canAdmit(req Request, metrics platform.MemoryMetrics, now time.Time) (bool, string, time.Duration) {
+	poll := time.Duration(s.cfg.PollSec) * time.Second
+	if poll <= 0 {
+		poll = 60 * time.Second
+	}
+
+	var heldMB int
+	var newest time.Time
+	var heldDescs []string
+
+	for _, h := range s.holders {
+		if h.InheritedFrom != "" || h.Shadow {
+			continue
+		}
+		heldMB += h.EffectiveMB()
+		if h.Since.After(newest) {
+			newest = h.Since
+		}
+		heldDescs = append(heldDescs, describeHolder(*h, now))
+	}
+
+	// Case A: Lone-run exemption — only require free % >= minFreePct.
+	// Deliberately skips the normal-pressure check because a 16 GB host idles at warn pressure.
+	if len(heldDescs) == 0 {
+		if metrics.FreePct < s.cfg.MinFreePct {
+			return false, fmt.Sprintf("memory: %d%% free, need %d%%", metrics.FreePct, s.cfg.MinFreePct), poll
+		}
+		return true, "", 0
+	}
+
+	// Case B: Concurrent admission — all four checks must pass.
+	heldList := strings.Join(heldDescs, ", ")
+	budgetMB := s.cfg.BudgetMB()
+
+	// 1. Budget check (with live usage growth factored into heldMB).
+	if heldMB+req.EstimateMB > budgetMB {
+		return false, fmt.Sprintf("budget: %s of %s GB held by %s; need %s GB",
+			config.FormatGB(heldMB), config.FormatGB(budgetMB), heldList, config.FormatGB(req.EstimateMB)), poll
+	}
+
+	// 2. Settle window after the most recent admission.
+	settle := time.Duration(s.cfg.SettleSec) * time.Second
+	if settle > 0 {
+		elapsed := now.Sub(newest)
+		if elapsed < settle {
+			rem := settle - elapsed
+			return false, fmt.Sprintf("settle: last job started %ds ago, next start %ds after it",
+				int(elapsed.Seconds()), s.cfg.SettleSec), rem
+		}
+	}
+
+	// 3. Kernel memory pressure == normal AND 4. Free % >= minFreePct.
+	var reasons []string
+	if metrics.Pressure != platform.PressureNormal {
+		reasons = append(reasons, fmt.Sprintf("memory pressure %s, need normal to start next to %s", metrics.Pressure, heldList))
+	}
+	if metrics.FreePct < s.cfg.MinFreePct {
+		reasons = append(reasons, fmt.Sprintf("memory: %d%% free, need %d%%", metrics.FreePct, s.cfg.MinFreePct))
+	}
+	if len(reasons) > 0 {
+		return false, strings.Join(reasons, "; "), poll
+	}
+	return true, "", 0
+}
+
+func (s *Scheduler) estimateWaitETA(now time.Time, retry time.Duration) int {
+	if retry > 0 && retry < 60*time.Second {
+		return int(retry.Seconds())
+	}
+	var bestRem int64
+	for _, h := range s.holders {
+		if h.Mode != ModeExec || h.AvgDurationMs <= 0 || h.InheritedFrom != "" {
+			continue
+		}
+		elapsed := now.Sub(h.Since).Milliseconds()
+		rem := h.AvgDurationMs - elapsed
+		if rem > 0 && (bestRem == 0 || rem < bestRem) {
+			bestRem = rem
+		}
+	}
+	if bestRem > 0 {
+		return int(bestRem / 1000)
+	}
+	return 0
+}
+
+func describeHolder(h Holder, now time.Time) string {
+	age := FormatDurationShort(now.Sub(h.Since))
+	weight := config.FormatGB(h.EffectiveMB())
+	if h.Mode == ModeAcquire {
+		rem := FormatDurationShort(h.ExpiresAt.Sub(now))
+		return fmt.Sprintf("\"%s\" (%s GB, acquire, held %s, expires in %s)", h.Label, weight, age, rem)
+	}
+	return fmt.Sprintf("\"%s\" (%s GB, exec pid %d, running %s)", h.Label, weight, h.PID, age)
+}
+
+// FormatDurationShort formats a duration matching heavy-run style (e.g. "45s", "12m", "1h30m").
+func FormatDurationShort(d time.Duration) string {
+	secs := int(d.Seconds())
+	if secs < 0 {
+		secs = 0
+	}
+	if secs >= 3600 {
+		return fmt.Sprintf("%dh%dm", secs/3600, (secs%3600)/60)
+	}
+	if secs >= 60 {
+		return fmt.Sprintf("%dm", secs/60)
+	}
+	return fmt.Sprintf("%ds", secs)
+}
