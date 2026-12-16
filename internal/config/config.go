@@ -29,6 +29,7 @@ const (
 	DefaultDaemonIdleSec   = 600
 	DefaultWaitSec         = 1800
 	DefaultTTLSec          = 7200
+	DefaultNiceDelta       = 0
 
 	fallbackRAMGB = 16.0
 )
@@ -56,6 +57,7 @@ type Config struct {
 	JobCeilingFraction  float64 `json:"jobCeilingFraction"`
 	CriticalStopEnabled bool    `json:"criticalStopEnabled"`
 	DaemonIdleSec       int     `json:"daemonIdleSec"`
+	NiceDelta           int     `json:"niceDelta"`
 
 	HomeDir         string `json:"-"`
 	NoDaemon        bool   `json:"-"`
@@ -79,6 +81,7 @@ type fileConfig struct {
 	JobCeilingFraction  *float64 `json:"jobCeilingFraction"`
 	CriticalStopEnabled *bool    `json:"criticalStopEnabled"`
 	DaemonIdleSec       *int     `json:"daemonIdleSec"`
+	NiceDelta           *int     `json:"niceDelta"`
 }
 
 func ramBytesToGB(totalRAMBytes uint64) float64 {
@@ -182,6 +185,7 @@ func LoadFromHome(home string, totalRAMBytes uint64) (Config, error) {
 		JobCeilingFraction:  0,
 		CriticalStopEnabled: false,
 		DaemonIdleSec:       DefaultDaemonIdleSec,
+		NiceDelta:           DefaultNiceDelta,
 		HomeDir:             home,
 	}
 
@@ -244,6 +248,9 @@ func applyFileConfig(cfg *Config, fc fileConfig) {
 	if fc.DaemonIdleSec != nil {
 		cfg.DaemonIdleSec = *fc.DaemonIdleSec
 	}
+	if fc.NiceDelta != nil {
+		cfg.NiceDelta = *fc.NiceDelta
+	}
 }
 
 func applyEnvOverrides(cfg *Config) error {
@@ -272,6 +279,13 @@ func applyEnvOverrides(cfg *Config) error {
 	}
 	if v := strings.TrimSpace(os.Getenv("BERTH_POLICY")); v != "" {
 		cfg.Policy = v
+	}
+	if v := strings.TrimSpace(os.Getenv("BERTH_NICE")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 || n > 20 {
+			return fmt.Errorf("BERTH_NICE must be an integer 0..20, got %q", v)
+		}
+		cfg.NiceDelta = n
 	}
 	if v := strings.TrimSpace(os.Getenv("BERTH_NO_DAEMON")); v == "1" || strings.EqualFold(v, "true") {
 		cfg.NoDaemon = true
@@ -313,6 +327,9 @@ func validate(cfg Config) error {
 	}
 	if cfg.JobCeilingFraction < 0 || cfg.JobCeilingFraction > 1 {
 		return fmt.Errorf("jobCeilingFraction must be 0..1, got %v", cfg.JobCeilingFraction)
+	}
+	if cfg.NiceDelta < 0 || cfg.NiceDelta > 20 {
+		return fmt.Errorf("niceDelta must be 0..20, got %d", cfg.NiceDelta)
 	}
 	return nil
 }

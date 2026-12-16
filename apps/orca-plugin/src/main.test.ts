@@ -2,8 +2,10 @@ import { afterEach, assert, describe, mockHost, mountWorker, test, type TestWork
 import { makeBusyQueueState, makeSetupNeededState } from './fixtures'
 import {
   candidateBinaryPaths,
+  candidateOrcaCliPaths,
   createBerthWorker,
   findBerthBinary,
+  findOrcaCli,
   type BerthWorkerController,
   type ExecResult,
   type WorkerRuntimeDeps
@@ -34,15 +36,21 @@ function makeWorkerModule(deps: Partial<WorkerRuntimeDeps>) {
 }
 
 describe('binary discovery', () => {
-  test('prefers $BERTH_HOME/bin/berth ahead of PATH and standard install locations', () => {
+  test('prefers $BERTH_HOME/bin/berth ahead of PATH and searches Homebrew, Linuxbrew, local, and GOPATH bins', () => {
     const candidates = candidateBinaryPaths({
-      env: { BERTH_HOME: '/custom/berth', PATH: '/usr/bin:/opt/bin' },
+      env: { BERTH_HOME: '/custom/berth', PATH: '/usr/bin:/opt/bin', GOPATH: '/work/go:/extra/go' },
       platform: 'darwin',
       homedir: () => '/Users/dev'
     })
     assert.equal(candidates[0], '/custom/berth/bin/berth')
     assert.ok(candidates.includes('/usr/bin/berth'))
+    assert.ok(candidates.includes('/Users/dev/.local/bin/berth'))
     assert.ok(candidates.includes('/opt/homebrew/bin/berth'))
+    assert.ok(candidates.includes('/usr/local/bin/berth'))
+    assert.ok(candidates.includes('/home/linuxbrew/.linuxbrew/bin/berth'))
+    assert.ok(candidates.includes('/work/go/bin/berth'))
+    assert.ok(candidates.includes('/extra/go/bin/berth'))
+    assert.ok(candidates.includes('/Users/dev/go/bin/berth'))
 
     const found = findBerthBinary({
       env: { BERTH_HOME: '/custom/berth', PATH: '/usr/bin' },
@@ -51,6 +59,23 @@ describe('binary discovery', () => {
       isExecutable: (p) => p === '/opt/homebrew/bin/berth'
     })
     assert.equal(found, '/opt/homebrew/bin/berth')
+  })
+
+  test('discovers Orca CLI from ORCA_CLI_COMMAND, PATH, app bundle, and ~/.local/bin', () => {
+    const candidates = candidateOrcaCliPaths({
+      env: { ORCA_CLI_COMMAND: '/custom/orca', PATH: '/usr/bin' },
+      homedir: () => '/Users/dev'
+    })
+    assert.equal(candidates[0], '/custom/orca')
+    assert.ok(candidates.includes('/Applications/Orca.app/Contents/Resources/bin/orca'))
+    assert.ok(candidates.includes('/Users/dev/.local/bin/orca'))
+
+    const found = findOrcaCli({
+      env: { PATH: '/usr/bin' },
+      homedir: () => '/Users/dev',
+      isExecutable: (p) => p === '/Applications/Orca.app/Contents/Resources/bin/orca'
+    })
+    assert.equal(found, '/Applications/Orca.app/Contents/Resources/bin/orca')
   })
 })
 
@@ -207,6 +232,64 @@ describe('Berth worker lifecycle, polling & actions', () => {
     const cmdOutput = await worker.command('refresh')
     assert.equal(cmdOutput, 'Berth · 2 waiting')
     assert.deepEqual(worker.refusals, [])
+  })
+
+  test('details command opens Berth panel directly via cached pluginKey from orca plugin list', async () => {
+    const orcaCalls: Array<{ bin: string; args: string[] }> = []
+    const host = mockHost({
+      capabilities: ['settings:own'],
+      settings: { enableOrcaHook: true, pollIntervalMs: 5000 }
+    })
+
+    worker = await mountWorker(
+      makeWorkerModule({
+        env: { BERTH_HOME: '/tmp/berth-details', PATH: '/usr/bin' },
+        platform: 'darwin',
+        arch: 'arm64',
+        homedir: () => '/Users/dev',
+        isExecutable: (p) => p === '/Applications/Orca.app/Contents/Resources/bin/orca',
+        exec: async (bin, args): Promise<ExecResult> => {
+          orcaCalls.push({ bin, args: [...args] })
+          if (args[0] === 'plugin' && args[1] === 'list') {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                ok: true,
+                result: {
+                  plugins: [
+                    { pluginKey: 'stablyai.theme', name: 'Theme', status: 'idle' },
+                    {
+                      pluginKey: 'local.berth',
+                      name: 'Berth',
+                      status: 'running',
+                      panels: [{ id: 'details' }]
+                    }
+                  ]
+                }
+              }),
+              stderr: ''
+            }
+          }
+          if (args[0] === 'plugin' && args[1] === 'open') {
+            return { exitCode: 0, stdout: '{"ok":true}', stderr: '' }
+          }
+          return { exitCode: 1, stdout: '', stderr: 'unexpected' }
+        }
+      }),
+      { host }
+    )
+
+    const first = await worker.command('details')
+    assert.equal(first, true)
+    const second = await worker.command('details')
+    assert.equal(second, true)
+
+    const listCalls = orcaCalls.filter((c) => c.args[0] === 'plugin' && c.args[1] === 'list')
+    const openCalls = orcaCalls.filter((c) => c.args[0] === 'plugin' && c.args[1] === 'open')
+    assert.equal(listCalls.length, 1, 'pluginKey should be resolved once and cached')
+    assert.equal(openCalls.length, 2)
+    assert.deepEqual(openCalls[0].args, ['plugin', 'open', 'local.berth', '--panel', 'details'])
+    assert.deepEqual(openCalls[1].args, ['plugin', 'open', 'local.berth', '--panel', 'details'])
   })
 })
 

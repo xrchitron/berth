@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -238,5 +239,59 @@ func TestRunnerReturnsExit77WhenMemoryCeilingExceeded(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "memory ceiling exceeded") {
 		t.Fatalf("stderr = %q, want memory ceiling message", stderr.String())
+	}
+}
+
+func TestRunnerNiceDeltaDefaultPreservesPriorityAndOptInRaisesNice(t *testing.T) {
+	home := t.TempDir()
+	cfg := baseCfg(home)
+	startRunnerTestDaemon(t, home, cfg, platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal})
+
+	baseNice, err := platform.CurrentProcessNice()
+	if err != nil {
+		t.Fatalf("CurrentProcessNice: %v", err)
+	}
+
+	readChildNice := func(runCfg config.Config, prio gate.Priority) int {
+		var stdout, stderr bytes.Buffer
+		code := runner.Exec(runCfg, runner.ExecOptions{
+			Label:    "nice-check",
+			Class:    "small",
+			Priority: prio,
+			Wait:     5 * time.Second,
+			Argv:     []string{"sh", "-c", "sleep 0.15; ps -o nice= -p $$"},
+			Cwd:      home,
+			Stdout:   &stdout,
+			Stderr:   &stderr,
+		})
+		if code != 0 {
+			t.Fatalf("child exited %d: stderr=%s", code, stderr.String())
+		}
+		got, err := strconv.Atoi(strings.TrimSpace(stdout.String()))
+		if err != nil {
+			t.Fatalf("parse child nice %q: %v", stdout.String(), err)
+		}
+		return got
+	}
+
+	// Default NiceDelta=0 must not alter OS scheduling priority for background jobs.
+	if got := readChildNice(cfg, gate.PriorityBackground); got != baseNice {
+		t.Fatalf("default NiceDelta=0 child nice = %d, want parent nice %d", got, baseNice)
+	}
+
+	// Opt-in NiceDelta=5 raises nice for background jobs.
+	optInCfg := cfg
+	optInCfg.NiceDelta = 5
+	wantOptIn := baseNice + 5
+	if maxNice := platform.MaxNiceValue(); wantOptIn > maxNice {
+		wantOptIn = maxNice
+	}
+	if got := readChildNice(optInCfg, gate.PriorityBackground); got != wantOptIn {
+		t.Fatalf("opt-in NiceDelta=5 background child nice = %d, want %d", got, wantOptIn)
+	}
+
+	// Interactive jobs never get niced even when NiceDelta > 0.
+	if got := readChildNice(optInCfg, gate.PriorityInteractive); got != baseNice {
+		t.Fatalf("interactive child nice = %d, want parent nice %d", got, baseNice)
 	}
 }

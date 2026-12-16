@@ -198,6 +198,7 @@ data class SetupAgentResult(
     val agent: String,
     val hookInstalled: Boolean,
     val skillInstalled: Boolean,
+    val skipped: Boolean = false,
     val configPath: String,
     val note: String
 )
@@ -207,6 +208,7 @@ data class SetupResponse(
     val action: String,
     val dryRun: Boolean,
     val binaryPath: String,
+    val summary: String = "",
     val agents: List<SetupAgentResult> = emptyList()
 )
 

@@ -134,6 +134,7 @@ async function createIsolatedSandbox(): Promise<IsolatedSandbox> {
     CLAUDE_CONFIG_DIR: claudeDir,
     CODEX_HOME: codexDir,
     BERTH_AGY_CONFIG_DIR: agyDir,
+    BERTH_AGENT_LOOKUP_PATH_ONLY: '1',
     BERTH_BUDGET_GB: '4.0',
     BERTH_SETTLE: '1',
     BERTH_MIN_FREE: '1',
@@ -311,6 +312,11 @@ describe('real Go binary <-> Orca plugin worker E2E integration', () => {
 
   test('configures and removes isolated agent hooks and skills via setupHooks and removeHooks', async () => {
     const sb = await createIsolatedSandbox()
+    // Simulate all three agents present on this machine.
+    await mkdir(sb.claudeDir, { recursive: true })
+    await mkdir(sb.codexDir, { recursive: true })
+    await mkdir(sb.agyDir, { recursive: true })
+
     worker = await mountRealBerthWorker(sb)
     await worker.request('berth.view.get')
 
@@ -341,6 +347,32 @@ describe('real Go binary <-> Orca plugin worker E2E integration', () => {
     for (const check of afterRemoveChecks ?? []) {
       assert.equal(check.installed, false, `expected ${check.id} to be removed`)
     }
+  })
+
+  test('auto-detects present agents, skips absent agents without creating dirs, and keeps doctor green', async () => {
+    const sb = await createIsolatedSandbox()
+    // Only Claude Code exists in this isolated home directory.
+    await mkdir(sb.claudeDir, { recursive: true })
+
+    worker = await mountRealBerthWorker(sb)
+    await worker.request('berth.view.get')
+
+    const setupRes = await worker.request('berth.setupHooks')
+    assert.equal(setupRes.ok, true)
+    await access(path.join(sb.claudeDir, 'settings.json'))
+
+    // Absent agents must not have directories created.
+    await assert.rejects(() => access(sb.codexDir))
+    await assert.rejects(() => access(sb.agyDir))
+
+    const byId = new Map((setupRes.state.doctor?.checks ?? []).map((c) => [c.id, c]))
+    assert.equal(byId.get('hook.claude')?.status, 'ok')
+    assert.equal(byId.get('hook.claude')?.installed, true)
+    assert.equal(byId.get('hook.codex')?.status, 'ok')
+    assert.equal(byId.get('hook.codex')?.installed, false)
+    assert.equal(byId.get('hook.agy')?.status, 'ok')
+    assert.equal(byId.get('hook.agy')?.installed, false)
+    assert.equal(byId.get('skills')?.status, 'ok')
   })
 
   test('tracks active and shadow leases, running and waiting jobs, P90 learned weights, shadow telemetry, releaseLease, and resetStats end to end', async () => {

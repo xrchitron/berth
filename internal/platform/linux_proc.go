@@ -48,6 +48,7 @@ func readLinuxMemoryMetrics(procRoot, cgroupRoot string) (MemoryMetrics, error) 
 		FreePct:        freePct,
 		Pressure:       pressure,
 		TotalBytes:     totalBytes,
+		TotalMB:        int(totalBytes / (1024 * 1024)),
 		FreeSource:     freeSource,
 		PressureSource: pressureSource,
 	}, nil

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -129,12 +130,47 @@ func lookupProcessInfo(pid int) (ppid int, comm string, startTime string, ok boo
 	return p, c, st, true
 }
 
-// ApplyBackgroundPriority sets nice +10 on a child process group so interactive tools stay responsive.
-func ApplyBackgroundPriority(pgid int) error {
-	if pgid <= 0 {
+// MaxNiceValue returns the highest allowed POSIX nice value on this OS (19 on Linux, 20 on macOS).
+func MaxNiceValue() int {
+	if runtime.GOOS == "linux" {
+		return 19
+	}
+	return 20
+}
+
+// CurrentProcessNice returns the current process's normalized nice value (-20..20).
+// On Linux, unix.Getpriority invokes raw SYS_GETPRIORITY which returns 1..40 (20 - nice).
+func CurrentProcessNice() (int, error) {
+	return normalizedGetpriority(unix.PRIO_PROCESS, 0)
+}
+
+func normalizedGetpriority(which, who int) (int, error) {
+	raw, err := unix.Getpriority(which, who)
+	if err != nil {
+		return 0, err
+	}
+	if runtime.GOOS == "linux" {
+		return 20 - raw, nil
+	}
+	return raw, nil
+}
+
+// ApplyBackgroundPriority raises the nice value on a child process group by niceDelta (1..20).
+// When niceDelta <= 0, OS scheduling priority is left untouched so Apple Silicon P-core eligibility
+// is preserved by default.
+func ApplyBackgroundPriority(pgid int, niceDelta int) error {
+	if pgid <= 0 || niceDelta <= 0 {
 		return nil
 	}
-	return unix.Setpriority(unix.PRIO_PGRP, pgid, 10)
+	cur, err := normalizedGetpriority(unix.PRIO_PGRP, pgid)
+	if err != nil {
+		cur = 0
+	}
+	target := cur + niceDelta
+	if maxNice := MaxNiceValue(); target > maxNice {
+		target = maxNice
+	}
+	return unix.Setpriority(unix.PRIO_PGRP, pgid, target)
 }
 
 // TerminateProcessTree sends SIGTERM to the process group and any escaped descendants,
@@ -168,7 +204,8 @@ func TerminateProcessTree(rootPID int, pgid int, grace time.Duration) {
 	}
 }
 
-// ListRunningTestProcesses finds active node/bun jest, vitest, or playwright processes.
+// ListRunningTestProcesses finds active test runner processes across ecosystems
+// (Node/Bun jest/vitest/playwright, Go test, Cargo/rustc, pytest, xcodebuild, swift-test, java/gradle, rspec).
 func ListRunningTestProcesses() []RunningProcess {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -176,8 +213,12 @@ func ListRunningTestProcesses() []RunningProcess {
 	if err != nil {
 		return nil
 	}
+	return parseRunningTestProcesses(string(out), os.Getpid())
+}
+
+func parseRunningTestProcesses(psOutput string, selfPID int) []RunningProcess {
 	var procs []RunningProcess
-	for _, line := range strings.Split(string(out), "\n") {
+	for _, line := range strings.Split(psOutput, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
 			continue
@@ -187,18 +228,14 @@ func ListRunningTestProcesses() []RunningProcess {
 			continue
 		}
 		pid, err := strconv.Atoi(fields[0])
-		if err != nil {
+		if err != nil || pid == selfPID {
 			continue
 		}
-		bin := filepath.Base(fields[2])
-		if bin != "node" && bin != "bun" {
+		argv := fields[2:]
+		if !isObservedTestProcess(argv) {
 			continue
 		}
-		cmdText := strings.Join(fields[2:], " ")
-		lower := strings.ToLower(cmdText)
-		if !strings.Contains(lower, "jest") && !strings.Contains(lower, "vitest") && !strings.Contains(lower, "playwright") {
-			continue
-		}
+		cmdText := strings.Join(argv, " ")
 		if len(cmdText) > 140 {
 			cmdText = cmdText[:140]
 		}
@@ -211,17 +248,94 @@ func ListRunningTestProcesses() []RunningProcess {
 	return procs
 }
 
-// ListDockerComposeProjects summarizes running docker compose projects.
+func isObservedTestProcess(argv []string) bool {
+	if len(argv) == 0 {
+		return false
+	}
+	rawBin := argv[0]
+	bin := strings.ToLower(filepath.Base(rawBin))
+	cmdText := strings.ToLower(strings.Join(argv, " "))
+
+	switch bin {
+	case "berth", "ps", "grep", "egrep", "fgrep", "rg", "sh", "bash", "zsh", "fish":
+		return false
+	case "node", "bun":
+		return strings.Contains(cmdText, "jest") || strings.Contains(cmdText, "vitest") || strings.Contains(cmdText, "playwright")
+	case "jest", "vitest", "playwright", "pytest", "py.test", "rspec", "swift-test", "xctest", "rustc":
+		return true
+	case "go":
+		return len(argv) >= 2 && argv[1] == "test"
+	case "cargo":
+		for _, a := range argv[1:] {
+			if strings.HasPrefix(a, "-") {
+				continue
+			}
+			return a == "test" || a == "t" || a == "build" || a == "b"
+		}
+		return false
+	case "xcodebuild":
+		return strings.Contains(cmdText, " test") || strings.Contains(cmdText, " build") || strings.Contains(cmdText, " archive")
+	case "swift":
+		for _, a := range argv[1:] {
+			if strings.HasPrefix(a, "-") {
+				continue
+			}
+			return a == "test" || a == "build"
+		}
+		return false
+	case "gradle", "gradlew":
+		return true
+	case "java":
+		return strings.Contains(cmdText, "gradle") || strings.Contains(cmdText, "junit") ||
+			strings.Contains(cmdText, "surefire") || strings.Contains(cmdText, "maven")
+	case "ruby":
+		return strings.Contains(cmdText, "rspec")
+	}
+
+	if strings.HasPrefix(bin, "python") {
+		return strings.Contains(cmdText, "-m pytest") || strings.Contains(cmdText, "/pytest") || strings.Contains(cmdText, " pytest")
+	}
+	// Compiled Go test binaries end in `.test` (e.g. /tmp/go-build.../gate.test -test.v).
+	if strings.HasSuffix(bin, ".test") {
+		return true
+	}
+	// Compiled Cargo test binaries run from target/{debug,release}/deps/.
+	if strings.Contains(rawBin, "/target/debug/deps/") || strings.Contains(rawBin, "/target/release/deps/") {
+		return true
+	}
+	return false
+}
+
+// ListDockerComposeProjects summarizes running docker or podman compose projects.
+// Returns ErrContainerRuntimeNotInstalled when neither docker nor podman CLI exists on PATH.
 func ListDockerComposeProjects() ([]ComposeProject, error) {
+	runtimeName := ""
+	runtimeBin := ""
+	for _, cand := range []string{"docker", "podman"} {
+		if p, err := exec.LookPath(cand); err == nil {
+			runtimeName = cand
+			runtimeBin = p
+			break
+		}
+	}
+	if runtimeBin == "" {
+		return nil, ErrContainerRuntimeNotInstalled
+	}
+
+	formatTpl := `{{.Label "com.docker.compose.project"}}|{{.Status}}`
+	if runtimeName == "podman" {
+		formatTpl = `{{index .Labels "com.docker.compose.project"}}|{{.Status}}`
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "docker", "ps",
+	out, err := exec.CommandContext(ctx, runtimeBin, "ps",
 		"--filter", "label=com.docker.compose.project",
-		"--format", `{{.Label "com.docker.compose.project"}}|{{.Status}}`).CombinedOutput()
+		"--format", formatTpl).CombinedOutput()
 	if err != nil {
-		firstLine := strings.SplitN(strings.TrimSpace(string(out)), "\n", 2)[0]
+		firstLine := firstNonEmptyLine(string(out))
 		if firstLine == "" {
-			firstLine = err.Error()
+			firstLine = firstNonEmptyLine(err.Error())
 		}
 		return nil, fmt.Errorf("%s", firstLine)
 	}
@@ -238,7 +352,7 @@ func ListDockerComposeProjects() ([]ComposeProject, error) {
 			continue
 		}
 		counts[parts[0]]++
-		// docker ps lists newest first, so the last status seen is the oldest container.
+		// docker/podman ps lists newest first, so the last status seen is the oldest container.
 		oldest[parts[0]] = parts[1]
 	}
 
@@ -252,4 +366,14 @@ func ListDockerComposeProjects() ([]ComposeProject, error) {
 	}
 	sort.Slice(projects, func(i, j int) bool { return projects[i].Project < projects[j].Project })
 	return projects, nil
+}
+
+func firstNonEmptyLine(s string) string {
+	for _, line := range strings.Split(s, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }

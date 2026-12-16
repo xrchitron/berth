@@ -383,3 +383,332 @@ func TestDynamicUsageGrowthPreventsOversubscription(t *testing.T) {
 		t.Fatalf("expected budget wait due to dynamic usage growth, got granted=%v reason=%q", w.Granted, w.Reason)
 	}
 }
+
+func TestHeadroomAwareSettleBypassAcross16GBAnd64GBHosts(t *testing.T) {
+	const mib = uint64(1024 * 1024)
+
+	cases := []struct {
+		name           string
+		totalMB        int
+		budgetGB       float64
+		minFreePct     int
+		freePct        int
+		pressure       platform.PressureLevel
+		holderEstMB    int
+		holderCurMB    int
+		incomingEstMB  int
+		wantAdmitted   bool
+		wantReasonSub  string
+	}{
+		{
+			name:          "16 GB Mac at 46% free still enforces 30s settle",
+			totalMB:       16384,
+			budgetGB:      4.3,
+			minFreePct:    25, // floor = 4096 MB; floor+4096 = 8192 MB; free = 7536 MB
+			freePct:       46,
+			pressure:      platform.PressureNormal,
+			holderEstMB:   1536,
+			holderCurMB:   0,
+			incomingEstMB: 512,
+			wantAdmitted:  false,
+			wantReasonSub: "settle",
+		},
+		{
+			name:          "16 GB Mac at 60% free with ramping holder still enforces 30s settle",
+			totalMB:       16384,
+			budgetGB:      4.3,
+			minFreePct:    25, // floor+4096 = 8192 MB; free = 9830 MB; 9830 - 1536 - 512 = 7782 < 8192
+			freePct:       60,
+			pressure:      platform.PressureNormal,
+			holderEstMB:   1536,
+			holderCurMB:   0,
+			incomingEstMB: 512,
+			wantAdmitted:  false,
+			wantReasonSub: "settle",
+		},
+		{
+			name:          "64 GB Mac at 65% free bypasses 30s settle immediately",
+			totalMB:       65536,
+			budgetGB:      24.5,
+			minFreePct:    14, // floor = 9175 MB; floor+4096 = 13271 MB; free = 42598 MB
+			freePct:       65,
+			pressure:      platform.PressureNormal,
+			holderEstMB:   2048,
+			holderCurMB:   0,
+			incomingEstMB: 2048,
+			wantAdmitted:  true,
+		},
+		{
+			name:          "64 GB Mac enforces 30s settle when headroom drops within 4 GB of floor",
+			totalMB:       65536,
+			budgetGB:      24.5,
+			minFreePct:    14, // floor+4096 = 13271 MB; free@25% = 16384 MB; 16384 - 2048 - 2048 = 12288 < 13271
+			freePct:       25,
+			pressure:      platform.PressureNormal,
+			holderEstMB:   2048,
+			holderCurMB:   0,
+			incomingEstMB: 2048,
+			wantAdmitted:  false,
+			wantReasonSub: "settle",
+		},
+		{
+			name:          "64 GB Mac bypasses settle once active holder has materialized its RAM",
+			totalMB:       65536,
+			budgetGB:      24.5,
+			minFreePct:    14, // floor+4096 = 13271 MB; free@25% = 16384 MB; unmaterialized = 0; 16384 - 2048 = 14336 >= 13271
+			freePct:       25,
+			pressure:      platform.PressureNormal,
+			holderEstMB:   2048,
+			holderCurMB:   2048,
+			incomingEstMB: 2048,
+			wantAdmitted:  true,
+		},
+		{
+			name:          "64 GB Mac under warn pressure never bypasses settle",
+			totalMB:       65536,
+			budgetGB:      24.5,
+			minFreePct:    14,
+			freePct:       65,
+			pressure:      platform.PressureWarn,
+			holderEstMB:   2048,
+			holderCurMB:   0,
+			incomingEstMB: 2048,
+			wantAdmitted:  false,
+			wantReasonSub: "settle",
+		},
+		{
+			name:          "unknown TotalMB=0 never bypasses settle",
+			totalMB:       0,
+			budgetGB:      24.5,
+			minFreePct:    14,
+			freePct:       80,
+			pressure:      platform.PressureNormal,
+			holderEstMB:   1024,
+			holderCurMB:   0,
+			incomingEstMB: 512,
+			wantAdmitted:  false,
+			wantReasonSub: "settle",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := gate.NewScheduler(config.Config{
+				BudgetGB:   tc.budgetGB,
+				MinFreePct: tc.minFreePct,
+				SettleSec:  30,
+				PollSec:    60,
+			})
+			t0 := time.Unix(2000, 0)
+			metrics := platform.MemoryMetrics{
+				FreePct:    tc.freePct,
+				Pressure:   tc.pressure,
+				TotalBytes: uint64(tc.totalMB) * mib,
+				TotalMB:    tc.totalMB,
+			}
+
+			first := s.TryAdmitOrEnqueue(gate.Request{
+				Token:      1,
+				Mode:       gate.ModeExec,
+				Label:      "first job",
+				EstimateMB: tc.holderEstMB,
+				Priority:   gate.PriorityBackground,
+			}, metrics, t0)
+			if !first.Granted {
+				t.Fatalf("first job unexpectedly waited: %s", first.Reason)
+			}
+			if tc.holderCurMB > 0 {
+				s.UpdateUsage(first.Holder.ID, tc.holderCurMB)
+			}
+
+			second := s.TryAdmitOrEnqueue(gate.Request{
+				Token:      2,
+				Mode:       gate.ModeExec,
+				Label:      "second job",
+				EstimateMB: tc.incomingEstMB,
+				Priority:   gate.PriorityBackground,
+			}, metrics, t0.Add(2*time.Second))
+
+			if second.Granted != tc.wantAdmitted {
+				t.Fatalf("second.Granted = %v (reason=%q), want %v", second.Granted, second.Reason, tc.wantAdmitted)
+			}
+			if !tc.wantAdmitted && tc.wantReasonSub != "" && !strings.Contains(second.Reason, tc.wantReasonSub) {
+				t.Fatalf("second.Reason = %q, want substring %q", second.Reason, tc.wantReasonSub)
+			}
+		})
+	}
+
+	// Verify 4 parallel 2 GB jobs admit immediately on a 64 GB host at 65% free with zero 30s waits.
+	t.Run("64 GB Mac admits 4 parallel 2 GB jobs with zero settle wait", func(t *testing.T) {
+		s := gate.NewScheduler(config.Config{
+			BudgetGB:   24.5,
+			MinFreePct: 14,
+			SettleSec:  30,
+			PollSec:    60,
+		})
+		t0 := time.Unix(3000, 0)
+		metrics := platform.MemoryMetrics{
+			FreePct:    65,
+			Pressure:   platform.PressureNormal,
+			TotalBytes: 65536 * mib,
+			TotalMB:    65536,
+		}
+		for i := 1; i <= 4; i++ {
+			dec := s.TryAdmitOrEnqueue(gate.Request{
+				Token:      uint64(i),
+				Mode:       gate.ModeExec,
+				Label:      "parallel test",
+				EstimateMB: 2048,
+				Priority:   gate.PriorityBackground,
+			}, metrics, t0.Add(time.Duration(i)*time.Second))
+			if !dec.Granted {
+				t.Fatalf("job #%d should admit immediately on 64 GB host, got wait: %s", i, dec.Reason)
+			}
+		}
+	})
+}
+
+func TestInheritedExecLiveUsageIsCountedForOtherSessions(t *testing.T) {
+	const mib = uint64(1024 * 1024)
+
+	t.Run("16 GB host counts inherited child CurrentMB against other sessions while keeping S8 deadlock-free", func(t *testing.T) {
+		s := testScheduler() // 4.3 GB (4403 MB) budget
+		t0 := time.Unix(4000, 0)
+		metrics := platform.MemoryMetrics{
+			FreePct:    45,
+			Pressure:   platform.PressureNormal,
+			TotalBytes: 16384 * mib,
+			TotalMB:    16384,
+		}
+
+		// Session A acquires a 1.5 GB stack lease.
+		acq := s.TryAdmitOrEnqueue(gate.Request{
+			Token:      1,
+			Mode:       gate.ModeAcquire,
+			Label:      "stack-a",
+			EstimateMB: 1536,
+			SessionID:  "claude:9001|t0",
+			TTL:        time.Hour,
+		}, metrics, t0)
+		if !acq.Granted {
+			t.Fatalf("acquire failed: %s", acq.Reason)
+		}
+
+		// Session A launches an inherited child exec (2.0 GB static estimate) — admitted immediately without double counting.
+		child := s.TryAdmitOrEnqueue(gate.Request{
+			Token:      2,
+			Mode:       gate.ModeExec,
+			Label:      "integration-a",
+			EstimateMB: 2048,
+			SessionID:  "claude:9001|t0",
+			Priority:   gate.PriorityBackground,
+		}, metrics, t0.Add(1*time.Second))
+		if !child.Granted || !child.Inherited {
+			t.Fatalf("expected immediate inherited grant, got %+v", child)
+		}
+		if got := s.HeldMB(); got != 1536 {
+			t.Fatalf("HeldMB() before usage report = %d, want 1536", got)
+		}
+
+		// Child process reports real measured phys_footprint = 2048 MB.
+		s.UpdateUsage(child.Holder.ID, 2048)
+		if got := s.HeldMB(); got != 1536+2048 {
+			t.Fatalf("HeldMB() after usage report = %d, want %d", got, 1536+2048)
+		}
+
+		// Session B tries to start a 1.5 GB job past settle: 3584 + 1536 = 5120 > 4403 -> waits on budget!
+		other := s.TryAdmitOrEnqueue(gate.Request{
+			Token:      3,
+			Mode:       gate.ModeExec,
+			Label:      "other-session-job",
+			EstimateMB: 1536,
+			SessionID:  "claude:9002|t0",
+			Priority:   gate.PriorityBackground,
+		}, metrics, t0.Add(40*time.Second))
+		if other.Granted || !strings.Contains(other.Reason, "budget") {
+			t.Fatalf("expected Session B to wait on budget due to inherited child usage, got granted=%v reason=%q", other.Granted, other.Reason)
+		}
+		if !strings.Contains(other.Reason, "integration-a") {
+			t.Fatalf("expected budget wait reason to cite active inherited child, got %q", other.Reason)
+		}
+
+		// Session A itself can still run another command under its own lease (no deadlock).
+		child2 := s.TryAdmitOrEnqueue(gate.Request{
+			Token:      4,
+			Mode:       gate.ModeExec,
+			Label:      "smoke-a",
+			EstimateMB: 512,
+			SessionID:  "claude:9001|t0",
+			Priority:   gate.PriorityBackground,
+		}, metrics, t0.Add(41*time.Second))
+		if !child2.Granted || !child2.Inherited {
+			t.Fatalf("expected Session A second inherited exec to remain deadlock-free, got %+v", child2)
+		}
+
+		// Once child finishes and is released, Session B fits (1536 + 1536 <= 4403) and is admitted!
+		s.ReleaseHolder(child.Holder.ID)
+		s.ReleaseHolder(child2.Holder.ID)
+		granted := s.EvaluateQueue(metrics, t0.Add(80*time.Second))
+		if len(granted) != 1 || granted[0].Holder.Label != "other-session-job" {
+			t.Fatalf("expected Session B to be admitted after child release, got %+v", granted)
+		}
+	})
+
+	t.Run("64 GB host accounts for heavy inherited build across two worktree sessions", func(t *testing.T) {
+		s := gate.NewScheduler(config.Config{
+			BudgetGB:   24.5, // 25088 MB
+			MinFreePct: 14,
+			SettleSec:  30,
+			PollSec:    60,
+		})
+		t0 := time.Unix(5000, 0)
+		metrics := platform.MemoryMetrics{
+			FreePct:    65,
+			Pressure:   platform.PressureNormal,
+			TotalBytes: 65536 * mib,
+			TotalMB:    65536,
+		}
+
+		acq := s.TryAdmitOrEnqueue(gate.Request{
+			Token:      1,
+			Mode:       gate.ModeAcquire,
+			Label:      "worktree-1-stack",
+			EstimateMB: 4096,
+			SessionID:  "claude:101|t0",
+			TTL:        time.Hour,
+		}, metrics, t0)
+		if !acq.Granted {
+			t.Fatalf("acquire failed: %s", acq.Reason)
+		}
+
+		build := s.TryAdmitOrEnqueue(gate.Request{
+			Token:      2,
+			Mode:       gate.ModeExec,
+			Label:      "worktree-1-build",
+			EstimateMB: 4096,
+			SessionID:  "claude:101|t0",
+			Priority:   gate.PriorityBackground,
+		}, metrics, t0.Add(1*time.Second))
+		if !build.Granted || !build.Inherited {
+			t.Fatalf("expected inherited build grant, got %+v", build)
+		}
+		// Build grows to 18 GB live footprint: total held = 4 + 18 = 22 GB (22528 MB).
+		s.UpdateUsage(build.Holder.ID, 18432)
+		if got := s.HeldMB(); got != 22528 {
+			t.Fatalf("HeldMB() = %d, want 22528", got)
+		}
+
+		// Session 2 requests a 4 GB build: 22528 + 4096 = 26624 > 25088 -> waits on budget!
+		s2 := s.TryAdmitOrEnqueue(gate.Request{
+			Token:      3,
+			Mode:       gate.ModeExec,
+			Label:      "worktree-2-build",
+			EstimateMB: 4096,
+			SessionID:  "claude:202|t0",
+			Priority:   gate.PriorityBackground,
+		}, metrics, t0.Add(5*time.Second))
+		if s2.Granted || !strings.Contains(s2.Reason, "budget") {
+			t.Fatalf("expected worktree-2 to wait on budget (22 + 4 > 24.5 GB), got granted=%v reason=%q", s2.Granted, s2.Reason)
+		}
+	})
+}

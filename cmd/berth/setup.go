@@ -39,6 +39,7 @@ func parseSetupArgs(args []string) (setup.Options, bool, int) {
 	var opts setup.Options
 	var asJSON bool
 	var agentsRaw string
+	var agentsFlagSet bool
 
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -65,6 +66,7 @@ func parseSetupArgs(args []string) (setup.Options, bool, int) {
 				return opts, false, runner.ExitUsage
 			}
 			agentsRaw = v
+			agentsFlagSet = true
 		case "--remove":
 			opts.Remove = true
 		case "--dry-run":
@@ -79,12 +81,14 @@ func parseSetupArgs(args []string) (setup.Options, bool, int) {
 		}
 	}
 
-	agents, err := setup.ParseAgents(agentsRaw)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "berth setup: %v\n", err)
-		return opts, false, runner.ExitUsage
+	if agentsFlagSet {
+		agents, err := setup.ParseAgents(agentsRaw)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "berth setup: %v\n", err)
+			return opts, false, runner.ExitUsage
+		}
+		opts.Agents = agents
 	}
-	opts.Agents = agents
 	return opts, asJSON, 0
 }
 
@@ -96,11 +100,15 @@ func printHumanSetup(res setup.Result) {
 	fmt.Printf("%sberth setup (%s) using %s\n", prefix, res.Action, res.BinaryPath)
 	for _, a := range res.Agents {
 		hookState := "removed"
-		if a.HookInstalled {
+		if a.Skipped {
+			hookState = "skipped"
+		} else if a.HookInstalled {
 			hookState = "installed"
 		}
 		skillState := "removed"
-		if a.SkillInstalled {
+		if a.Skipped {
+			skillState = "skipped"
+		} else if a.SkillInstalled {
 			skillState = "installed"
 		}
 		line := fmt.Sprintf("  %-6s hook=%-9s skill=%-9s (%s)", a.Agent, hookState, skillState, a.ConfigPath)
@@ -108,5 +116,8 @@ func printHumanSetup(res setup.Result) {
 			line += " — " + a.Note
 		}
 		fmt.Println(line)
+	}
+	if res.Summary != "" {
+		fmt.Println(res.Summary)
 	}
 }

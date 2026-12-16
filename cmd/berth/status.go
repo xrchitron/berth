@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -107,11 +108,14 @@ func cmdStatus(args []string) int {
 		return runner.ExitOK
 	}
 
-	// Enrich full views with swap, running test processes, and docker compose projects (kept out of daemon tick loop and fast status bars).
+	// Enrich full views with swap, running test processes, and docker/podman compose projects (kept out of daemon tick loop and fast status bars).
 	status.Swap = platform.ReadSwapSummary()
 	status.TestProcesses = platform.ListRunningTestProcesses()
+	composeNotInstalled := false
 	if projects, cerr := platform.ListDockerComposeProjects(); cerr == nil {
 		status.ComposeProjects = projects
+	} else if errors.Is(cerr, platform.ErrContainerRuntimeNotInstalled) {
+		composeNotInstalled = true
 	} else {
 		status.ComposeError = cerr.Error()
 	}
@@ -123,7 +127,7 @@ func cmdStatus(args []string) int {
 		return runner.ExitOK
 	}
 
-	printHumanStatus(status)
+	printHumanStatus(status, composeNotInstalled)
 	return runner.ExitOK
 }
 
@@ -209,7 +213,7 @@ func formatTmuxStatus(st *daemon.StatusResponse) string {
 	return fmt.Sprintf("#[fg=green]●#[default] Berth %d%%", freePct)
 }
 
-func printHumanStatus(st *daemon.StatusResponse) {
+func printHumanStatus(st *daemon.StatusResponse, composeNotInstalled bool) {
 	fmt.Printf("held:    %s of %s GB, %s GB left (policy: %s, mode: %s)\n",
 		config.FormatGB(st.HeldMB), config.FormatGB(st.BudgetMB), config.FormatGB(st.RemainingMB), st.Policy, st.Mode)
 
@@ -252,7 +256,9 @@ func printHumanStatus(st *daemon.StatusResponse) {
 	}
 
 	fmt.Println("docker compose:")
-	if st.ComposeError != "" {
+	if composeNotInstalled {
+		fmt.Println("  none (docker not installed)")
+	} else if st.ComposeError != "" {
 		fmt.Printf("  unavailable: %s\n", strings.TrimSpace(st.ComposeError))
 	} else if len(st.ComposeProjects) == 0 {
 		fmt.Println("  none")

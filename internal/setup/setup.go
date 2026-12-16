@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -16,7 +17,9 @@ const (
 	AgentCodex  = "codex"
 	AgentAgy    = "agy"
 
-	codexTrustNote = "Run /hooks in Codex once to trust the hook"
+	codexTrustNote      = "Run /hooks in Codex once to trust the hook"
+	agentAbsentNote     = "not installed on this machine"
+	noAgentsSummaryNote = "No supported agents detected on this machine; pass --agents claude,codex,agy to install explicitly."
 )
 
 // AllAgents defines the canonical ordering of supported coding agents.
@@ -32,6 +35,7 @@ type Options struct {
 	ClaudeDir    string
 	CodexDir     string
 	AgyConfigDir string
+	LookPath     func(binary string) bool
 }
 
 // AgentResult matches the shared JSON contract for each agent in `berth setup --json`.
@@ -39,6 +43,7 @@ type AgentResult struct {
 	Agent          string `json:"agent"`
 	HookInstalled  bool   `json:"hookInstalled"`
 	SkillInstalled bool   `json:"skillInstalled"`
+	Skipped        bool   `json:"skipped,omitempty"`
 	ConfigPath     string `json:"configPath"`
 	Note           string `json:"note"`
 }
@@ -49,6 +54,7 @@ type Result struct {
 	Action     string        `json:"action"`
 	DryRun     bool          `json:"dryRun"`
 	BinaryPath string        `json:"binaryPath"`
+	Summary    string        `json:"summary,omitempty"`
 	Agents     []AgentResult `json:"agents"`
 }
 
@@ -139,11 +145,63 @@ func ParseAgents(raw string) ([]string, error) {
 	return out, nil
 }
 
+// IsAgentPresent reports whether an agent appears to be installed on this machine,
+// either via an existing config directory or a reachable CLI binary.
+func IsAgentPresent(agent string, opts Options) bool {
+	cfgPath, _, err := ResolveAgentPaths(agent, opts)
+	if err == nil && dirExists(filepath.Dir(cfgPath)) {
+		return true
+	}
+	binName := agentBinaryName(agent)
+	if binName == "" {
+		return false
+	}
+	if opts.LookPath != nil {
+		return opts.LookPath(binName)
+	}
+	return defaultAgentBinaryPresent(binName)
+}
+
+func agentBinaryName(agent string) string {
+	switch agent {
+	case AgentClaude:
+		return "claude"
+	case AgentCodex:
+		return "codex"
+	case AgentAgy:
+		return "agy"
+	default:
+		return ""
+	}
+}
+
+func defaultAgentBinaryPresent(binName string) bool {
+	if _, err := exec.LookPath(binName); err == nil {
+		return true
+	}
+	if v := strings.TrimSpace(os.Getenv("BERTH_AGENT_LOOKUP_PATH_ONLY")); v == "1" || strings.EqualFold(v, "true") {
+		return false
+	}
+	dirs := []string{"/opt/homebrew/bin", "/usr/local/bin"}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		dirs = append([]string{filepath.Join(home, ".local", "bin")}, dirs...)
+	}
+	for _, dir := range dirs {
+		cand := filepath.Join(dir, binName)
+		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // Run installs or removes berth hooks and skills for the requested agents without clobbering
-// unrelated hooks, keys, or key ordering.
+// unrelated hooks, keys, or key ordering. When opts.Agents is empty during install, only
+// agents detected on this machine are configured and absent agents are skipped cleanly.
 func Run(opts Options) (Result, error) {
+	explicitAgents := len(opts.Agents) > 0
 	agents := opts.Agents
-	if len(agents) == 0 {
+	if !explicitAgents {
 		agents = AllAgents
 	}
 	binPath := opts.BinaryPath
@@ -173,7 +231,32 @@ func Run(opts Options) (Result, error) {
 	}
 
 	var firstErr error
+	detectedCount := 0
 	for _, agent := range agents {
+		if !opts.Remove && !explicitAgents && !IsAgentPresent(agent, opts) {
+			cfgPath, _, err := ResolveAgentPaths(agent, opts)
+			if err != nil {
+				res.OK = false
+				if firstErr == nil {
+					firstErr = err
+				}
+				res.Agents = append(res.Agents, AgentResult{
+					Agent: agent,
+					Note:  err.Error(),
+				})
+				continue
+			}
+			res.Agents = append(res.Agents, AgentResult{
+				Agent:          agent,
+				HookInstalled:  false,
+				SkillInstalled: false,
+				Skipped:        true,
+				ConfigPath:     cfgPath,
+				Note:           agentAbsentNote,
+			})
+			continue
+		}
+		detectedCount++
 		ar, err := applyAgent(agent, binPath, opts)
 		if err != nil {
 			res.OK = false
@@ -183,6 +266,9 @@ func Run(opts Options) (Result, error) {
 			ar.Note = err.Error()
 		}
 		res.Agents = append(res.Agents, ar)
+	}
+	if !opts.Remove && !explicitAgents && detectedCount == 0 && firstErr == nil {
+		res.Summary = noAgentsSummaryNote
 	}
 	return res, firstErr
 }
@@ -604,4 +690,9 @@ func atomicWriteConfig(target string, data []byte) error {
 func fileExists(path string) bool {
 	fi, err := os.Stat(path)
 	return err == nil && !fi.IsDir()
+}
+
+func dirExists(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && fi.IsDir()
 }

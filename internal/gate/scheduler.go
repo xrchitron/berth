@@ -48,9 +48,21 @@ type Holder struct {
 	AvgDurationMs  int64     `json:"avgDurationMs,omitempty"`
 }
 
-// EffectiveMB returns max(EstimateMB, CurrentMB) so growing jobs cannot cause oversubscription.
+const settleBypassMarginMB = 4096
+
+// EffectiveMB returns the holder's memory budget contribution in MB.
+// Shadow holders contribute 0. Inherited exec holders contribute only their live measured
+// CurrentMB (0 until reported via usage) so same-session commands are never double-charged
+// against their parent lease while other sessions still observe actual RAM consumption.
+// Regular holders contribute max(EstimateMB, CurrentMB) so growing jobs cannot oversubscribe.
 func (h Holder) EffectiveMB() int {
-	if h.InheritedFrom != "" || h.Shadow {
+	if h.Shadow {
+		return 0
+	}
+	if h.InheritedFrom != "" {
+		if h.CurrentMB > 0 {
+			return h.CurrentMB
+		}
 		return 0
 	}
 	if h.CurrentMB > h.EstimateMB {
@@ -434,7 +446,8 @@ func (s *Scheduler) RemoveWaiter(token uint64) bool {
 	return false
 }
 
-// HeldMB returns the total effective MB held by non-inherited, non-shadow holders.
+// HeldMB returns the total effective MB held by non-shadow holders,
+// including live measured CurrentMB of inherited exec runs.
 func (s *Scheduler) HeldMB() int {
 	total := 0
 	for _, h := range s.holders {
@@ -631,14 +644,25 @@ func (s *Scheduler) canAdmitWithShadow(req Request, metrics platform.MemoryMetri
 	}
 
 	var heldMB int
+	var unmaterializedMB int
 	var newest time.Time
 	var heldDescs []string
 
 	for _, h := range s.holders {
-		if h.InheritedFrom != "" {
+		if h.Shadow && !includeShadow {
 			continue
 		}
-		if h.Shadow && !includeShadow {
+		if h.EstimateMB > h.CurrentMB {
+			unmaterializedMB += h.EstimateMB - h.CurrentMB
+		}
+		if h.Since.After(newest) {
+			newest = h.Since
+		}
+		if h.InheritedFrom != "" {
+			if w := h.EffectiveMB(); w > 0 {
+				heldMB += w
+				heldDescs = append(heldDescs, describeHolder(*h, now))
+			}
 			continue
 		}
 		weight := h.EffectiveMB()
@@ -646,13 +670,10 @@ func (s *Scheduler) canAdmitWithShadow(req Request, metrics platform.MemoryMetri
 			weight = h.EstimateMB
 		}
 		heldMB += weight
-		if h.Since.After(newest) {
-			newest = h.Since
-		}
 		heldDescs = append(heldDescs, describeHolder(*h, now))
 	}
 
-	effCfg := s.cfg.WithResolvedDefaults(metrics.TotalBytes)
+	effCfg := s.cfg.WithResolvedDefaults(metrics.EffectiveTotalBytes())
 
 	// Case A: Lone-run exemption — only require free % >= minFreePct.
 	// Deliberately skips the normal-pressure check because a 16 GB host idles at warn pressure.
@@ -673,11 +694,12 @@ func (s *Scheduler) canAdmitWithShadow(req Request, metrics platform.MemoryMetri
 			config.FormatGB(heldMB), config.FormatGB(budgetMB), heldList, config.FormatGB(req.EstimateMB)), poll
 	}
 
-	// 2. Settle window after the most recent admission.
+	// 2. Settle window after the most recent admission (bypassed only when the host has ample
+	// real headroom above the safety floor after reserving all unmaterialized peak estimates).
 	settle := time.Duration(effCfg.SettleSec) * time.Second
 	if settle > 0 {
 		elapsed := now.Sub(newest)
-		if elapsed < settle {
+		if elapsed < settle && !canBypassSettle(metrics, effCfg.MinFreePct, unmaterializedMB, req.EstimateMB) {
 			rem := settle - elapsed
 			return false, fmt.Sprintf("settle: last job started %ds ago, next start %ds after it",
 				int(elapsed.Seconds()), effCfg.SettleSec), rem
@@ -696,6 +718,16 @@ func (s *Scheduler) canAdmitWithShadow(req Request, metrics platform.MemoryMetri
 		return false, strings.Join(reasons, "; "), poll
 	}
 	return true, "", 0
+}
+
+func canBypassSettle(metrics platform.MemoryMetrics, minFreePct, unmaterializedMB, reqEstMB int) bool {
+	totalMB := metrics.EffectiveTotalMB()
+	if totalMB <= 0 || metrics.Pressure != platform.PressureNormal {
+		return false
+	}
+	freeMB := (totalMB * metrics.FreePct) / 100
+	floorMB := (totalMB * minFreePct) / 100
+	return freeMB-unmaterializedMB-reqEstMB >= floorMB+settleBypassMarginMB
 }
 
 func (s *Scheduler) estimateWaitETA(now time.Time, retry time.Duration) int {

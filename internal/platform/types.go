@@ -10,6 +10,9 @@ import (
 // ErrUnsupportedOS is returned on operating systems other than macOS and Linux.
 var ErrUnsupportedOS = errors.New("berth is only supported on macOS and Linux")
 
+// ErrContainerRuntimeNotInstalled is returned when neither docker nor podman is installed on the host.
+var ErrContainerRuntimeNotInstalled = errors.New("docker not installed")
+
 // PressureLevel represents host kernel memory pressure.
 type PressureLevel string
 
@@ -24,8 +27,31 @@ type MemoryMetrics struct {
 	FreePct        int           `json:"freePct"`
 	Pressure       PressureLevel `json:"pressure"`
 	TotalBytes     uint64        `json:"totalBytes"`
+	TotalMB        int           `json:"totalMB,omitempty"`
 	FreeSource     string        `json:"freeSource"`
 	PressureSource string        `json:"pressureSource"`
+}
+
+// EffectiveTotalMB returns TotalMB when set, otherwise derives it from TotalBytes.
+func (m MemoryMetrics) EffectiveTotalMB() int {
+	if m.TotalMB > 0 {
+		return m.TotalMB
+	}
+	if m.TotalBytes > 0 {
+		return int(m.TotalBytes / (1024 * 1024))
+	}
+	return 0
+}
+
+// EffectiveTotalBytes returns TotalBytes when set, otherwise derives it from TotalMB.
+func (m MemoryMetrics) EffectiveTotalBytes() uint64 {
+	if m.TotalBytes > 0 {
+		return m.TotalBytes
+	}
+	if m.TotalMB > 0 {
+		return uint64(m.TotalMB) * 1024 * 1024
+	}
+	return 0
 }
 
 // FootprintSample holds physical memory usage across a process tree.

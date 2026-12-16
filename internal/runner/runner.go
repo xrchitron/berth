@@ -146,7 +146,7 @@ func Exec(cfg config.Config, opts ExecOptions) int {
 	}
 
 	runStart := time.Now()
-	result := runChildProcess(opts, ceilingMB, msgCh, func(currentMB int) {
+	result := runChildProcess(opts, ceilingMB, cfg.NiceDelta, msgCh, func(currentMB int) {
 		_ = client.Write(daemon.ClientMsg{
 			Type:      "usage",
 			ID:        grant.ID,
@@ -369,7 +369,7 @@ func (s *syncWriter) Write(p []byte) (int, error) {
 	return s.w.Write(p)
 }
 
-func runChildProcess(opts ExecOptions, ceilingMB int, srvMsgCh <-chan daemon.ServerMsg, onUsage func(currentMB int)) childRunResult {
+func runChildProcess(opts ExecOptions, ceilingMB int, niceDelta int, srvMsgCh <-chan daemon.ServerMsg, onUsage func(currentMB int)) childRunResult {
 	safeStderr := &syncWriter{w: opts.Stderr}
 	cmd := exec.Command(opts.Argv[0], opts.Argv[1:]...)
 	cmd.Dir = opts.Cwd
@@ -388,8 +388,8 @@ func runChildProcess(opts ExecOptions, ceilingMB int, srvMsgCh <-chan daemon.Ser
 	}
 
 	childPID := cmd.Process.Pid
-	if opts.Priority == gate.PriorityBackground {
-		_ = platform.ApplyBackgroundPriority(childPID)
+	if opts.Priority == gate.PriorityBackground && niceDelta > 0 {
+		_ = platform.ApplyBackgroundPriority(childPID, niceDelta)
 	}
 
 	sigCh := make(chan os.Signal, 4)

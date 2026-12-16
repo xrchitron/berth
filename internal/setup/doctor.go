@@ -183,6 +183,15 @@ func checkAgentHook(agent string, opts Options) DoctorCheck {
 	}
 	if !installed {
 		f := false
+		if !IsAgentPresent(agent, opts) {
+			return DoctorCheck{
+				ID:        id,
+				Status:    "ok",
+				Installed: &f,
+				Path:      cfgPath,
+				Summary:   "not installed on this machine (skipped)",
+			}
+		}
 		return DoctorCheck{
 			ID:        id,
 			Status:    "warn",
@@ -282,6 +291,7 @@ func InspectAgentHook(agent, cfgPath string) (installed bool, binPath string, er
 func checkSkills(opts Options) DoctorCheck {
 	installedAgents := []string{}
 	missingAgents := []string{}
+	skippedAgents := []string{}
 	for _, agent := range AllAgents {
 		_, skillPath, err := ResolveAgentPaths(agent, opts)
 		if err != nil {
@@ -290,26 +300,43 @@ func checkSkills(opts Options) DoctorCheck {
 		}
 		if fileExists(skillPath) {
 			installedAgents = append(installedAgents, agent)
-		} else {
+		} else if IsAgentPresent(agent, opts) {
 			missingAgents = append(missingAgents, agent)
+		} else {
+			skippedAgents = append(skippedAgents, agent)
 		}
 	}
 
+	if len(installedAgents) == 0 && len(missingAgents) == 0 {
+		f := false
+		return DoctorCheck{
+			ID:        "skills",
+			Status:    "ok",
+			Installed: &f,
+			Summary:   "no supported agents detected on this machine (skipped)",
+		}
+	}
 	if len(missingAgents) == 0 {
 		t := true
+		summary := fmt.Sprintf("installed for all %d agents (%s)", len(installedAgents), strings.Join(installedAgents, ", "))
+		if len(skippedAgents) > 0 {
+			summary = fmt.Sprintf("installed for detected agents (%s); skipped absent: %s",
+				strings.Join(installedAgents, ", "), strings.Join(skippedAgents, ", "))
+		}
 		return DoctorCheck{
 			ID:        "skills",
 			Status:    "ok",
 			Installed: &t,
-			Summary:   fmt.Sprintf("installed for all %d agents (%s)", len(installedAgents), strings.Join(installedAgents, ", ")),
+			Summary:   summary,
 		}
 	}
 	f := len(installedAgents) > 0
+	presentTotal := len(installedAgents) + len(missingAgents)
 	return DoctorCheck{
 		ID:        "skills",
 		Status:    "warn",
 		Installed: &f,
-		Summary:   fmt.Sprintf("%d/%d installed (missing: %s; run `berth setup`)", len(installedAgents), len(AllAgents), strings.Join(missingAgents, ", ")),
+		Summary:   fmt.Sprintf("%d/%d installed (missing: %s; run `berth setup`)", len(installedAgents), presentTotal, strings.Join(missingAgents, ", ")),
 	}
 }
 

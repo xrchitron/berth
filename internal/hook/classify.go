@@ -187,25 +187,28 @@ func classifyArgv(argv []string, cwd string, cache *resolverCache, depth int, vi
 			return "build", true
 		}
 		return "", false
-	case "turbo", "nx":
-		sub, subIdx := firstNonFlagWithIndex(args)
-		rest := []string(nil)
-		if subIdx >= 0 && subIdx+1 < len(args) {
-			rest = args[subIdx+1:]
-		}
-		switch sub {
-		case "build":
-			return "build", true
-		case "test":
-			return classifyTestArgs(rest, true)
-		case "run":
-			if len(rest) >= 1 {
-				return classifyScriptNameHeuristic(rest[0], rest[1:])
-			}
-		}
-		return "", false
-	case "docker":
+	case "turbo":
+		return classifyTurbo(args)
+	case "nx":
+		return classifyNx(args)
+	case "docker", "podman":
 		return classifyDocker(args)
+	case "docker-compose", "podman-compose":
+		return classifyComposeCLI(args)
+	case "xcodebuild":
+		return classifyXcodebuild(args)
+	case "swift":
+		return classifySwift(args)
+	case "flutter":
+		return classifyFlutter(args)
+	case "cmake":
+		return classifyCmake(args)
+	case "ninja":
+		return classifyNinja(args)
+	case "bazel", "bazelisk":
+		return classifyBazel(args)
+	case "buck2":
+		return classifyBuck2(args)
 	case "cargo":
 		sub := firstNonFlag(args)
 		switch sub {
@@ -228,6 +231,14 @@ func classifyArgv(argv []string, cwd string, cache *resolverCache, depth int, vi
 		return classifyGradle(args)
 	case "mvn", "mvnw":
 		return classifyMaven(args)
+	case "dotnet":
+		return classifyDotnet(args)
+	case "mix":
+		return classifyMix(args)
+	case "php":
+		return classifyPHP(args)
+	case "python", "python3":
+		return classifyPython(args)
 	case "playwright", "cypress":
 		return "browser", true
 	case "vitest":
@@ -236,7 +247,7 @@ func classifyArgv(argv []string, cwd string, cache *resolverCache, depth int, vi
 			vArgs = vArgs[1:]
 		}
 		return classifyTestArgs(vArgs, false)
-	case "jest", "pytest", "py.test", "mocha":
+	case "jest", "pytest", "py.test", "mocha", "rspec", "pest", "phpunit":
 		return classifyTestArgs(args, false)
 	}
 
@@ -351,9 +362,14 @@ func unwrapCommand(argv []string, cwd string) ([]string, string) {
 			if len(cur) >= 3 && cur[1] == "run" {
 				i := 2
 				for i < len(cur) && strings.HasPrefix(cur[i], "-") {
-					if cur[i] == "--" {
+					tok := cur[i]
+					if tok == "--" {
 						i++
 						break
+					}
+					if isPythonRunnerValueFlag(base, tok) && i+1 < len(cur) {
+						i += 2
+						continue
 					}
 					i++
 				}
@@ -486,7 +502,8 @@ func classifyPackageManager(pm string, args []string, cwd string, cache *resolve
 					return classifyPackageScript(sub, body, extraArgs, effCwd, cache, depth, visited)
 				}
 			}
-			if sub == "vitest" || sub == "jest" || sub == "playwright" || sub == "cypress" || sub == "tsc" {
+			switch sub {
+			case "vitest", "jest", "playwright", "cypress", "tsc", "turbo", "nx", "vite", "next", "nest", "webpack", "rspack":
 				return classifyArgv(append([]string{sub}, extraArgs...), effCwd, cache, depth+1, visited)
 			}
 		}
@@ -570,31 +587,417 @@ func classifyScriptNameHeuristic(scriptName string, extraArgs []string) (string,
 		return "browser", true
 	case containsIntegrationMarker(lower):
 		return "integration", true
-	case lower == "build" || strings.HasPrefix(lower, "build:") || strings.HasSuffix(lower, ":build") || lower == "compile":
+	case lower == "build" || strings.HasPrefix(lower, "build:") || strings.HasSuffix(lower, ":build") || lower == "compile" || lower == "typecheck" || lower == "type-check" || strings.HasPrefix(lower, "typecheck:"):
 		return "build", true
+	case lower == "check" || strings.HasPrefix(lower, "check:"):
+		return "unit", true
 	case lower == "test" || strings.HasPrefix(lower, "test:") || strings.HasSuffix(lower, ":test"):
 		return classifyTestArgs(extraArgs, false)
 	}
 	return "", false
 }
 
+func isPythonRunnerValueFlag(runner, tok string) bool {
+	switch runner {
+	case "uv":
+		switch tok {
+		case "-p", "--python", "--with", "--with-editable", "--with-requirements",
+			"--extra", "--group", "--directory", "--project", "--package", "--env-file", "-C":
+			return true
+		}
+	case "poetry":
+		switch tok {
+		case "-C", "--directory", "-P", "--project":
+			return true
+		}
+	}
+	return false
+}
+
+func isTurboValueFlag(tok string) bool {
+	switch tok {
+	case "-F", "--filter", "--concurrency", "--env-mode", "--output-logs", "--cache-dir", "--cwd", "--token", "--team":
+		return true
+	}
+	return false
+}
+
+func firstTurboTokenWithIndex(args []string) (string, int) {
+	skipNext := false
+	for i, tok := range args {
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		if tok == "--" {
+			return "", -1
+		}
+		if isTurboValueFlag(tok) {
+			skipNext = true
+			continue
+		}
+		if strings.HasPrefix(tok, "-") {
+			continue
+		}
+		return tok, i
+	}
+	return "", -1
+}
+
+func classifyTurbo(args []string) (string, bool) {
+	sub, subIdx := firstTurboTokenWithIndex(args)
+	if subIdx < 0 {
+		return "", false
+	}
+	rest := args[subIdx+1:]
+	switch sub {
+	case "build", "typecheck", "type-check":
+		return "build", true
+	case "check":
+		return "unit", true
+	case "test":
+		return classifyTestArgs(rest, true)
+	case "run":
+		bestClass := ""
+		bestWeight := 0
+		skipNext := false
+		for i, tok := range rest {
+			if skipNext {
+				skipNext = false
+				continue
+			}
+			if tok == "--" {
+				break
+			}
+			if isTurboValueFlag(tok) {
+				skipNext = true
+				continue
+			}
+			if strings.HasPrefix(tok, "-") {
+				continue
+			}
+			class, heavy := classifyScriptNameHeuristic(tok, rest[i+1:])
+			if !heavy {
+				continue
+			}
+			if w, ok := config.ClassWeightMB(class); ok && w > bestWeight {
+				bestClass = class
+				bestWeight = w
+			}
+		}
+		return bestClass, bestClass != ""
+	}
+	return "", false
+}
+
+func classifyNx(args []string) (string, bool) {
+	sub, subIdx := firstNonFlagWithIndex(args)
+	if subIdx < 0 {
+		return "", false
+	}
+	rest := args[subIdx+1:]
+	switch sub {
+	case "build", "affected:build":
+		return "build", true
+	case "test", "affected:test":
+		return classifyTestArgs(rest, true)
+	case "run":
+		spec, specIdx := firstNonFlagWithIndex(rest)
+		if specIdx < 0 {
+			return "", false
+		}
+		target := spec
+		if parts := strings.Split(spec, ":"); len(parts) >= 2 && parts[1] != "" {
+			target = parts[1]
+		}
+		return classifyScriptNameHeuristic(target, rest[specIdx+1:])
+	case "run-many", "affected":
+		for _, a := range rest {
+			if a == "-h" || a == "--help" || a == "--version" || a == "--graph" || strings.HasPrefix(a, "--graph=") {
+				return "", false
+			}
+		}
+		targets := extractNxTargets(rest)
+		if len(targets) == 0 {
+			return "", false
+		}
+		bestClass := ""
+		bestWeight := 0
+		for _, t := range targets {
+			class, heavy := classifyScriptNameHeuristic(t, nil)
+			if !heavy {
+				continue
+			}
+			if w, ok := config.ClassWeightMB(class); ok && w > bestWeight {
+				bestClass = class
+				bestWeight = w
+			}
+		}
+		return bestClass, bestClass != ""
+	}
+	return "", false
+}
+
+func extractNxTargets(args []string) []string {
+	var targets []string
+	addSplit := func(raw string) {
+		for _, part := range strings.Split(raw, ",") {
+			p := strings.TrimSpace(part)
+			if p != "" {
+				targets = append(targets, p)
+			}
+		}
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "-t" || a == "--target" || a == "--targets":
+			for i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				i++
+				addSplit(args[i])
+			}
+		case strings.HasPrefix(a, "--target="):
+			addSplit(strings.TrimPrefix(a, "--target="))
+		case strings.HasPrefix(a, "--targets="):
+			addSplit(strings.TrimPrefix(a, "--targets="))
+		case strings.HasPrefix(a, "-t="):
+			addSplit(strings.TrimPrefix(a, "-t="))
+		}
+	}
+	return targets
+}
+
+func classifyComposeCLI(args []string) (string, bool) {
+	skipNext := false
+	for _, a := range args {
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		switch a {
+		case "-f", "--file", "-p", "--project-name", "--env-file", "--profile", "--project-directory":
+			skipNext = true
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		if a == "build" {
+			return "build", true
+		}
+		return "", false
+	}
+	return "", false
+}
+
+func classifyXcodebuild(args []string) (string, bool) {
+	for _, a := range args {
+		switch a {
+		case "-list", "-version", "-showsdks", "-showBuildSettings", "-showdestinations",
+			"-help", "-usage", "-checkFirstLaunchStatus", "-license":
+			return "", false
+		}
+	}
+	skipNext := false
+	hasBuild := false
+	hasTest := false
+	for _, a := range args {
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		switch a {
+		case "-project", "-workspace", "-scheme", "-target", "-configuration", "-sdk",
+			"-destination", "-derivedDataPath", "-resultBundlePath", "-archivePath",
+			"-exportPath", "-exportOptionsPlist", "-xcconfig", "-arch", "-jobs",
+			"-only-testing", "-skip-testing", "-testPlan", "-clonedSourcePackagesDirPath",
+			"-packageCachePath", "-toolchain":
+			skipNext = true
+			continue
+		}
+		if strings.HasPrefix(a, "-") || strings.Contains(a, "=") {
+			continue
+		}
+		switch a {
+		case "build", "archive", "build-for-testing":
+			hasBuild = true
+		case "test", "test-without-building":
+			hasTest = true
+		}
+	}
+	if hasBuild {
+		return "build", true
+	}
+	if hasTest {
+		return "unit", true
+	}
+	return "", false
+}
+
+func classifySwift(args []string) (string, bool) {
+	sub, idx := firstNonFlagWithIndex(args)
+	if idx < 0 {
+		return "", false
+	}
+	rest := args[idx+1:]
+	switch sub {
+	case "build":
+		return "build", true
+	case "test":
+		return classifyTestArgs(rest, true)
+	}
+	return "", false
+}
+
+func classifyFlutter(args []string) (string, bool) {
+	sub, idx := firstNonFlagWithIndex(args)
+	if idx < 0 {
+		return "", false
+	}
+	rest := args[idx+1:]
+	switch sub {
+	case "build":
+		return "build", true
+	case "test":
+		return classifyTestArgs(rest, true)
+	}
+	return "", false
+}
+
+func classifyCmake(args []string) (string, bool) {
+	for _, a := range args {
+		if a == "--build" || strings.HasPrefix(a, "--build=") {
+			return "build", true
+		}
+	}
+	return "", false
+}
+
+func classifyNinja(args []string) (string, bool) {
+	for _, a := range args {
+		if a == "-h" || a == "--help" || a == "--version" || a == "-n" || a == "--dry-run" || a == "-t" || strings.HasPrefix(a, "-t") {
+			return "", false
+		}
+	}
+	return "build", true
+}
+
+func classifyBazel(args []string) (string, bool) {
+	skipNext := false
+	for i, a := range args {
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		switch a {
+		case "--output_base", "--output_user_root", "--bazelrc", "--host_jvm_args":
+			skipNext = true
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		rest := args[i+1:]
+		switch a {
+		case "build":
+			return "build", true
+		case "test":
+			return classifyTestArgs(rest, true)
+		}
+		return "", false
+	}
+	return "", false
+}
+
+func classifyBuck2(args []string) (string, bool) {
+	sub, idx := firstNonFlagWithIndex(args)
+	if idx < 0 {
+		return "", false
+	}
+	rest := args[idx+1:]
+	switch sub {
+	case "build":
+		return "build", true
+	case "test":
+		return classifyTestArgs(rest, true)
+	}
+	return "", false
+}
+
+func classifyDotnet(args []string) (string, bool) {
+	sub, idx := firstNonFlagWithIndex(args)
+	if idx < 0 {
+		return "", false
+	}
+	rest := args[idx+1:]
+	switch sub {
+	case "build", "publish", "pack":
+		return "build", true
+	case "test":
+		return classifyTestArgs(rest, true)
+	}
+	return "", false
+}
+
+func classifyMix(args []string) (string, bool) {
+	sub, idx := firstNonFlagWithIndex(args)
+	if idx < 0 {
+		return "", false
+	}
+	rest := args[idx+1:]
+	switch sub {
+	case "compile", "release":
+		return "build", true
+	case "test":
+		return classifyTestArgs(rest, false)
+	}
+	return "", false
+}
+
+func classifyPHP(args []string) (string, bool) {
+	first, idx := firstNonFlagWithIndex(args)
+	if idx < 0 || filepath.Base(first) != "artisan" {
+		return "", false
+	}
+	rest := args[idx+1:]
+	sub, subIdx := firstNonFlagWithIndex(rest)
+	if subIdx >= 0 && sub == "test" {
+		return classifyTestArgs(rest[subIdx+1:], false)
+	}
+	return "", false
+}
+
+func classifyPython(args []string) (string, bool) {
+	for i := 0; i < len(args); i++ {
+		if args[i] == "-m" && i+1 < len(args) {
+			mod := args[i+1]
+			if mod == "pytest" {
+				return classifyTestArgs(args[i+2:], false)
+			}
+			return "", false
+		}
+		if !strings.HasPrefix(args[i], "-") {
+			return "", false
+		}
+	}
+	return "", false
+}
+
 func classifyDocker(args []string) (string, bool) {
-	sub := firstNonFlag(args)
+	sub, idx := firstNonFlagWithIndex(args)
+	if idx < 0 {
+		return "", false
+	}
+	rest := args[idx+1:]
 	switch sub {
 	case "build":
 		return "build", true
 	case "buildx":
-		for _, a := range args {
-			if a == "build" {
-				return "build", true
-			}
+		if firstNonFlag(rest) == "build" {
+			return "build", true
 		}
 	case "compose":
-		for _, a := range args {
-			if a == "build" {
-				return "build", true
-			}
-		}
+		return classifyComposeCLI(rest)
 	}
 	return "", false
 }

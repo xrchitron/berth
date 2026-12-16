@@ -45,8 +45,7 @@
     "commands": [
       {
         "id": "details",
-        "title": "Berth: Show Queue & Memory",
-        "action": "sidebar.right.toggle"
+        "title": "Berth: Show Queue & Memory"
       },
       {
         "id": "refresh",

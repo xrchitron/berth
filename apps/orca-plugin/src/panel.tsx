@@ -25,6 +25,7 @@ import {
   Table,
   Tabs,
   Text,
+  ui,
   type PanelContext,
   type TableColumn,
   type TableSort,
@@ -48,6 +49,19 @@ const noticeAtom = atom<NoticeBanner | null>(null)
 const confirmResetAtom = atom<boolean>(false)
 const activeTabAtom = atom<PanelTabId>('activeTab', 'live', { persist: 'plugin' })
 const sortAtom = atom<TableSort>({ column: 'samples', direction: 'desc' })
+
+let componentAvailabilityCheck: ((name: string) => boolean) | null = null
+
+export function setComponentAvailabilityForTest(fn: ((name: string) => boolean) | null): void {
+  componentAvailabilityCheck = fn
+}
+
+function hasOrcaComponent(name: string): boolean {
+  if (componentAvailabilityCheck) {
+    return componentAvailabilityCheck(name)
+  }
+  return ui.has(name)
+}
 
 const LEARNED_COLUMNS: readonly TableColumn[] = [
   { key: 'command', label: 'Command', width: 'auto', minWidth: 'sm', sortable: true },
@@ -368,7 +382,7 @@ function renderWeightsTab(state: BerthViewState, busy: string | null) {
           description="Run commands through berth to record physical memory peaks and build P90 estimates."
           icon="bar-chart-3"
         />
-      ) : (
+      ) : hasOrcaComponent('Table') ? (
         <Table
           label="Learned command weights"
           columns={LEARNED_COLUMNS}
@@ -377,6 +391,23 @@ function renderWeightsTab(state: BerthViewState, busy: string | null) {
           maxHeight="md"
           onSortChange={(nextSort) => set(sortAtom, nextSort)}
         />
+      ) : (
+        <List label="Learned command weights">
+          {vm.learnedItems.map((item) => (
+            <ListItem
+              key={item.key}
+              title={item.command}
+              description={`est ${item.estimateGB} GB · peak ${item.lastPeakGB} GB · ${item.samples} samples`}
+            >
+              <Row gap="xs" align="center" wrap>
+                <Badge tone={item.sourceTone}>{item.source}</Badge>
+                <Text size="xs" muted>
+                  {item.estimateGB} GB
+                </Text>
+              </Row>
+            </ListItem>
+          ))}
+        </List>
       )}
     </Stack>
   )

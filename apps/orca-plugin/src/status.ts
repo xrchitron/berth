@@ -7,6 +7,7 @@ export interface MemoryMetrics {
   freePct: number
   pressure: PressureLevel
   totalBytes: number
+  totalMB?: number
   freeSource: string
   pressureSource: string
 }
@@ -195,6 +196,7 @@ export interface SetupAgentResult {
   agent: string
   hookInstalled: boolean
   skillInstalled: boolean
+  skipped?: boolean
   configPath: string
   note: string
 }
@@ -204,6 +206,7 @@ export interface SetupResponse {
   action: string
   dryRun: boolean
   binaryPath: string
+  summary?: string
   agents: SetupAgentResult[]
 }
 

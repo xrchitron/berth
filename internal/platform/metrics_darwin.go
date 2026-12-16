@@ -28,8 +28,10 @@ func TotalRAMBytes() uint64 {
 // ReadMemoryMetrics reads Darwin kernel pressure via sysctl and free % via memory_pressure
 // (matching Apple's memorystatus compressor model, with vm_stat fallback).
 func ReadMemoryMetrics() (MemoryMetrics, error) {
+	totalBytes := TotalRAMBytes()
 	m := MemoryMetrics{
-		TotalBytes: TotalRAMBytes(),
+		TotalBytes: totalBytes,
+		TotalMB:    int(totalBytes / (1024 * 1024)),
 	}
 
 	if p, ok := readFakePressure(); ok {

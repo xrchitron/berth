@@ -21,11 +21,7 @@ resolve_berth() {
   fi
   for cand in \
     "$HOME/Library/Application Support/berth/bin/berth" \
-    "${XDG_DATA_HOME:-$HOME/.local/share}/berth/bin/berth" \
-    "$HOME/.local/bin/berth" \
-    "$HOME/go/bin/berth" \
-    "/opt/homebrew/bin/berth" \
-    "/usr/local/bin/berth"
+    "${XDG_DATA_HOME:-$HOME/.local/share}/berth/bin/berth"
   do
     if [ -n "$cand" ] && [ -x "$cand" ]; then
       printf '%s\n' "$cand"
@@ -34,6 +30,33 @@ resolve_berth() {
   done
   if existing=$(command -v berth 2>/dev/null); then
     printf '%s\n' "$existing"
+    return 0
+  fi
+  for cand in \
+    "$HOME/.local/bin/berth" \
+    "/opt/homebrew/bin/berth" \
+    "/usr/local/bin/berth" \
+    "/home/linuxbrew/.linuxbrew/bin/berth"
+  do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  if [ -n "${GOPATH:-}" ]; then
+    old_ifs=$IFS
+    IFS=:
+    for gp in $GOPATH; do
+      if [ -n "$gp" ] && [ -x "$gp/bin/berth" ]; then
+        IFS=$old_ifs
+        printf '%s\n' "$gp/bin/berth"
+        return 0
+      fi
+    done
+    IFS=$old_ifs
+  fi
+  if [ -x "$HOME/go/bin/berth" ]; then
+    printf '%s\n' "$HOME/go/bin/berth"
     return 0
   fi
   return 1

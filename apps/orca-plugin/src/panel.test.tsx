@@ -10,6 +10,7 @@ import * as panelModule from './panel'
 let panel: TestPanel | undefined
 
 afterEach(() => {
+  panelModule.setComponentAvailabilityForTest(null)
   panel?.unmount()
   panel = undefined
 })
@@ -86,6 +87,29 @@ describe('BerthPanel', () => {
     assert.equal(resetCalled, true)
     assert.ok(panel.find({ text: /No learned weights yet/ }))
     assert.deepEqual(panel.errors, [])
+    assert.deepEqual(panel.refusals, [])
+  })
+
+  test('falls back from Table to List on Weights tab when ui.has("Table") is false', async () => {
+    const busy = makeBusyQueueState()
+    panelModule.setComponentAvailabilityForTest((name) => name !== 'Table')
+
+    const host = mockHost({
+      capabilities: ['settings:own'],
+      requests: {
+        'berth.view.get': () => busy
+      }
+    })
+
+    panel = await mount(panelModule, { host, persisted: { plugin: { activeTab: 'weights' } } })
+
+    assert.equal(panel.find({ type: 'Table' }), null)
+    assert.ok(panel.find({ type: 'List', label: 'Learned command weights' }))
+    assert.ok(panel.find({ text: /acme-web · pnpm build/ }))
+    assert.ok(panel.find({ text: /est 3\.2 GB · peak 2\.8 GB · 7 samples/ }))
+    assert.ok(panel.find({ text: 'P90' }))
+    assert.deepEqual(panel.errors, [])
+    assert.deepEqual(panel.warnings, [])
     assert.deepEqual(panel.refusals, [])
   })
 

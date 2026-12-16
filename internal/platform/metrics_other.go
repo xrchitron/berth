@@ -12,7 +12,9 @@ func ProcessTreeFootprint(int) (FootprintSample, error) { return FootprintSample
 func ListProcessTree(int) []int                         { return nil }
 func PidStartTime(int) (string, error)                  { return "", ErrUnsupportedOS }
 func IsProcessAlive(int, string) bool                   { return false }
-func ApplyBackgroundPriority(int) error                 { return ErrUnsupportedOS }
+func MaxNiceValue() int                                 { return 19 }
+func CurrentProcessNice() (int, error)                  { return 0, ErrUnsupportedOS }
+func ApplyBackgroundPriority(int, int) error            { return ErrUnsupportedOS }
 func TerminateProcessTree(int, int, time.Duration)      {}
 func ListRunningTestProcesses() []RunningProcess        { return nil }
 func ListDockerComposeProjects() ([]ComposeProject, error) {

@@ -36,10 +36,6 @@ resolve_berth_bin() {
   candidates+=(
     "$HOME/Library/Application Support/berth/bin/berth"
     "${XDG_DATA_HOME:-$HOME/.local/share}/berth/bin/berth"
-    "$HOME/.local/bin/berth"
-    "$HOME/go/bin/berth"
-    "/opt/homebrew/bin/berth"
-    "/usr/local/bin/berth"
   )
 
   local c
@@ -54,6 +50,30 @@ resolve_berth_bin() {
     command -v berth
     return 0
   fi
+
+  local fallback_candidates=(
+    "$HOME/.local/bin/berth"
+    "/opt/homebrew/bin/berth"
+    "/usr/local/bin/berth"
+    "/home/linuxbrew/.linuxbrew/bin/berth"
+  )
+  if [ -n "${GOPATH:-}" ]; then
+    local IFS=':'
+    local gp
+    for gp in $GOPATH; do
+      if [ -n "$gp" ]; then
+        fallback_candidates+=("${gp}/bin/berth")
+      fi
+    done
+  fi
+  fallback_candidates+=("$HOME/go/bin/berth")
+
+  for c in "${fallback_candidates[@]}"; do
+    if [ -x "$c" ]; then
+      printf '%s' "$c"
+      return 0
+    fi
+  done
 
   return 1
 }

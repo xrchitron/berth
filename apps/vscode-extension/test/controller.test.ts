@@ -206,9 +206,9 @@ describe('BerthController with mock VS Code host', () => {
     }
   })
 
-  it('propagates BERTH_HOME and GUI PATH fallbacks on macOS when shell PATH is minimal', () => {
+  it('propagates BERTH_HOME and GUI PATH fallbacks on macOS/Linux when shell PATH is minimal', () => {
     const { berthHome, env } = buildExecEnv({
-      env: { PATH: '/usr/bin:/bin' },
+      env: { PATH: '/usr/bin:/bin', GOPATH: '/work/gopath' },
       platform: 'darwin',
       homedir: () => '/Users/demo'
     })
@@ -222,6 +222,9 @@ describe('BerthController with mock VS Code host', () => {
     assert.ok(parts.includes('/Users/demo/.local/bin'))
     assert.ok(parts.includes('/opt/homebrew/bin'))
     assert.ok(parts.includes('/usr/local/bin'))
+    assert.ok(parts.includes('/home/linuxbrew/.linuxbrew/bin'))
+    assert.ok(parts.includes('/work/gopath/bin'))
+    assert.ok(parts.includes('/Users/demo/go/bin'))
   })
 })
 

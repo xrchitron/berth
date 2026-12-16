@@ -416,15 +416,24 @@ export class BerthController {
             state: nextState
           }
         }
-        const notes = (parsed?.agents ?? [])
+        const activeAgents = (parsed?.agents ?? []).filter((a) => !a.skipped)
+        const skippedAgents = (parsed?.agents ?? []).filter((a) => a.skipped)
+        const notes = activeAgents
           .map((a) => a.note)
           .filter((n) => n && n.trim().length > 0)
+        let message: string
+        if (activeAgents.length === 0 && parsed?.summary) {
+          message = parsed.summary
+        } else if (notes.length > 0) {
+          message = `Agent hooks configured. ${notes.join(' ')}`
+        } else if (skippedAgents.length > 0) {
+          message = `Agent hooks configured (skipped absent: ${skippedAgents.map((a) => a.agent).join(', ')}).`
+        } else {
+          message = 'Agent hooks and skills configured.'
+        }
         return {
           ok: true,
-          message:
-            notes.length > 0
-              ? `Agent hooks configured. ${notes.join(' ')}`
-              : 'Agent hooks and skills configured.',
+          message,
           setup: parsed,
           state: nextState
         }

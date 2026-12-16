@@ -138,12 +138,14 @@ object BerthJsonParser {
             action = obj.str("action"),
             dryRun = obj.bool("dryRun"),
             binaryPath = obj.str("binaryPath"),
+            summary = obj.str("summary"),
             agents = agentsVal.items.mapNotNull { item ->
                 val a = item as? JsonValue.Obj ?: return@mapNotNull null
                 SetupAgentResult(
                     agent = a.str("agent"),
                     hookInstalled = a.bool("hookInstalled"),
                     skillInstalled = a.bool("skillInstalled"),
+                    skipped = a.bool("skipped"),
                     configPath = a.str("configPath"),
                     note = a.str("note")
                 )

@@ -234,7 +234,7 @@ func execFallback(cfg config.Config, opts ExecOptions, label, key, normCmd, sess
 	}
 
 	runStart := time.Now()
-	result := runChildProcess(opts, ceilingMB, nil, nil)
+	result := runChildProcess(opts, ceilingMB, cfg.NiceDelta, nil, nil)
 	durationMs := time.Since(runStart).Milliseconds()
 
 	endMetrics, _ := platform.ReadMemoryMetrics()

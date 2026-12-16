@@ -153,6 +153,9 @@ func TestLoadUsesDefaultsWhenConfigFileIsAbsent(t *testing.T) {
 	if cfg.P90SafetyMargin != 1.10 {
 		t.Fatalf("P90SafetyMargin = %v, want 1.10", cfg.P90SafetyMargin)
 	}
+	if cfg.NiceDelta != 0 {
+		t.Fatalf("NiceDelta = %d, want 0 (P-core safe default)", cfg.NiceDelta)
+	}
 }
 
 func TestLoadMergesConfigFileAndEnvOverrides(t *testing.T) {
@@ -174,6 +177,7 @@ func TestLoadMergesConfigFileAndEnvOverrides(t *testing.T) {
 	t.Setenv("BERTH_MIN_FREE", "30")
 	t.Setenv("BERTH_SETTLE", "0")
 	t.Setenv("BERTH_POLICY", "learned")
+	t.Setenv("BERTH_NICE", "")
 	t.Setenv("BERTH_NO_DAEMON", "1")
 	t.Setenv("BERTH_SESSION", "claude:1001|fake")
 	t.Setenv("BERTH_FAKE_FREE", "42")
@@ -218,6 +222,54 @@ func TestLoadRejectsInvalidPolicyEnv(t *testing.T) {
 
 	if _, err := config.Load(16 * 1024 * 1024 * 1024); err == nil {
 		t.Fatalf("expected error for invalid BERTH_POLICY, got nil")
+	}
+}
+
+func TestNiceDeltaDefaultsToZeroAndSupportsFileAndEnvOptIn(t *testing.T) {
+	const gib = uint64(1024 * 1024 * 1024)
+
+	t.Run("config.json niceDelta opt-in", func(t *testing.T) {
+		home := t.TempDir()
+		if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"niceDelta": 5}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("BERTH_HOME", home)
+		t.Setenv("BERTH_NICE", "")
+
+		cfg, err := config.Load(16 * gib)
+		if err != nil {
+			t.Fatalf("Load() error: %v", err)
+		}
+		if cfg.NiceDelta != 5 {
+			t.Fatalf("NiceDelta = %d, want 5", cfg.NiceDelta)
+		}
+	})
+
+	t.Run("BERTH_NICE env overrides config.json", func(t *testing.T) {
+		home := t.TempDir()
+		if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"niceDelta": 5}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("BERTH_HOME", home)
+		t.Setenv("BERTH_NICE", "10")
+
+		cfg, err := config.Load(16 * gib)
+		if err != nil {
+			t.Fatalf("Load() error: %v", err)
+		}
+		if cfg.NiceDelta != 10 {
+			t.Fatalf("NiceDelta = %d, want 10", cfg.NiceDelta)
+		}
+	})
+
+	for _, bad := range []string{"-1", "21", "abc"} {
+		t.Run("rejects invalid BERTH_NICE="+bad, func(t *testing.T) {
+			t.Setenv("BERTH_HOME", t.TempDir())
+			t.Setenv("BERTH_NICE", bad)
+			if _, err := config.Load(16 * gib); err == nil {
+				t.Fatalf("expected error for BERTH_NICE=%q", bad)
+			}
+		})
 	}
 }
 

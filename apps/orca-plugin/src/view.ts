@@ -64,6 +64,16 @@ export interface ComparisonRowView {
   timestampMs: number
 }
 
+export interface LearnedWeightItemView {
+  key: string
+  command: string
+  estimateGB: string
+  lastPeakGB: string
+  samples: number
+  source: string
+  sourceTone: Tone
+}
+
 export interface PanelViewModel {
   pressureLabel: string
   pressureTone: Tone
@@ -76,6 +86,7 @@ export interface PanelViewModel {
   running: RunningItemView[]
   leases: LeaseItemView[]
   waiting: WaiterItemView[]
+  learnedItems: LearnedWeightItemView[]
   learnedRows: TableRow[]
   learnedCount: number
   telemetryMode: 'shadow' | 'berth'
@@ -188,6 +199,25 @@ export function sortLearnedStats(
         return sourceBadgeLabel(a.estimateSource).localeCompare(sourceBadgeLabel(b.estimateSource)) * dir
       default:
         return 0
+    }
+  })
+}
+
+export function buildLearnedItems(
+  items: readonly LearnedKeyStat[],
+  sort?: { column: string; direction: 'asc' | 'desc' }
+): LearnedWeightItemView[] {
+  const ordered = sort ? sortLearnedStats(items, sort.column, sort.direction) : items
+  return ordered.map((item) => {
+    const source = sourceBadgeLabel(item.estimateSource)
+    return {
+      key: item.key,
+      command: item.display || item.label,
+      estimateGB: formatGB(item.estimateMB),
+      lastPeakGB: formatGB(item.lastPeakMB),
+      samples: item.sampleCount,
+      source,
+      sourceTone: source === 'P90' ? 'success' : source === 'explicit' ? 'accent' : 'neutral'
     }
   })
 }
@@ -430,6 +460,7 @@ export function buildPanelViewModel(
     running: (st?.running ?? []).map((r) => mapRunning(r, nowMs)),
     leases: (st?.leases ?? []).map(mapLease),
     waiting: (st?.waiting ?? []).map((w) => mapWaiter(w, nowMs)),
+    learnedItems: buildLearnedItems(learned, sort),
     learnedRows: buildLearnedRows(learned, sort),
     learnedCount: learned.length,
     telemetryMode: telemetry.mode,

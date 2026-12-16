@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -154,7 +155,7 @@ func (b *cliTUIBackend) Fetch(_ context.Context) tui.Snapshot {
 		status.TestProcesses = platform.ListRunningTestProcesses()
 		if projects, cerr := platform.ListDockerComposeProjects(); cerr == nil {
 			status.ComposeProjects = projects
-		} else {
+		} else if !errors.Is(cerr, platform.ErrContainerRuntimeNotInstalled) {
 			status.ComposeError = cerr.Error()
 		}
 	}

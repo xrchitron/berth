@@ -119,6 +119,19 @@ function createDefaultDeps(): WorkerRuntimeDeps {
   }
 }
 
+function gopathBinDirs(env: Record<string, string | undefined>): string[] {
+  const gopath = env.GOPATH?.trim()
+  if (!gopath) return []
+  const dirs: string[] = []
+  for (const entry of gopath.split(path.delimiter)) {
+    const trimmed = entry.trim()
+    if (trimmed) {
+      dirs.push(path.join(trimmed, 'bin'))
+    }
+  }
+  return dirs
+}
+
 export function candidateBinaryPaths(deps: Pick<WorkerRuntimeDeps, 'env' | 'platform' | 'homedir'>): string[] {
   const home = deps.homedir()
   const berthHome = resolveBerthHome(deps.env, deps.platform, home)
@@ -134,10 +147,15 @@ export function candidateBinaryPaths(deps: Pick<WorkerRuntimeDeps, 'env' | 'plat
 
   candidates.push(
     path.join(home, '.local', 'bin', 'berth'),
-    path.join(home, 'go', 'bin', 'berth'),
     '/opt/homebrew/bin/berth',
-    '/usr/local/bin/berth'
+    '/usr/local/bin/berth',
+    '/home/linuxbrew/.linuxbrew/bin/berth'
   )
+
+  for (const goBin of gopathBinDirs(deps.env)) {
+    candidates.push(path.join(goBin, 'berth'))
+  }
+  candidates.push(path.join(home, 'go', 'bin', 'berth'))
 
   return [...new Set(candidates)]
 }
@@ -151,6 +169,93 @@ export function findBerthBinary(
     }
   }
   return null
+}
+
+export function candidateOrcaCliPaths(deps: Pick<WorkerRuntimeDeps, 'env' | 'homedir'>): string[] {
+  const home = deps.homedir()
+  const candidates: string[] = []
+  const envOverride = deps.env.ORCA_CLI_COMMAND?.trim()
+  if (envOverride) {
+    candidates.push(envOverride)
+  }
+
+  const pathEnv = deps.env.PATH ?? ''
+  for (const dir of pathEnv.split(path.delimiter)) {
+    const trimmed = dir.trim()
+    if (trimmed) {
+      candidates.push(path.join(trimmed, 'orca'))
+    }
+  }
+
+  candidates.push(
+    '/Applications/Orca.app/Contents/Resources/bin/orca',
+    path.join(home, '.local', 'bin', 'orca'),
+    '/opt/homebrew/bin/orca',
+    '/usr/local/bin/orca',
+    '/home/linuxbrew/.linuxbrew/bin/orca'
+  )
+
+  return [...new Set(candidates)]
+}
+
+export function findOrcaCli(deps: Pick<WorkerRuntimeDeps, 'env' | 'homedir' | 'isExecutable'>): string | null {
+  const envOverride = deps.env.ORCA_CLI_COMMAND?.trim()
+  if (envOverride && !envOverride.includes('/') && !envOverride.includes(path.sep)) {
+    const pathEnv = deps.env.PATH ?? ''
+    for (const dir of pathEnv.split(path.delimiter)) {
+      const trimmed = dir.trim()
+      if (trimmed) {
+        const resolved = path.join(trimmed, envOverride)
+        if (deps.isExecutable(resolved)) {
+          return resolved
+        }
+      }
+    }
+  }
+  for (const candidate of candidateOrcaCliPaths(deps)) {
+    if (deps.isExecutable(candidate)) {
+      return candidate
+    }
+  }
+  return envOverride && !envOverride.includes('/') && !envOverride.includes(path.sep) ? envOverride : null
+}
+
+interface OrcaPluginListItem {
+  pluginKey?: string
+  name?: string
+  status?: string
+  panels?: Array<{ id?: string }>
+}
+
+interface OrcaPluginListResponse {
+  ok?: boolean
+  result?: { plugins?: OrcaPluginListItem[] }
+  plugins?: OrcaPluginListItem[]
+}
+
+function matchBerthPluginKey(raw: string): string | null {
+  const parsed = parseJsonSafe<OrcaPluginListResponse | OrcaPluginListItem[]>(raw)
+  if (!parsed) return null
+  const list: OrcaPluginListItem[] = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(parsed.result?.plugins)
+      ? parsed.result.plugins
+      : Array.isArray(parsed.plugins)
+        ? parsed.plugins
+        : []
+
+  const matches = list.filter((p) => {
+    const key = p.pluginKey ?? ''
+    if (!key) return false
+    if (key === 'local.berth' || key === 'xrchitron.berth' || key.endsWith('.berth')) {
+      return true
+    }
+    return p.name === 'Berth' && Array.isArray(p.panels) && p.panels.some((panel) => panel.id === 'details')
+  })
+
+  if (matches.length === 0) return null
+  const running = matches.find((p) => p.status === 'running')
+  return (running ?? matches[0]).pluginKey ?? null
 }
 
 function clampPollInterval(raw: unknown): number {
@@ -191,6 +296,7 @@ export function createBerthWorker(
   let disposed = false
   let lastDoctorAt = 0
   let inFlightRefresh: Promise<BerthViewState> | null = null
+  let cachedPluginKey: string | null = null
 
   const homeDir = deps.homedir()
   const berthHome = resolveBerthHome(deps.env, deps.platform, homeDir)
@@ -577,10 +683,21 @@ export function createBerthWorker(
             state: nextState
           }
         }
-        const notes = (parsed?.agents ?? [])
+        const activeAgents = (parsed?.agents ?? []).filter((a) => !a.skipped)
+        const skippedAgents = (parsed?.agents ?? []).filter((a) => a.skipped)
+        const notes = activeAgents
           .map((a) => a.note)
           .filter((n) => n && n.trim().length > 0)
-        const summary = notes.length > 0 ? `Agent hooks configured. ${notes.join(' ')}` : 'Agent hooks and skills configured.'
+        let summary: string
+        if (activeAgents.length === 0 && parsed?.summary) {
+          summary = parsed.summary
+        } else if (notes.length > 0) {
+          summary = `Agent hooks configured. ${notes.join(' ')}`
+        } else if (skippedAgents.length > 0) {
+          summary = `Agent hooks configured (skipped absent: ${skippedAgents.map((a) => a.agent).join(', ')}).`
+        } else {
+          summary = 'Agent hooks and skills configured.'
+        }
         return {
           ok: true,
           message: summary,
@@ -707,6 +824,71 @@ export function createBerthWorker(
           state: await refresh(false)
         }
       }
+    })
+  )
+
+  async function resolvePluginKey(orcaCli: string): Promise<string | null> {
+    if (cachedPluginKey) {
+      return cachedPluginKey
+    }
+    try {
+      const res = await runCli(orcaCli, ['plugin', 'list', '--json'], { timeoutMs: CLI_TIMEOUT_MS })
+      if (res.exitCode !== 0) {
+        return null
+      }
+      const key = matchBerthPluginKey(res.stdout)
+      if (key) {
+        cachedPluginKey = key
+      }
+      return key
+    } catch (err) {
+      orca.log(`orca plugin list failed: ${errorMessage(err)}`)
+      return null
+    }
+  }
+
+  async function openDetailsPanel(): Promise<boolean> {
+    const orcaCli = findOrcaCli(deps)
+    if (!orcaCli) {
+      orca.log('details command: orca CLI not found')
+      return false
+    }
+    let pluginKey = await resolvePluginKey(orcaCli)
+    if (!pluginKey) {
+      orca.log('details command: unable to resolve Berth pluginKey from orca plugin list')
+      return false
+    }
+    try {
+      const res = await runCli(orcaCli, ['plugin', 'open', pluginKey, '--panel', 'details'], {
+        timeoutMs: CLI_TIMEOUT_MS
+      })
+      if (res.exitCode === 0) {
+        return true
+      }
+      // Retry once with a fresh plugin list lookup in case pluginKey changed (e.g. local -> published).
+      const prevKey = pluginKey
+      cachedPluginKey = null
+      pluginKey = await resolvePluginKey(orcaCli)
+      if (pluginKey && pluginKey !== prevKey) {
+        const retry = await runCli(orcaCli, ['plugin', 'open', pluginKey, '--panel', 'details'], {
+          timeoutMs: CLI_TIMEOUT_MS
+        })
+        if (retry.exitCode === 0) {
+          return true
+        }
+      }
+      orca.log(`orca plugin open ${prevKey} failed (exit ${res.exitCode}): ${res.stderr.trim()}`)
+      return false
+    } catch (err) {
+      orca.log(`orca plugin open failed: ${errorMessage(err)}`)
+      return false
+    }
+  }
+
+  // Status bar click & command palette: directly open and focus the Berth sidebar panel tab.
+  disposables.push(
+    orca.commands.register('details', async () => {
+      return openDetailsPanel()
     })
   )
 

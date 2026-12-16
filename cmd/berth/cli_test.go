@@ -119,6 +119,10 @@ func TestParseObserveArgsValidatesFlags(t *testing.T) {
 }
 
 func TestParseSetupArgsValidatesAgents(t *testing.T) {
+	autoOpts, _, code := parseSetupArgs([]string{"--json"})
+	if code != 0 || len(autoOpts.Agents) != 0 {
+		t.Fatalf("expected empty Agents for auto-detect when --agents omitted, got %+v code=%d", autoOpts, code)
+	}
 	opts, asJSON, code := parseSetupArgs([]string{"--agents", "claude,agy", "--dry-run", "--no-skills", "--json"})
 	if code != 0 || !asJSON || !opts.DryRun || !opts.NoSkills || len(opts.Agents) != 2 {
 		t.Fatalf("unexpected setup parse: opts=%+v json=%v code=%d", opts, asJSON, code)

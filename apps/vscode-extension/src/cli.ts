@@ -93,6 +93,19 @@ export function createDefaultCliDeps(): CliRuntimeDeps {
   }
 }
 
+function gopathBinDirs(env: Record<string, string | undefined>): string[] {
+  const gopath = env.GOPATH?.trim()
+  if (!gopath) return []
+  const dirs: string[] = []
+  for (const entry of gopath.split(path.delimiter)) {
+    const trimmed = entry.trim()
+    if (trimmed) {
+      dirs.push(path.join(trimmed, 'bin'))
+    }
+  }
+  return dirs
+}
+
 export function candidateBinaryPaths(
   deps: Pick<CliRuntimeDeps, 'env' | 'platform' | 'homedir'>,
   configuredBinaryPath?: string,
@@ -119,10 +132,15 @@ export function candidateBinaryPaths(
 
   candidates.push(
     path.join(home, '.local', 'bin', 'berth'),
-    path.join(home, 'go', 'bin', 'berth'),
     '/opt/homebrew/bin/berth',
-    '/usr/local/bin/berth'
+    '/usr/local/bin/berth',
+    '/home/linuxbrew/.linuxbrew/bin/berth'
   )
+
+  for (const goBin of gopathBinDirs(deps.env)) {
+    candidates.push(path.join(goBin, 'berth'))
+  }
+  candidates.push(path.join(home, 'go', 'bin', 'berth'))
 
   return [...new Set(candidates)]
 }
@@ -213,9 +231,11 @@ export function buildExecEnv(
   }
   pathEntries.push(
     path.join(homeDir, '.local', 'bin'),
-    path.join(homeDir, 'go', 'bin'),
     '/opt/homebrew/bin',
-    '/usr/local/bin'
+    '/usr/local/bin',
+    '/home/linuxbrew/.linuxbrew/bin',
+    ...gopathBinDirs(deps.env),
+    path.join(homeDir, 'go', 'bin')
   )
   const mergedPath = [...new Set(pathEntries.filter(Boolean))].join(path.delimiter)
   return {

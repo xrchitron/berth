@@ -306,6 +306,151 @@ func TestSetupJSONSchemaMatchesSharedContract(t *testing.T) {
 	}
 }
 
+func TestSetupAutoDetectsInstalledAgentsAndDoctorStaysGreenForSingleAgent(t *testing.T) {
+	tmp := t.TempDir()
+	claudeDir := filepath.Join(tmp, "claude")
+	codexDir := filepath.Join(tmp, "codex")
+	agyDir := filepath.Join(tmp, "agy")
+	// Only Claude exists on this machine (via config directory).
+	if err := os.MkdirAll(claudeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeBin := filepath.Join(tmp, "berth")
+	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := Options{
+		BinaryPath:   fakeBin,
+		ClaudeDir:    claudeDir,
+		CodexDir:     codexDir,
+		AgyConfigDir: agyDir,
+		LookPath:     func(string) bool { return false },
+	}
+
+	res, err := Run(opts)
+	if err != nil {
+		t.Fatalf("Run(auto-detect) error: %v", err)
+	}
+	if !res.OK || len(res.Agents) != 3 {
+		t.Fatalf("unexpected auto-detect result: %+v", res)
+	}
+
+	byAgent := make(map[string]AgentResult)
+	for _, a := range res.Agents {
+		byAgent[a.Agent] = a
+	}
+
+	if !byAgent[AgentClaude].HookInstalled || !byAgent[AgentClaude].SkillInstalled || byAgent[AgentClaude].Skipped {
+		t.Fatalf("expected claude installed, got %+v", byAgent[AgentClaude])
+	}
+	for _, absent := range []string{AgentCodex, AgentAgy} {
+		ar := byAgent[absent]
+		if ar.HookInstalled || ar.SkillInstalled || !ar.Skipped || ar.Note != agentAbsentNote {
+			t.Fatalf("expected %s skipped with absent note, got %+v", absent, ar)
+		}
+	}
+	// Must not create missing directories for absent agents.
+	if _, err := os.Stat(codexDir); !os.IsNotExist(err) {
+		t.Fatalf("codex dir should not be created when absent, stat err=%v", err)
+	}
+	if _, err := os.Stat(agyDir); !os.IsNotExist(err) {
+		t.Fatalf("agy dir should not be created when absent, stat err=%v", err)
+	}
+
+	// Doctor on this Claude-only machine must be all-green (status=ok for absent agents & skills).
+	cfg := config.Config{HomeDir: filepath.Join(tmp, "berth-home")}
+	doc := RunDoctor(cfg, opts)
+	if !doc.OK {
+		t.Fatalf("expected doctor OK=true, got %+v", doc)
+	}
+	checkMap := make(map[string]DoctorCheck)
+	for _, c := range doc.Checks {
+		checkMap[c.ID] = c
+	}
+	for _, absentID := range []string{"hook.codex", "hook.agy"} {
+		c := checkMap[absentID]
+		if c.Status != "ok" {
+			t.Fatalf("%s status = %q, want ok (summary=%q)", absentID, c.Status, c.Summary)
+		}
+		if c.Installed == nil || *c.Installed {
+			t.Fatalf("%s installed = %v, want false", absentID, c.Installed)
+		}
+		if !strings.Contains(c.Summary, "not installed on this machine (skipped)") {
+			t.Fatalf("%s summary = %q, want skipped summary", absentID, c.Summary)
+		}
+	}
+	if skillsCheck := checkMap["skills"]; skillsCheck.Status != "ok" {
+		t.Fatalf("skills status = %q, want ok on Claude-only host (summary=%q)", skillsCheck.Status, skillsCheck.Summary)
+	}
+
+	// Remove with no --agents checks all 3 and never creates missing folders.
+	rmOpts := opts
+	rmOpts.Remove = true
+	if _, err := Run(rmOpts); err != nil {
+		t.Fatalf("Run(remove) error: %v", err)
+	}
+	if _, err := os.Stat(codexDir); !os.IsNotExist(err) {
+		t.Fatalf("remove must not create absent codex dir")
+	}
+	if _, err := os.Stat(agyDir); !os.IsNotExist(err) {
+		t.Fatalf("remove must not create absent agy dir")
+	}
+}
+
+func TestSetupAutoDetectsViaBinaryLookupAndReportsGuidanceWhenZeroAgentsFound(t *testing.T) {
+	t.Run("binary lookup detects agy even when config dir does not exist yet", func(t *testing.T) {
+		tmp := t.TempDir()
+		opts := Options{
+			BinaryPath:   "/usr/local/bin/berth",
+			ClaudeDir:    filepath.Join(tmp, "claude"),
+			CodexDir:     filepath.Join(tmp, "codex"),
+			AgyConfigDir: filepath.Join(tmp, "agy"),
+			LookPath:     func(bin string) bool { return bin == "agy" },
+		}
+		res, err := Run(opts)
+		if err != nil {
+			t.Fatalf("Run error: %v", err)
+		}
+		for _, a := range res.Agents {
+			if a.Agent == AgentAgy {
+				if !a.HookInstalled || a.Skipped {
+					t.Fatalf("expected agy installed via CLI binary detection, got %+v", a)
+				}
+			} else if !a.Skipped {
+				t.Fatalf("expected %s skipped, got %+v", a.Agent, a)
+			}
+		}
+	})
+
+	t.Run("zero agents detected reports explicit --agents guidance without creating dirs", func(t *testing.T) {
+		tmp := t.TempDir()
+		opts := Options{
+			BinaryPath:   "/usr/local/bin/berth",
+			ClaudeDir:    filepath.Join(tmp, "claude"),
+			CodexDir:     filepath.Join(tmp, "codex"),
+			AgyConfigDir: filepath.Join(tmp, "agy"),
+			LookPath:     func(string) bool { return false },
+		}
+		res, err := Run(opts)
+		if err != nil {
+			t.Fatalf("Run error: %v", err)
+		}
+		if !res.OK {
+			t.Fatalf("expected OK=true when zero agents detected")
+		}
+		if !strings.Contains(res.Summary, "--agents claude,codex,agy") {
+			t.Fatalf("Summary = %q, want guidance suggesting --agents claude,codex,agy", res.Summary)
+		}
+		for _, a := range res.Agents {
+			if !a.Skipped || a.HookInstalled || a.SkillInstalled {
+				t.Fatalf("expected %s skipped, got %+v", a.Agent, a)
+			}
+		}
+	})
+}
+
 func assertTopKeyOrder(t *testing.T, path string, want []string) {
 	t.Helper()
 	raw, err := os.ReadFile(path)

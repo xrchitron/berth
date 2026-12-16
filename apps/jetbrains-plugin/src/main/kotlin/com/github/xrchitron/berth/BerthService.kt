@@ -197,9 +197,15 @@ class BerthService : Disposable {
                 val msg = if (remove) {
                     "Removed Berth hooks and skills cleanly."
                 } else {
-                    val notes = parsed?.agents.orEmpty().map { it.note.trim() }.filter { it.isNotEmpty() }
-                    if (notes.isNotEmpty()) "Agent hooks configured. ${notes.joinToString(" ")}"
-                    else "Agent hooks and skills configured."
+                    val active = parsed?.agents.orEmpty().filter { !it.skipped }
+                    val skipped = parsed?.agents.orEmpty().filter { it.skipped }
+                    val notes = active.map { it.note.trim() }.filter { it.isNotEmpty() }
+                    when {
+                        active.isEmpty() && !parsed?.summary.isNullOrBlank() -> parsed!!.summary
+                        notes.isNotEmpty() -> "Agent hooks configured. ${notes.joinToString(" ")}"
+                        skipped.isNotEmpty() -> "Agent hooks configured (skipped absent: ${skipped.joinToString(", ") { it.agent }})."
+                        else -> "Agent hooks and skills configured."
+                    }
                 }
                 ActionResult(ok = true, message = msg, state = nextState, setup = parsed)
             }

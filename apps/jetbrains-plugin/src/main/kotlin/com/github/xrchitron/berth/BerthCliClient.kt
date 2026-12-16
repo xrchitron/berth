@@ -86,6 +86,15 @@ class BerthCliClient(
     fun resolveBerthHome(configuredBerthHome: String = ""): String =
         BerthBinaryInstaller.resolveBerthHome(env, osName, userHome, configuredBerthHome)
 
+    private fun gopathBinDirs(): List<String> {
+        val gopath = env["GOPATH"]?.trim().orEmpty()
+        if (gopath.isEmpty()) return emptyList()
+        return gopath.split(File.pathSeparatorChar)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .map { Path.of(it, "bin").toString() }
+    }
+
     fun candidateBinaryPaths(
         configuredBinaryPath: String = "",
         configuredBerthHome: String = ""
@@ -109,9 +118,13 @@ class BerthCliClient(
         }
 
         candidates.add(Path.of(userHome, ".local", "bin", "berth").toString())
-        candidates.add(Path.of(userHome, "go", "bin", "berth").toString())
         candidates.add("/opt/homebrew/bin/berth")
         candidates.add("/usr/local/bin/berth")
+        candidates.add("/home/linuxbrew/.linuxbrew/bin/berth")
+        for (goBin in gopathBinDirs()) {
+            candidates.add(Path.of(goBin, "berth").toString())
+        }
+        candidates.add(Path.of(userHome, "go", "bin", "berth").toString())
 
         return candidates.toList()
     }
@@ -147,10 +160,14 @@ class BerthCliClient(
         }
         if (effectiveHome.isNotBlank()) {
             pathEntries.add(Path.of(effectiveHome, ".local", "bin").toString())
-            pathEntries.add(Path.of(effectiveHome, "go", "bin").toString())
         }
         pathEntries.add("/opt/homebrew/bin")
         pathEntries.add("/usr/local/bin")
+        pathEntries.add("/home/linuxbrew/.linuxbrew/bin")
+        pathEntries.addAll(gopathBinDirs())
+        if (effectiveHome.isNotBlank()) {
+            pathEntries.add(Path.of(effectiveHome, "go", "bin").toString())
+        }
         result["PATH"] = pathEntries.joinToString(File.pathSeparator)
         return result
     }

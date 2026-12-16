@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -196,5 +197,50 @@ func TestReadLinuxProcessTreeFootprintUsesSmapsRollupAndFallsBackToStatRSS(t *te
 	}
 	if sample.Method != "smaps_rollup" {
 		t.Fatalf("Method = %q, want smaps_rollup", sample.Method)
+	}
+}
+
+func TestParseRunningTestProcessesDetectsPolyglotRunnersAndSkipsNoise(t *testing.T) {
+	psOut := `
+  101 00:12 /usr/local/bin/node /repo/node_modules/.bin/jest --maxWorkers=2
+  102 00:05 /opt/homebrew/bin/bun run vitest
+  103 00:08 /usr/local/go/bin/go test -race ./...
+  104 00:04 /var/folders/xx/go-build123/b001/gate.test -test.paniconexit0
+  105 00:09 /Users/dev/.cargo/bin/cargo test --workspace
+  106 00:03 /Users/dev/.rustup/toolchains/stable/bin/rustc --crate-name app
+  107 00:06 /repo/target/debug/deps/app-9a8f12c3 --nocapture
+  108 00:02 /usr/bin/python3 -m pytest tests/
+  109 00:15 /Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild -scheme App test
+  110 00:07 /usr/bin/swift-test --parallel
+  111 00:20 /Library/Java/Home/bin/java -Xmx2g org.gradle.launcher.daemon.bootstrap.GradleDaemon
+  112 00:04 /Users/dev/.rbenv/shims/ruby /Users/dev/.rbenv/versions/3.3/bin/rspec
+  113 00:01 /usr/local/bin/node server.js
+  114 00:01 /bin/zsh -c grep pytest file.txt
+  115 00:01 /usr/local/bin/berth status
+  999 00:01 /usr/bin/pytest tests/
+`
+	procs := parseRunningTestProcesses(psOut, 999)
+	gotPIDs := make(map[int]bool)
+	for _, p := range procs {
+		gotPIDs[p.PID] = true
+	}
+
+	for _, want := range []int{101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112} {
+		if !gotPIDs[want] {
+			t.Errorf("expected PID %d to be detected, got %+v", want, procs)
+		}
+	}
+	for _, skip := range []int{113, 114, 115, 999} {
+		if gotPIDs[skip] {
+			t.Errorf("expected PID %d to be ignored, got %+v", skip, procs)
+		}
+	}
+}
+
+func TestListDockerComposeProjectsReturnsNotInstalledWhenNoRuntimeOnPath(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	projects, err := ListDockerComposeProjects()
+	if !errors.Is(err, ErrContainerRuntimeNotInstalled) {
+		t.Fatalf("ListDockerComposeProjects() = (%v, %v), want ErrContainerRuntimeNotInstalled", projects, err)
 	}
 }
