@@ -118,6 +118,10 @@ type Server struct {
 	activeConns    int
 	lastActive     time.Time
 	retiring       bool
+	retireWhenIdle bool
+	sockRemoved    bool
+	lockClosed     bool
+	cleanupOnce    sync.Once
 	waiters        map[uint64]*waiterState
 	holdersMeta    map[uint64]*activeHolderMeta
 	criticalSince  time.Time
@@ -235,9 +239,7 @@ func (s *Server) Serve(parentCtx context.Context) error {
 	s.mu.Unlock()
 	defer func() {
 		cancel()
-		_ = s.listener.Close()
-		_ = os.Remove(s.sockPath)
-		_ = s.lock.Close()
+		s.cleanupEndpoint()
 	}()
 
 	var wg sync.WaitGroup
@@ -327,19 +329,24 @@ func (s *Server) onTick() {
 	s.checkCriticalStopLocked(now)
 
 	shouldExit := false
-	if s.retiring && s.scheduler.ActiveExecCount() == 0 && len(s.waiters) == 0 {
+	if (s.retiring || s.retireWhenIdle) && s.scheduler.ActiveExecCount() == 0 && len(s.waiters) == 0 && s.activeConns == 0 {
 		shouldExit = true
+		s.retiring = true
 	}
 	if !shouldExit && s.scheduler.ActiveExecCount() == 0 && len(s.waiters) == 0 && s.activeConns == 0 {
 		if now.Sub(s.lastActive) >= s.idleTimeout {
 			shouldExit = true
+			s.retiring = true
 		}
 	}
 	cancel := s.shutdownCancel
 	s.mu.Unlock()
 
-	if shouldExit && cancel != nil {
-		cancel()
+	if shouldExit {
+		s.cleanupEndpoint()
+		if cancel != nil {
+			cancel()
+		}
 	}
 }
 
@@ -395,12 +402,21 @@ func (s *Server) handleConn(conn net.Conn) {
 		}
 		s.activeConns--
 		s.lastActive = now
-		shouldExit := s.retiring && s.scheduler.ActiveExecCount() == 0 && len(s.waiters) == 0
+		shouldExit := (s.retiring || s.retireWhenIdle) &&
+			s.scheduler.ActiveExecCount() == 0 &&
+			len(s.waiters) == 0 &&
+			s.activeConns == 0
+		if shouldExit {
+			s.retiring = true
+		}
 		cancel := s.shutdownCancel
 		s.mu.Unlock()
 
-		if shouldExit && cancel != nil {
-			cancel()
+		if shouldExit {
+			s.cleanupEndpoint()
+			if cancel != nil {
+				cancel()
+			}
 		}
 	}()
 
@@ -435,7 +451,9 @@ func (s *Server) handleConn(conn net.Conn) {
 			s.scheduler.UpdateUsage(msg.ID, msg.CurrentMB)
 			s.mu.Unlock()
 		case "done":
-			s.handleDone(writer, msg)
+			if s.handleDone(writer, msg) {
+				return
+			}
 		case "release":
 			s.handleRelease(writer, msg)
 		case "status":
@@ -453,8 +471,9 @@ func (s *Server) handleConn(conn net.Conn) {
 		case "shadow_release":
 			s.handleShadowRelease(writer, msg)
 		case "retire":
-			s.handleRetire(writer)
-			return
+			if s.handleRetire(writer) {
+				return
+			}
 		default:
 			_ = writer.Send(ServerMsg{Type: "error", Version: s.version, Message: fmt.Sprintf("unknown message type %q", msg.Type)})
 		}
@@ -601,7 +620,7 @@ func (s *Server) handleAdmit(writer *connWriter, msg ClientMsg) (waiterToken uin
 	return token, 0
 }
 
-func (s *Server) handleDone(writer *connWriter, msg ClientMsg) {
+func (s *Server) handleDone(writer *connWriter, msg ClientMsg) bool {
 	now := time.Now().UTC()
 	s.mu.Lock()
 	meta := s.holdersMeta[msg.ID]
@@ -642,9 +661,11 @@ func (s *Server) handleDone(writer *connWriter, msg ClientMsg) {
 	}
 
 	s.evaluateQueueLocked(now)
+	closeAfterAck := (s.retiring || s.retireWhenIdle) && s.scheduler.ActiveExecCount() == 0 && len(s.waiters) == 0
 	s.mu.Unlock()
 
 	_ = writer.Send(ServerMsg{Type: "ok", Version: s.version})
+	return closeAfterAck
 }
 
 func (s *Server) handleRelease(writer *connWriter, msg ClientMsg) {
@@ -867,18 +888,42 @@ func (s *Server) handleShadowRelease(writer *connWriter, msg ClientMsg) {
 	_ = writer.Send(ServerMsg{Type: "ok", Version: s.version, Released: released})
 }
 
-func (s *Server) handleRetire(writer *connWriter) {
+// cleanupEndpoint closes the listener, unlinks berth.sock once while daemon.lock is still held,
+// and releases daemon.lock so a successor daemon never collides on daemon.lock or loses its socket.
+func (s *Server) cleanupEndpoint() {
+	s.cleanupOnce.Do(func() {
+		_ = s.listener.Close()
+		s.mu.Lock()
+		if !s.sockRemoved {
+			_ = os.Remove(s.sockPath)
+			s.sockRemoved = true
+		}
+		if !s.lockClosed {
+			_ = s.lock.Close()
+			s.lockClosed = true
+		}
+		s.mu.Unlock()
+	})
+}
+
+func (s *Server) handleRetire(writer *connWriter) bool {
 	s.mu.Lock()
+	if s.scheduler.ActiveExecCount() > 0 || len(s.waiters) > 0 {
+		s.retireWhenIdle = true
+		s.mu.Unlock()
+		_ = writer.Send(ServerMsg{Type: "busy", Version: s.version})
+		return false
+	}
 	s.retiring = true
-	_ = s.listener.Close()
-	shouldExit := s.scheduler.ActiveExecCount() == 0 && len(s.waiters) == 0
 	cancel := s.shutdownCancel
 	s.mu.Unlock()
 
 	_ = writer.Send(ServerMsg{Type: "ok", Version: s.version})
-	if shouldExit && cancel != nil {
+	s.cleanupEndpoint()
+	if cancel != nil {
 		cancel()
 	}
+	return true
 }
 
 func (s *Server) evaluateQueueLocked(now time.Time) {

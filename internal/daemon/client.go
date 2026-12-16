@@ -38,66 +38,103 @@ func DialTimeout(homeDir string, timeout time.Duration) (*Client, error) {
 	return &Client{conn: conn, sc: sc}, nil
 }
 
+// DialOptions configures optional overrides for DialOrStartWithOptions.
+type DialOptions struct {
+	CallerVersion string
+	StartDaemon   func(homeDir string) error
+}
+
 // DialOrStart connects to the daemon, auto-spawning a detached `berth daemon` if needed.
-// If the running daemon reports an older release version than this binary, it sends `retire`
-// and starts the newer version.
+// When both this binary and the running daemon carry release semvers and this binary is
+// strictly newer, it sends `retire` to hand off when idle (or keeps using the running
+// daemon if it replies `busy`).
 func DialOrStart(homeDir string) (*Client, error) {
-	c, err := Dial(homeDir)
-	if err == nil {
-		if upgraded, err2 := maybeUpgradeDaemon(c, homeDir); err2 == nil && upgraded != nil {
-			return upgraded, nil
-		}
-		return c, nil
+	return DialOrStartWithOptions(homeDir, DialOptions{})
+}
+
+// DialOrStartWithOptions connects to or starts the daemon using optional version/spawner overrides.
+func DialOrStartWithOptions(homeDir string, opts DialOptions) (*Client, error) {
+	callerVer := opts.CallerVersion
+	if callerVer == "" {
+		callerVer = version.Current()
+	}
+	startFn := opts.StartDaemon
+	if startFn == nil {
+		startFn = spawnDetachedDaemon
 	}
 
-	if err := spawnDetachedDaemon(homeDir); err != nil {
-		return nil, fmt.Errorf("auto-start berth daemon: %w", err)
+	c, err := Dial(homeDir)
+	if err == nil {
+		upgraded, upgErr, retryColdStart := maybeUpgradeDaemon(c, homeDir, callerVer, startFn)
+		if !retryColdStart {
+			return upgraded, upgErr
+		}
 	}
+
+	return startAndDial(homeDir, startFn)
+}
+
+func maybeUpgradeDaemon(c *Client, homeDir, callerVer string, startFn func(string) error) (*Client, error, bool) {
+	if _, ok := version.ParseReleaseSemver(callerVer); !ok {
+		return c, nil, false
+	}
+	resp, err := c.Send(ClientMsg{Type: "status"})
+	if err != nil {
+		_ = c.Close()
+		return nil, nil, true
+	}
+	if !version.IsNewerRelease(callerVer, resp.Version) {
+		return c, nil, false
+	}
+
+	retireResp, err := c.Send(ClientMsg{Type: "retire"})
+	if err == nil && retireResp.Type == "busy" {
+		return c, nil, false
+	}
+	_ = c.Close()
+
+	sockPath := SocketPath(homeDir)
+	waitUnlink := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(waitUnlink) {
+		if _, statErr := os.Stat(sockPath); os.IsNotExist(statErr) {
+			break
+		}
+		if nc, dialErr := Dial(homeDir); dialErr == nil {
+			if stResp, stErr := nc.Send(ClientMsg{Type: "status"}); stErr == nil && !version.IsNewerRelease(callerVer, stResp.Version) {
+				return nc, nil, false
+			}
+			_ = nc.Close()
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	nc, startErr := startAndDial(homeDir, startFn)
+	return nc, startErr, false
+}
+
+func startAndDial(homeDir string, startFn func(string) error) (*Client, error) {
+	sockPath := SocketPath(homeDir)
+	var lastStartErr error
+	var lastDialErr error
+	var lastStartAt time.Time
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		c, err = Dial(homeDir)
+		if lastStartAt.IsZero() || time.Since(lastStartAt) >= 150*time.Millisecond {
+			lastStartErr = startFn(homeDir)
+			lastStartAt = time.Now()
+		}
+		c, err := Dial(homeDir)
 		if err == nil {
 			return c, nil
 		}
+		lastDialErr = err
 		time.Sleep(25 * time.Millisecond)
 	}
-	return nil, fmt.Errorf("timed out connecting to %s after starting daemon: %w", SocketPath(homeDir), err)
-}
-
-func maybeUpgradeDaemon(c *Client, homeDir string) (*Client, error) {
-	myVer := version.Current()
-	if myVer == "" || myVer == "dev" {
-		return nil, nil
+	if lastStartErr != nil {
+		return nil, fmt.Errorf("auto-start berth daemon: %w", lastStartErr)
 	}
-	resp, err := c.Send(ClientMsg{Type: "status"})
-	if err != nil || resp.Version == "" || resp.Version == myVer || resp.Version == "dev" {
-		return nil, nil
-	}
-	// Running daemon version differs from this release binary; request graceful retirement.
-	_, _ = c.Send(ClientMsg{Type: "retire"})
-	_ = c.Close()
-
-	// Wait briefly for the retiring daemon to release berth.sock.
-	deadline := time.Now().Add(1500 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		if _, err := os.Stat(SocketPath(homeDir)); os.IsNotExist(err) {
-			break
-		}
-		time.Sleep(30 * time.Millisecond)
-	}
-	if err := spawnDetachedDaemon(homeDir); err != nil {
-		return nil, err
-	}
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		nc, err := Dial(homeDir)
-		if err == nil {
-			return nc, nil
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	return nil, fmt.Errorf("daemon did not restart after retire")
+	return nil, fmt.Errorf("timed out connecting to %s after starting daemon: %w", sockPath, lastDialErr)
 }
 
 func spawnDetachedDaemon(homeDir string) error {

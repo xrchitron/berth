@@ -21,7 +21,10 @@ import (
 	"github.com/xrchitron/berth/internal/store"
 )
 
-const observeDaemonTimeout = 200 * time.Millisecond
+const (
+	observeDaemonTimeout       = 200 * time.Millisecond
+	observeFallbackLockTimeout = 300 * time.Millisecond
+)
 
 // ObserveOptions configures a non-blocking Shadow Mode `berth observe` run.
 type ObserveOptions struct {
@@ -140,31 +143,33 @@ func ObserveShadowAcquire(cfg config.Config, label, class string, explicitGB flo
 	}
 
 	// Daemon idle/unreachable: persist shadow lease directly in leases.json (fail-open).
-	st, err := store.Open(cfg.HomeDir, cfg.SampleKeep, cfg.SampleDecayDays)
-	if err != nil {
-		return
-	}
-	now := time.Now().UTC()
-	sched := gate.NewScheduler(cfg)
-	if live, err := st.LoadLiveLeases(now); err == nil && len(live) > 0 {
-		sched.RestoreLeases(live, now)
-	}
-	est := st.Estimate(store.EstimateRequest{
-		Label:      label,
-		Class:      class,
-		ExplicitGB: explicitGB,
-		Policy:     config.PolicyStatic,
-	}, now)
-	sched.UpsertShadowLease(gate.Request{
-		Mode:           gate.ModeAcquire,
-		Label:          label,
-		EstimateMB:     est.EstimateMB,
-		EstimateSource: est.Source,
-		Source:         source,
-		SessionID:      sessionID,
-		TTL:            ttl,
-	}, now)
-	_ = st.SaveLeases(sched.ExportLeases(now))
+	_ = withFallbackLockTimeout(cfg.HomeDir, observeFallbackLockTimeout, func() error {
+		st, err := store.Open(cfg.HomeDir, cfg.SampleKeep, cfg.SampleDecayDays)
+		if err != nil {
+			return err
+		}
+		now := time.Now().UTC()
+		sched := gate.NewScheduler(cfg)
+		if live, err := st.LoadLiveLeases(now); err == nil && len(live) > 0 {
+			sched.RestoreLeases(live, now)
+		}
+		est := st.Estimate(store.EstimateRequest{
+			Label:      label,
+			Class:      class,
+			ExplicitGB: explicitGB,
+			Policy:     config.PolicyStatic,
+		}, now)
+		sched.UpsertShadowLease(gate.Request{
+			Mode:           gate.ModeAcquire,
+			Label:          label,
+			EstimateMB:     est.EstimateMB,
+			EstimateSource: est.Source,
+			Source:         source,
+			SessionID:      sessionID,
+			TTL:            ttl,
+		}, now)
+		return st.SaveLeases(sched.ExportLeases(now))
+	})
 }
 
 // ObserveShadowRelease sends a non-blocking shadow lease release event (200ms timeout, fail-open).
@@ -185,18 +190,21 @@ func ObserveShadowRelease(cfg config.Config, label string) {
 	}
 
 	// Daemon idle/unreachable: remove shadow lease directly from leases.json (fail-open).
-	st, err := store.Open(cfg.HomeDir, cfg.SampleKeep, cfg.SampleDecayDays)
-	if err != nil {
-		return
-	}
-	now := time.Now().UTC()
-	sched := gate.NewScheduler(cfg)
-	if live, err := st.LoadLiveLeases(now); err == nil && len(live) > 0 {
-		sched.RestoreLeases(live, now)
-	}
-	if sched.ReleaseShadowLease(label, now) {
-		_ = st.SaveLeases(sched.ExportLeases(now))
-	}
+	_ = withFallbackLockTimeout(cfg.HomeDir, observeFallbackLockTimeout, func() error {
+		st, err := store.Open(cfg.HomeDir, cfg.SampleKeep, cfg.SampleDecayDays)
+		if err != nil {
+			return err
+		}
+		now := time.Now().UTC()
+		sched := gate.NewScheduler(cfg)
+		if live, err := st.LoadLiveLeases(now); err == nil && len(live) > 0 {
+			sched.RestoreLeases(live, now)
+		}
+		if sched.ReleaseShadowLease(label, now) {
+			return st.SaveLeases(sched.ExportLeases(now))
+		}
+		return nil
+	})
 }
 
 func queryObserveCounterfactual(cfg config.Config, label, key, normCmd, sessionID string, opts ObserveOptions) observeDecision {
@@ -294,22 +302,24 @@ func recordObserveResult(cfg config.Config, key, normCmd string, result childRun
 		}
 	}
 
-	// Daemon not running: persist directly to BERTH_HOME (fail-open).
-	st, err := store.Open(cfg.HomeDir, cfg.SampleKeep, cfg.SampleDecayDays)
-	if err != nil {
-		return
-	}
-	if result.peakMB > 0 && key != "" {
-		if st.RecordSample(key, normCmd, store.Sample{
-			Timestamp:  entry.Timestamp,
-			PeakMB:     result.peakMB,
-			DurationMs: durationMs,
-			Outcome:    result.outcome,
-		}) {
-			_ = st.SaveSamples()
+	// Daemon not running: persist directly to BERTH_HOME under bounded fallback lock (fail-open).
+	_ = withFallbackLockTimeout(cfg.HomeDir, observeFallbackLockTimeout, func() error {
+		st, err := store.Open(cfg.HomeDir, cfg.SampleKeep, cfg.SampleDecayDays)
+		if err != nil {
+			return err
 		}
-	}
-	_ = st.AppendShadow(entry)
+		if result.peakMB > 0 && key != "" {
+			if st.RecordSample(key, normCmd, store.Sample{
+				Timestamp:  entry.Timestamp,
+				PeakMB:     result.peakMB,
+				DurationMs: durationMs,
+				Outcome:    result.outcome,
+			}) {
+				_ = st.SaveSamples()
+			}
+		}
+		return st.AppendShadow(entry)
+	})
 }
 
 func runObservedProcess(opts ObserveOptions) childRunResult {

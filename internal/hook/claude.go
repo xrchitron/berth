@@ -10,6 +10,8 @@ import (
 const (
 	claudeDefaultTimeoutMs = 120_000
 	claudeMaxTimeoutMs     = 600_000
+	claudeWaitHeadroomMs   = 5_000
+	claudeMaxWaitMs        = 1_800_000
 )
 
 // AdapterOptions holds runtime overrides shared by all hook adapters (also used by tests).
@@ -89,7 +91,8 @@ func marshalJSONNoEscape(v any) ([]byte, error) {
 }
 
 // splitToolTimeout raises the tool timeout to at least 600,000 ms (10m),
-// preserves the original command timeout as --timeout, and gives the remaining budget to --wait.
+// preserves the original command timeout as --timeout, and gives --wait an explicit
+// budget strictly shorter than the tool timeout so berth exits 75 before the tool hard-kills.
 func splitToolTimeout(origTimeoutMs int) (newToolTimeoutMs int, cmdTimeout time.Duration, waitBudget time.Duration) {
 	if origTimeoutMs <= 0 {
 		origTimeoutMs = claudeDefaultTimeoutMs
@@ -99,7 +102,16 @@ func splitToolTimeout(origTimeoutMs int) (newToolTimeoutMs int, cmdTimeout time.
 		newToolTimeoutMs = claudeMaxTimeoutMs
 	}
 	cmdTimeout = time.Duration(origTimeoutMs) * time.Millisecond
-	if remMs := newToolTimeoutMs - origTimeoutMs; remMs > 0 {
+
+	maxWaitMs := newToolTimeoutMs - claudeWaitHeadroomMs
+	if maxWaitMs > claudeMaxWaitMs {
+		maxWaitMs = claudeMaxWaitMs
+	}
+	remMs := newToolTimeoutMs - origTimeoutMs
+	if remMs <= 0 || remMs > maxWaitMs {
+		remMs = maxWaitMs
+	}
+	if remMs > 0 {
 		waitBudget = time.Duration(remMs) * time.Millisecond
 	}
 	return newToolTimeoutMs, cmdTimeout, waitBudget

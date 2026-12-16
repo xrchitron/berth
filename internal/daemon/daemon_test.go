@@ -17,16 +17,21 @@ import (
 
 func startTestServer(t *testing.T, home string, cfg config.Config, idle time.Duration, metricsFn func() (platform.MemoryMetrics, error)) (*daemon.Server, context.CancelFunc, <-chan error) {
 	t.Helper()
+	return startTestServerWithVersion(t, home, cfg, idle, "test-1.0", metricsFn)
+}
+
+func startTestServerWithVersion(t *testing.T, home string, cfg config.Config, idle time.Duration, ver string, metricsFn func() (platform.MemoryMetrics, error)) (*daemon.Server, context.CancelFunc, <-chan error) {
+	t.Helper()
 	cfg.HomeDir = home
 	srv, err := daemon.NewServer(daemon.ServerOptions{
 		Config:      cfg,
 		IdleTimeout: idle,
 		TickEvery:   50 * time.Millisecond,
 		ReadMetrics: metricsFn,
-		Version:     "test-1.0",
+		Version:     ver,
 	})
 	if err != nil {
-		t.Fatalf("NewServer: %v", err)
+		t.Fatalf("NewServer(%s): %v", ver, err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	doneCh := make(chan error, 1)
@@ -315,5 +320,323 @@ func TestConcurrent10ClientsNeverExceedBudget(t *testing.T) {
 	}
 	if max := maxConcurrent.Load(); max < 1 {
 		t.Fatalf("no jobs ran")
+	}
+}
+
+func TestIdleOlderDaemonRetiresAndHandsOffPreservingLeases(t *testing.T) {
+	home := t.TempDir()
+	cfg := config.Config{
+		HomeDir:         home,
+		BudgetGB:        4.3,
+		MinFreePct:      25,
+		SettleSec:       0,
+		PollSec:         1,
+		Policy:          config.PolicyLearned,
+		MinSamples:      3,
+		P90SafetyMargin: 1.10,
+	}
+	metricsFn := func() (platform.MemoryMetrics, error) {
+		return platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal}, nil
+	}
+
+	_, cancelOld, doneOld := startTestServerWithVersion(t, home, cfg, 10*time.Minute, "0.1.0", metricsFn)
+	defer cancelOld()
+
+	// Create an unexpired acquire lease on the 0.1.0 daemon.
+	c1, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial 0.1.0: %v", err)
+	}
+	grant, err := c1.Send(daemon.ClientMsg{
+		Type:      "admit",
+		Mode:      gate.ModeAcquire,
+		Label:     "dev-stack",
+		Class:     "stack",
+		SessionID: "claude:100|t0",
+		TTLSec:    3600,
+	})
+	_ = c1.Close()
+	if err != nil || grant.Type != "grant" {
+		t.Fatalf("acquire on 0.1.0 failed: resp=%+v err=%v", grant, err)
+	}
+
+	var cancelNew context.CancelFunc
+	var doneNew chan error
+	t.Cleanup(func() {
+		if cancelNew != nil {
+			cancelNew()
+		}
+		if doneNew != nil {
+			<-doneNew
+		}
+	})
+
+	var spawnCalls atomic.Int32
+	client, err := daemon.DialOrStartWithOptions(home, daemon.DialOptions{
+		CallerVersion: "0.2.0",
+		StartDaemon: func(h string) error {
+			spawnCalls.Add(1)
+			srvNew, err := daemon.NewServer(daemon.ServerOptions{
+				Config:      cfg,
+				IdleTimeout: 10 * time.Minute,
+				TickEvery:   50 * time.Millisecond,
+				ReadMetrics: metricsFn,
+				Version:     "0.2.0",
+			})
+			if err != nil {
+				return err
+			}
+			ctxNew, cNew := context.WithCancel(context.Background())
+			chNew := make(chan error, 1)
+			cancelNew = cNew
+			doneNew = chNew
+			go func() { chNew <- srvNew.Serve(ctxNew) }()
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("DialOrStartWithOptions(0.2.0): %v", err)
+	}
+	defer client.Close()
+
+	// Wait for the old 0.1.0 daemon to exit cleanly and confirm it did NOT delete 0.2.0's socket.
+	select {
+	case err := <-doneOld:
+		if err != nil {
+			t.Fatalf("0.1.0 Serve returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("idle 0.1.0 daemon did not retire promptly")
+	}
+
+	st, err := client.Status()
+	if err != nil {
+		t.Fatalf("returned client Status() failed (closed client?): %v", err)
+	}
+	if st.DaemonVersion != "0.2.0" {
+		t.Fatalf("DaemonVersion = %q, want 0.2.0", st.DaemonVersion)
+	}
+	if len(st.Leases) != 1 || st.Leases[0].Label != "dev-stack" || st.HeldMB != 1536 {
+		t.Fatalf("leases not preserved across retire handoff: leases=%+v heldMB=%d", st.Leases, st.HeldMB)
+	}
+
+	// Verify berth.sock is still bound by 0.2.0 even after 0.1.0's Serve() defer ran.
+	cVerify, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("fresh Dial after 0.1.0 exit failed (socket unlinked by old defer?): %v", err)
+	}
+	defer cVerify.Close()
+	if st2, err := cVerify.Status(); err != nil || st2.DaemonVersion != "0.2.0" {
+		t.Fatalf("fresh client Status = (%+v, %v), want 0.2.0", st2, err)
+	}
+}
+
+func TestDialOrStartReturnsErrorInsteadOfClosedClientWhenSuccessorFails(t *testing.T) {
+	home := t.TempDir()
+	cfg := config.Config{
+		HomeDir:         home,
+		BudgetGB:        4.3,
+		MinFreePct:      25,
+		Policy:          config.PolicyLearned,
+		MinSamples:      3,
+		P90SafetyMargin: 1.10,
+	}
+	_, cancelOld, doneOld := startTestServerWithVersion(t, home, cfg, 10*time.Minute, "0.1.0", func() (platform.MemoryMetrics, error) {
+		return platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal}, nil
+	})
+	defer func() {
+		cancelOld()
+		<-doneOld
+	}()
+
+	c, err := daemon.DialOrStartWithOptions(home, daemon.DialOptions{
+		CallerVersion: "0.2.0",
+		StartDaemon: func(string) error {
+			return os.ErrNotExist
+		},
+	})
+	if err == nil {
+		_ = c.Close()
+		t.Fatalf("expected error when successor daemon fails to start, got nil error and client %+v", c)
+	}
+	if c != nil {
+		t.Fatalf("expected nil client on failed upgrade, got non-nil client")
+	}
+}
+
+func TestBusyOlderDaemonServesNewerClientsAndRetiresImmediatelyOnDrain(t *testing.T) {
+	home := t.TempDir()
+	cfg := config.Config{
+		HomeDir:         home,
+		BudgetGB:        4.3,
+		MinFreePct:      25,
+		SettleSec:       0,
+		PollSec:         1,
+		Policy:          config.PolicyLearned,
+		MinSamples:      3,
+		P90SafetyMargin: 1.10,
+	}
+	metricsFn := func() (platform.MemoryMetrics, error) {
+		return platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal}, nil
+	}
+
+	// Use a 10-minute idle timeout to prove busy retire exits immediately after draining!
+	_, cancelOld, doneOld := startTestServerWithVersion(t, home, cfg, 10*time.Minute, "0.1.0", metricsFn)
+	defer cancelOld()
+
+	// Start active exec job #1 (2.0 GB) on 0.1.0.
+	cExec1, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial exec1: %v", err)
+	}
+	defer cExec1.Close()
+
+	grant1, err := cExec1.Send(daemon.ClientMsg{
+		Type:       "admit",
+		Mode:       gate.ModeExec,
+		Label:      "long-job-1",
+		Key:        "dir:/tmp\nlong-job-1",
+		ExplicitGB: 2.0,
+		Priority:   gate.PriorityBackground,
+		PID:        os.Getpid(),
+	})
+	if err != nil || grant1.Type != "grant" {
+		t.Fatalf("exec1 admit failed: resp=%+v err=%v", grant1, err)
+	}
+
+	var spawnCalls atomic.Int32
+	dialOpts := daemon.DialOptions{
+		CallerVersion: "0.2.0",
+		StartDaemon: func(string) error {
+			spawnCalls.Add(1)
+			return os.ErrInvalid
+		},
+	}
+
+	// Newer 0.2.0 client queries status while 0.1.0 is busy: must NOT fail with closed conn!
+	cStatus, err := daemon.DialOrStartWithOptions(home, dialOpts)
+	if err != nil {
+		t.Fatalf("0.2.0 DialOrStart for status while busy: %v", err)
+	}
+	st, err := cStatus.Status()
+	_ = cStatus.Close()
+	if err != nil {
+		t.Fatalf("0.2.0 Status() while busy failed: %v", err)
+	}
+	if st.DaemonVersion != "0.1.0" || len(st.Running) != 1 {
+		t.Fatalf("unexpected status during busy retire: version=%q running=%+v", st.DaemonVersion, st.Running)
+	}
+	if spawnCalls.Load() != 0 {
+		t.Fatalf("expected 0 daemon spawns while 0.1.0 is busy, got %d", spawnCalls.Load())
+	}
+
+	// Newer 0.2.0 client requests admit (2.0 GB) while 0.1.0 is still busy: must succeed on 0.1.0!
+	cExec2, err := daemon.DialOrStartWithOptions(home, dialOpts)
+	if err != nil {
+		t.Fatalf("0.2.0 DialOrStart for admit while busy: %v", err)
+	}
+	grant2, err := cExec2.Send(daemon.ClientMsg{
+		Type:       "admit",
+		Mode:       gate.ModeExec,
+		Label:      "job-2",
+		Key:        "dir:/tmp\njob-2",
+		ExplicitGB: 2.0,
+		Priority:   gate.PriorityBackground,
+		PID:        os.Getpid(),
+	})
+	if err != nil || grant2.Type != "grant" {
+		_ = cExec2.Close()
+		t.Fatalf("0.2.0 admit while busy failed: resp=%+v err=%v", grant2, err)
+	}
+
+	// Complete both active exec jobs and close their connections.
+	if _, err := cExec2.Send(daemon.ClientMsg{Type: "done", ID: grant2.ID, PeakMB: 400, DurationMs: 50, Outcome: "ok"}); err != nil {
+		t.Fatalf("exec2 done: %v", err)
+	}
+	_ = cExec2.Close()
+
+	// Daemon must NOT have retired yet while exec1 is still running.
+	select {
+	case err := <-doneOld:
+		t.Fatalf("0.1.0 retired prematurely while exec1 still active (err=%v)", err)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	drainAt := time.Now()
+	if _, err := cExec1.Send(daemon.ClientMsg{Type: "done", ID: grant1.ID, PeakMB: 600, DurationMs: 120, Outcome: "ok"}); err != nil {
+		t.Fatalf("exec1 done: %v", err)
+	}
+	_ = cExec1.Close()
+
+	// As soon as the last active job drains, 0.1.0 must retire immediately without waiting 10 minutes!
+	select {
+	case err := <-doneOld:
+		if err != nil {
+			t.Fatalf("0.1.0 exited with error after drain: %v", err)
+		}
+		if elapsed := time.Since(drainAt); elapsed > time.Second {
+			t.Fatalf("0.1.0 took %v to retire after draining, want <= 1s", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("0.1.0 did not retire after active exec jobs drained")
+	}
+}
+
+func TestDevAndOlderClientsNeverRetireRunningDaemon(t *testing.T) {
+	cases := []struct {
+		name      string
+		daemonVer string
+		callerVer string
+	}{
+		{"dev-sha client against 0.1.0 release daemon", "0.1.0", "dev-abc1234"},
+		{"bare dev client against 0.1.0 release daemon", "0.1.0", "dev"},
+		{"release client against dev-sha daemon", "dev-abc1234", "0.2.0"},
+		{"older 0.1.0 client against newer 0.2.0 daemon", "0.2.0", "0.1.0"},
+		{"equal 0.2.0 client against 0.2.0 daemon", "0.2.0", "0.2.0"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			cfg := config.Config{
+				HomeDir:         home,
+				BudgetGB:        4.3,
+				MinFreePct:      25,
+				Policy:          config.PolicyLearned,
+				MinSamples:      3,
+				P90SafetyMargin: 1.10,
+			}
+			_, cancel, done := startTestServerWithVersion(t, home, cfg, 10*time.Minute, tc.daemonVer, func() (platform.MemoryMetrics, error) {
+				return platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal}, nil
+			})
+			defer func() {
+				cancel()
+				<-done
+			}()
+
+			var spawnCalls atomic.Int32
+			c, err := daemon.DialOrStartWithOptions(home, daemon.DialOptions{
+				CallerVersion: tc.callerVer,
+				StartDaemon: func(string) error {
+					spawnCalls.Add(1)
+					return os.ErrInvalid
+				},
+			})
+			if err != nil {
+				t.Fatalf("DialOrStartWithOptions(%q -> %q): %v", tc.callerVer, tc.daemonVer, err)
+			}
+			defer c.Close()
+
+			st, err := c.Status()
+			if err != nil {
+				t.Fatalf("Status() failed: %v", err)
+			}
+			if st.DaemonVersion != tc.daemonVer {
+				t.Fatalf("DaemonVersion = %q, want %q", st.DaemonVersion, tc.daemonVer)
+			}
+			if spawnCalls.Load() != 0 {
+				t.Fatalf("expected 0 retire/spawn attempts, got %d", spawnCalls.Load())
+			}
+		})
 	}
 }

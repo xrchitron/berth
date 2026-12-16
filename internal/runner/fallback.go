@@ -38,6 +38,35 @@ func withFallbackLock(home string, fn func() error) error {
 	return fn()
 }
 
+func withFallbackLockTimeout(home string, timeout time.Duration, fn func() error) error {
+	fl, err := platform.OpenFileLock(fallbackLockPath(home))
+	if err != nil {
+		return err
+	}
+	defer fl.Close()
+
+	deadline := time.Now().Add(timeout)
+	for {
+		locked, err := fl.TryLock()
+		if err != nil {
+			return err
+		}
+		if locked {
+			return fn()
+		}
+		if !time.Now().Before(deadline) {
+			return errors.New("fallback lock timeout")
+		}
+		sleep := 5 * time.Millisecond
+		if rem := time.Until(deadline); rem < sleep {
+			sleep = rem
+		}
+		if sleep > 0 {
+			time.Sleep(sleep)
+		}
+	}
+}
+
 func loadFallbackScheduler(cfg config.Config, st *store.Store, now time.Time) (*gate.Scheduler, error) {
 	sched := gate.NewScheduler(cfg)
 	if leases, err := st.LoadLiveLeases(now); err == nil {

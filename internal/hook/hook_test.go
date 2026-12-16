@@ -420,9 +420,43 @@ func TestSplitToolTimeoutEdgeCases(t *testing.T) {
 	if newMs != 600000 || cmdT != 300*time.Second || waitT != 300*time.Second {
 		t.Fatalf("300s split = (%d, %v, %v)", newMs, cmdT, waitT)
 	}
+	newMs, cmdT, waitT = splitToolTimeout(600000)
+	if newMs != 600000 || cmdT != 600*time.Second || waitT != 595*time.Second {
+		t.Fatalf("600s split = (%d, %v, %v), want (600000, 10m0s, 9m55s)", newMs, cmdT, waitT)
+	}
 	newMs, cmdT, waitT = splitToolTimeout(900000)
-	if newMs != 900000 || cmdT != 900*time.Second || waitT != 0 {
-		t.Fatalf("900s split = (%d, %v, %v)", newMs, cmdT, waitT)
+	if newMs != 900000 || cmdT != 900*time.Second || waitT != 895*time.Second {
+		t.Fatalf("900s split = (%d, %v, %v), want (900000, 15m0s, 14m55s)", newMs, cmdT, waitT)
+	}
+}
+
+func TestHandleClaudeBoundsWaitBelowToolTimeoutWhenCallerPassesMaxTimeout(t *testing.T) {
+	in := `{
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "go test -race ./...",
+    "timeout": 600000
+  },
+  "cwd": "/tmp"
+}`
+	outBytes, err := HandleClaude([]byte(in), AdapterOptions{Binary: "berth"})
+	if err != nil {
+		t.Fatalf("HandleClaude error: %v", err)
+	}
+	var parsed struct {
+		HookSpecificOutput struct {
+			UpdatedInput map[string]any `json:"updatedInput"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal(outBytes, &parsed); err != nil {
+		t.Fatalf("unmarshal output: %v", err)
+	}
+	if gotTimeout := int(parsed.HookSpecificOutput.UpdatedInput["timeout"].(float64)); gotTimeout != 600000 {
+		t.Fatalf("updated timeout = %d, want 600000", gotTimeout)
+	}
+	cmdStr := parsed.HookSpecificOutput.UpdatedInput["command"].(string)
+	if !strings.Contains(cmdStr, "--wait 595s") || !strings.Contains(cmdStr, "--timeout 600s") {
+		t.Fatalf("expected explicit --wait 595s and --timeout 600s when caller passes 600000ms, got %q", cmdStr)
 	}
 }
 

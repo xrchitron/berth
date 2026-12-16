@@ -3,11 +3,13 @@ package runner
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -395,5 +397,135 @@ func TestStatusFallbackPreservesShadowLeaseFlag(t *testing.T) {
 	}
 	if len(resp.Leases) != 1 || !resp.Leases[0].Shadow {
 		t.Fatalf("Leases = %+v, want 1 lease with Shadow=true", resp.Leases)
+	}
+}
+
+func TestConcurrentOfflineObservePreservesAllSamplesAndShadowLeases(t *testing.T) {
+	home := t.TempDir()
+	cfg := config.Config{
+		HomeDir:         home,
+		BudgetGB:        4.3,
+		MinFreePct:      25,
+		SettleSec:       30,
+		Policy:          config.PolicyLearned,
+		MinSamples:      3,
+		P90SafetyMargin: 1.10,
+		SampleKeep:      50,
+		SampleDecayDays: 90,
+	}
+
+	const sampleWorkers = 12
+	startBarrier := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < sampleWorkers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-startBarrier
+			key := fmt.Sprintf("dir:%s\njob-%d", home, idx)
+			label := fmt.Sprintf("job-%d", idx)
+			recordObserveResult(
+				cfg,
+				key,
+				label,
+				childRunResult{exitCode: 0, peakMB: 300 + idx, outcome: "ok"},
+				45,
+				store.ShadowEntry{
+					Timestamp:       time.Now().UTC(),
+					Label:           label,
+					Key:             key,
+					Class:           "unit",
+					BerthEstimateMB: 1536,
+					BerthWouldAdmit: true,
+					PeakMB:          300 + idx,
+					DurationMs:      45,
+					Outcome:         "ok",
+				},
+			)
+		}(i)
+	}
+	close(startBarrier)
+	wg.Wait()
+
+	st, err := store.Open(home, 50, 90)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	if got := len(st.Records()); got != sampleWorkers {
+		t.Fatalf("offline concurrent observe saved %d sample keys, want all %d (lost update race)", got, sampleWorkers)
+	}
+	shadows, err := st.ReadShadow()
+	if err != nil || len(shadows) != sampleWorkers {
+		t.Fatalf("ReadShadow count = %d (err=%v), want %d", len(shadows), err, sampleWorkers)
+	}
+
+	const leaseWorkers = 8
+	leaseBarrier := make(chan struct{})
+	var leaseWG sync.WaitGroup
+	for i := 0; i < leaseWorkers; i++ {
+		leaseWG.Add(1)
+		go func(idx int) {
+			defer leaseWG.Done()
+			<-leaseBarrier
+			c := cfg
+			c.Session = fmt.Sprintf("session-%d", idx)
+			ObserveShadowAcquire(c, fmt.Sprintf("stack-%d", idx), "stack", 0, time.Hour, "cli")
+		}(i)
+	}
+	close(leaseBarrier)
+	leaseWG.Wait()
+
+	liveLeases, err := st.LoadLiveLeases(time.Now().UTC())
+	if err != nil {
+		t.Fatalf("LoadLiveLeases: %v", err)
+	}
+	if len(liveLeases) != leaseWorkers {
+		t.Fatalf("offline concurrent ObserveShadowAcquire saved %d leases, want %d", len(liveLeases), leaseWorkers)
+	}
+}
+
+func TestOfflineObserveRemainsFailOpenWhenFallbackLockHeld(t *testing.T) {
+	home := t.TempDir()
+	cfg := config.Config{
+		HomeDir:         home,
+		BudgetGB:        4.3,
+		MinFreePct:      25,
+		SettleSec:       30,
+		Policy:          config.PolicyLearned,
+		MinSamples:      3,
+		P90SafetyMargin: 1.10,
+		SampleKeep:      20,
+		SampleDecayDays: 90,
+	}
+
+	fl, err := platform.OpenFileLock(fallbackLockPath(home))
+	if err != nil {
+		t.Fatalf("OpenFileLock: %v", err)
+	}
+	defer fl.Close()
+	locked, err := fl.TryLock()
+	if err != nil || !locked {
+		t.Fatalf("TryLock: locked=%v err=%v", locked, err)
+	}
+
+	start := time.Now()
+	var stdout, stderr bytes.Buffer
+	code := Observe(cfg, ObserveOptions{
+		Label:  "locked-fallback",
+		Class:  "small",
+		Argv:   []string{"sh", "-c", "echo lock-ok; exit 23"},
+		Cwd:    home,
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+	elapsed := time.Since(start)
+	if code != 23 {
+		t.Fatalf("Observe exit = %d, want exact child exit code 23", code)
+	}
+	if strings.TrimSpace(stdout.String()) != "lock-ok" {
+		t.Fatalf("stdout = %q, want lock-ok", stdout.String())
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("Observe took %v while fallback.lock held, want bounded fail-open < 2s", elapsed)
 	}
 }
