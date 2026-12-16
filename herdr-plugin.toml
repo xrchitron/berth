@@ -1,0 +1,66 @@
+id = "xrchitron.berth"
+name = "Berth"
+version = "0.1.0"
+min_herdr_version = "0.9.0"
+description = "Memory-aware command scheduler, stack leases, and live TUI dashboard for parallel coding agents."
+platforms = ["macos", "linux"]
+
+# On `herdr plugin install`, Herdr runs [[build]] inside the plugin directory:
+# builds ./cmd/berth into bin/berth when Go is installed, otherwise downloads
+# and SHA-256 verifies the matching GitHub Release binary, or links an existing
+# berth installation on this machine.
+[[build]]
+command = ["sh", "scripts/herdr-install.sh"]
+platforms = ["macos", "linux"]
+
+# Floating dashboard popup for quick queue/lease inspection from any workspace.
+[[panes]]
+id = "top"
+title = "Berth"
+description = "Interactive queue, stack leases, learned P90 weights, telemetry, and doctor dashboard."
+placement = "popup"
+width = "85%"
+height = "80%"
+platforms = ["macos", "linux"]
+command = ["/bin/sh", "-c", "exec \"${HERDR_PLUGIN_ROOT:-.}/scripts/herdr-berth.sh\" top"]
+
+# Persistent split pane dashboard beside active coding agents.
+[[panes]]
+id = "sidebar"
+title = "Berth"
+description = "Keep the live Berth queue and memory budget open in a split pane."
+placement = "split"
+platforms = ["macos", "linux"]
+command = ["/bin/sh", "-c", "exec \"${HERDR_PLUGIN_ROOT:-.}/scripts/herdr-berth.sh\" top"]
+
+[[actions]]
+id = "open-popup"
+title = "Berth: Open Dashboard (Popup)"
+description = "Open the interactive Berth TUI in a floating popup."
+contexts = ["global"]
+platforms = ["macos", "linux"]
+command = ["sh", "scripts/herdr-berth.sh", "open-popup"]
+
+[[actions]]
+id = "open-split"
+title = "Berth: Open Dashboard (Split)"
+description = "Open the interactive Berth TUI in a split pane beside the current work."
+contexts = ["global"]
+platforms = ["macos", "linux"]
+command = ["sh", "scripts/herdr-berth.sh", "open-split"]
+
+[[actions]]
+id = "setup"
+title = "Berth: Install Agent Hooks & Skills"
+description = "Run `berth setup` to configure Claude Code, Codex, and Antigravity hooks and skills."
+contexts = ["global"]
+platforms = ["macos", "linux"]
+command = ["sh", "scripts/herdr-berth.sh", "setup"]
+
+[[actions]]
+id = "doctor"
+title = "Berth: Run Doctor Diagnostics"
+description = "Run `berth doctor` to verify OS memory metrics, daemon health, hooks, and skills."
+contexts = ["global"]
+platforms = ["macos", "linux"]
+command = ["sh", "scripts/herdr-berth.sh", "doctor"]

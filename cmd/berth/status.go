@@ -14,21 +14,55 @@ import (
 	"github.com/xrchitron/berth/internal/runner"
 )
 
-func cmdStatus(args []string) int {
-	var asJSON, noDaemon bool
+type statusOutputMode int
+
+const (
+	statusOutputHuman statusOutputMode = iota
+	statusOutputJSON
+	statusOutputShort
+	statusOutputTmux
+)
+
+type statusOptions struct {
+	mode     statusOutputMode
+	noDaemon bool
+}
+
+func parseStatusArgs(args []string) (statusOptions, int) {
+	opts := statusOptions{mode: statusOutputHuman}
+	modeCount := 0
 	for _, arg := range args {
 		switch arg {
 		case "-h", "--help":
-			fmt.Fprintln(os.Stderr, "Usage: berth status [--json] [--no-daemon]")
-			return runner.ExitUsage
+			fmt.Fprintln(os.Stderr, "Usage: berth status [--json | --short | --tmux] [--no-daemon]")
+			return opts, runner.ExitUsage
 		case "--json":
-			asJSON = true
+			opts.mode = statusOutputJSON
+			modeCount++
+		case "--short":
+			opts.mode = statusOutputShort
+			modeCount++
+		case "--tmux":
+			opts.mode = statusOutputTmux
+			modeCount++
 		case "--no-daemon":
-			noDaemon = true
+			opts.noDaemon = true
 		default:
 			fmt.Fprintf(os.Stderr, "berth status: unexpected argument %q\n", arg)
-			return runner.ExitUsage
+			return opts, runner.ExitUsage
 		}
+	}
+	if modeCount > 1 {
+		fmt.Fprintln(os.Stderr, "berth status: --json, --short, and --tmux are mutually exclusive")
+		return opts, runner.ExitUsage
+	}
+	return opts, 0
+}
+
+func cmdStatus(args []string) int {
+	opts, code := parseStatusArgs(args)
+	if code != 0 {
+		return code
 	}
 
 	cfg, err := loadRuntimeConfig()
@@ -37,9 +71,19 @@ func cmdStatus(args []string) int {
 		return runner.ExitUsage
 	}
 
+	fastPath := opts.mode == statusOutputShort || opts.mode == statusOutputTmux
+
 	var status *daemon.StatusResponse
-	if noDaemon || cfg.NoDaemon {
+	if opts.noDaemon || cfg.NoDaemon {
 		status, err = runner.StatusFallback(cfg)
+	} else if fastPath {
+		// Fast path for status bars: query an existing daemon without auto-spawning one on idle polls.
+		if client, dialErr := daemon.DialTimeout(cfg.HomeDir, 100*time.Millisecond); dialErr == nil {
+			status, err = client.Status()
+			_ = client.Close()
+		} else {
+			status, err = runner.StatusFallback(cfg)
+		}
 	} else {
 		client, dialErr := daemon.DialOrStart(cfg.HomeDir)
 		if dialErr != nil {
@@ -54,7 +98,16 @@ func cmdStatus(args []string) int {
 		return runner.ExitError
 	}
 
-	// Enrich with swap, running test processes, and docker compose projects (kept out of daemon tick loop).
+	switch opts.mode {
+	case statusOutputShort:
+		fmt.Println(formatShortStatus(status))
+		return runner.ExitOK
+	case statusOutputTmux:
+		fmt.Println(formatTmuxStatus(status))
+		return runner.ExitOK
+	}
+
+	// Enrich full views with swap, running test processes, and docker compose projects (kept out of daemon tick loop and fast status bars).
 	status.Swap = platform.ReadSwapSummary()
 	status.TestProcesses = platform.ListRunningTestProcesses()
 	if projects, cerr := platform.ListDockerComposeProjects(); cerr == nil {
@@ -63,7 +116,7 @@ func cmdStatus(args []string) int {
 		status.ComposeError = cerr.Error()
 	}
 
-	if asJSON {
+	if opts.mode == statusOutputJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(status)
@@ -72,6 +125,88 @@ func cmdStatus(args []string) int {
 
 	printHumanStatus(status)
 	return runner.ExitOK
+}
+
+func activeLeaseCount(leases []daemon.LeaseView) int {
+	n := 0
+	for _, l := range leases {
+		if !l.Shadow {
+			n++
+		}
+	}
+	return n
+}
+
+func clampFreePct(v int) int {
+	if v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return v
+}
+
+func formatShortStatus(st *daemon.StatusResponse) string {
+	freePct := clampFreePct(st.Memory.FreePct)
+	if st.Memory.Pressure == platform.PressureCritical {
+		return fmt.Sprintf("Berth CRIT %d%%", freePct)
+	}
+
+	running := len(st.Running)
+	waiting := len(st.Waiting)
+	leases := activeLeaseCount(st.Leases)
+	held := config.FormatGB(st.HeldMB)
+	budget := config.FormatGB(st.BudgetMB)
+
+	if waiting > 0 {
+		if running > 0 {
+			return fmt.Sprintf("Berth %s/%sG (%d run, %d wait)", held, budget, running, waiting)
+		}
+		return fmt.Sprintf("Berth %s/%sG (%d wait)", held, budget, waiting)
+	}
+	if running > 0 {
+		return fmt.Sprintf("Berth %s/%sG (%d run)", held, budget, running)
+	}
+	if leases > 0 {
+		unit := "leases"
+		if leases == 1 {
+			unit = "lease"
+		}
+		return fmt.Sprintf("Berth %s/%sG (%d %s)", held, budget, leases, unit)
+	}
+	return fmt.Sprintf("Berth %d%%", freePct)
+}
+
+func formatTmuxStatus(st *daemon.StatusResponse) string {
+	freePct := clampFreePct(st.Memory.FreePct)
+	if st.Memory.Pressure == platform.PressureCritical {
+		return fmt.Sprintf("#[fg=red,bold]▲ Berth CRIT %d%%#[default]", freePct)
+	}
+
+	running := len(st.Running)
+	waiting := len(st.Waiting)
+	leases := activeLeaseCount(st.Leases)
+	held := config.FormatGB(st.HeldMB)
+	budget := config.FormatGB(st.BudgetMB)
+
+	if waiting > 0 {
+		return fmt.Sprintf("#[fg=yellow,bold]⏳ Berth %s/%sG · +%d wait#[default]", held, budget, waiting)
+	}
+	if running > 0 {
+		return fmt.Sprintf("#[fg=cyan]●#[default] Berth %s/%sG · %d run", held, budget, running)
+	}
+	if leases > 0 {
+		unit := "leases"
+		if leases == 1 {
+			unit = "lease"
+		}
+		return fmt.Sprintf("#[fg=cyan]●#[default] Berth %s/%sG · %d %s", held, budget, leases, unit)
+	}
+	if st.Memory.Pressure == platform.PressureWarn {
+		return fmt.Sprintf("#[fg=yellow]●#[default] Berth %d%%", freePct)
+	}
+	return fmt.Sprintf("#[fg=green]●#[default] Berth %d%%", freePct)
 }
 
 func printHumanStatus(st *daemon.StatusResponse) {
