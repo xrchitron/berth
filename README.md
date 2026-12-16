@@ -21,11 +21,7 @@ When multiple coding agents (Claude Code, Codex, Antigravity) run test suites, c
 
 ## Orca Plugin Panel
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/panel-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/images/panel-light.png">
-  <img alt="Berth Orca Plugin Panel" src="docs/images/panel-dark.png">
-</picture>
+![Berth Orca Plugin Panel](docs/images/panel-dark.png)
 
 - **Queue**: Shared budget & host RAM gauges, kernel pressure badge, running jobs (live vs estimated GB), active stack leases with **Release**, and waiting queue with exact wait reasons.
 - **Weights**: Sortable P90 learned-weights table (`repo · command`, estimate, sample count, last peak, source) with two-step sample reset.
