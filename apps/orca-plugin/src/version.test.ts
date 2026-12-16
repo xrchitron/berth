@@ -1,10 +1,9 @@
 import { readFile } from 'node:fs/promises'
 import * as path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { assert, describe, test } from 'orca/testing'
 import { PLUGIN_VERSION } from './install'
 
-const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..')
+const repoRoot = decodeURIComponent(new URL('../../..', import.meta.url).pathname).replace(/\/+$/, '')
 
 describe('manifest version sync', () => {
   test('orca-plugin.json, herdr-plugin.toml, vscode package.json, jetbrains gradle.properties, and installer constants stay aligned', async () => {
