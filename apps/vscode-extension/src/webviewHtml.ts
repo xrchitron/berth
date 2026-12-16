@@ -96,6 +96,18 @@ function renderQueueTab(state: BerthViewState, vm: PanelViewModel, busy: string 
       </span>
     </div>
     ${renderProgress(vm.ramUsedPct, ramTone)}
+    ${
+      vm.cpuPct !== null && vm.cpuSummary
+        ? `<div class="metric-row">
+      <span class="metric-label">CPU Load</span>
+      <span class="inline-group">
+        <span class="muted small">${escapeHtml(vm.cpuSummary)}</span>
+        ${vm.cpuOverLimit ? renderBadge('CPU busy', 'warning') : ''}
+      </span>
+    </div>
+    ${renderProgress(vm.cpuPct, vm.cpuTone)}`
+        : ''
+    }
     ${vm.swapSummary ? `<div class="muted xs swap-line">Swap: ${escapeHtml(vm.swapSummary)}</div>` : ''}
   </section>`)
 

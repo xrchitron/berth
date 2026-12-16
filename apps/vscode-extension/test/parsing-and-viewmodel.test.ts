@@ -77,6 +77,41 @@ describe('CLI JSON parsers', () => {
     assert.deepEqual(parsed.leases, [])
     assert.deepEqual(parsed.waiting, [])
     assert.equal(parsed.memory.freePct, 42)
+    assert.equal(parsed.cpuPct, null)
+  })
+
+  it('parses cpuPct, cpus, and maxCpuPct from status JSON', () => {
+    const raw = JSON.stringify({
+      daemonVersion: '0.1.0',
+      mode: 'daemon',
+      policy: 'learned',
+      budgetMB: 4403,
+      heldMB: 0,
+      remainingMB: 4403,
+      minFreePct: 25,
+      settleSec: 30,
+      maxCpuPct: 90,
+      cpuPct: 37,
+      cpus: 10,
+      memory: {
+        freePct: 52,
+        pressure: 'normal',
+        totalBytes: 17179869184,
+        freeSource: 'memory_pressure',
+        pressureSource: 'sysctl',
+        cpuPct: 37,
+        cpus: 10,
+        cpuSupported: true
+      },
+      running: [],
+      leases: [],
+      waiting: []
+    })
+    const parsed = parseStatusJson(raw)
+    assert.ok(parsed)
+    assert.equal(parsed.cpuPct, 37)
+    assert.equal(parsed.cpus, 10)
+    assert.equal(parsed.maxCpuPct, 90)
   })
 
   it('rejects malformed or incomplete status JSON', () => {
@@ -162,10 +197,11 @@ describe('CLI JSON parsers', () => {
 })
 
 describe('deriveStatusBar and formatting helpers', () => {
-  it('shows free percentage when idle', () => {
-    const snap = deriveStatusBar(readyBinary(), sampleStatus(), null)
+  it('shows free percentage when idle and includes CPU % in tooltip', () => {
+    const snap = deriveStatusBar(readyBinary(), sampleStatus({ cpuPct: 24, cpus: 10, maxCpuPct: 90 }), null)
     assert.equal(snap.text, '$(pulse) Berth · 46% free')
     assert.equal(snap.severity, 'normal')
+    assert.match(snap.tooltip, /CPU 24%/)
   })
 
   it('shows held budget and run count when jobs are running', () => {

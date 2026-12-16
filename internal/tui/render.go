@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/xrchitron/berth/internal/config"
+	"github.com/xrchitron/berth/internal/daemon"
 	"github.com/xrchitron/berth/internal/gate"
 	"github.com/xrchitron/berth/internal/platform"
 )
@@ -165,19 +166,96 @@ func (m *Model) renderHeader(p palette, w int) []string {
 		ramPart = "RAM n/a"
 	}
 	line2 := fmt.Sprintf("Budget %s %s/%s GB · %s", bar, config.FormatGB(heldMB), config.FormatGB(budgetMB), ramPart)
-	if swap != "" && visibleLen(line2)+len(" · Swap ")+len(swap) <= w {
-		line2 += p.dim(" · Swap " + swap)
+
+	var cpuLine string
+	if cpuPct, cpus, hasCPU := statusCPU(st); hasCPU {
+		maxCPU := 0
+		if st != nil {
+			maxCPU = st.MaxCPUPct
+		}
+		cpuBar := renderCPUBar(cpuPct, maxCPU, barWidth, p)
+		cpuText := formatCPUHeaderText(cpuPct, cpus, maxCPU, p)
+		cpuLine = fmt.Sprintf("CPU    %s %s", cpuBar, cpuText)
+		if swap != "" && visibleLen(cpuLine)+len(" · Swap ")+len(swap) <= w {
+			cpuLine += p.dim(" · Swap " + swap)
+		}
+	} else if swap != "" {
+		if visibleLen(line2)+len(" · Swap ")+len(swap) <= w {
+			line2 += p.dim(" · Swap " + swap)
+		} else {
+			cpuLine = p.dim("Swap: " + swap)
+		}
 	}
 
 	tabs := m.renderTabBar(p, w)
 	rule := p.dim(strings.Repeat("─", w))
 
 	lines := []string{line1, line2}
-	if swap != "" && !strings.Contains(stripANSI(line2), "Swap ") {
-		lines = append(lines, p.dim("Swap: "+swap))
+	if cpuLine != "" {
+		lines = append(lines, cpuLine)
 	}
 	lines = append(lines, tabs, rule)
 	return lines
+}
+
+func statusCPU(st *daemon.StatusResponse) (pct int, cpus int, ok bool) {
+	if st == nil {
+		return 0, 0, false
+	}
+	cpus = st.CPUs
+	if cpus <= 0 {
+		cpus = st.Memory.CPUs
+	}
+	if st.CPUPct != nil {
+		return clampPct(*st.CPUPct), cpus, true
+	}
+	if st.Memory.CPUSupported {
+		return clampPct(st.Memory.CPUPct), cpus, true
+	}
+	return 0, cpus, false
+}
+
+func renderCPUBar(pct, maxCPU, width int, p palette) string {
+	pct = clampPct(pct)
+	filled := (pct * width) / 100
+	if pct > 0 && filled == 0 {
+		filled = 1
+	}
+	if filled > width {
+		filled = width
+	}
+	fillStr := strings.Repeat("█", filled)
+	emptyStr := strings.Repeat("░", width-filled)
+	switch {
+	case maxCPU > 0 && pct > maxCPU, maxCPU == 0 && pct >= 90:
+		fillStr = p.red(fillStr)
+	case maxCPU > 0 && pct >= maxCPU-15, pct >= 75:
+		fillStr = p.yellow(fillStr)
+	default:
+		fillStr = p.green(fillStr)
+	}
+	return "[" + fillStr + p.dim(emptyStr) + "]"
+}
+
+func formatCPUHeaderText(pct, cpus, maxCPU int, p palette) string {
+	meta := ""
+	switch {
+	case cpus > 0 && maxCPU > 0:
+		meta = fmt.Sprintf(" (%dc, ≤%d%%)", cpus, maxCPU)
+	case cpus > 0 && maxCPU == 0:
+		meta = fmt.Sprintf(" (%dc, off)", cpus)
+	case maxCPU > 0:
+		meta = fmt.Sprintf(" (≤%d%%)", maxCPU)
+	}
+	label := fmt.Sprintf("CPU %d%%%s", pct, meta)
+	switch {
+	case maxCPU > 0 && pct > maxCPU:
+		return p.style(ansiBold+ansiRed, label+" [BUSY]")
+	case maxCPU > 0 && pct >= maxCPU-15, pct >= 75:
+		return p.yellow(label)
+	default:
+		return label
+	}
 }
 
 func (m *Model) renderTabBar(p palette, w int) string {

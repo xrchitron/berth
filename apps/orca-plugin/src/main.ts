@@ -15,6 +15,7 @@ import './protocol'
 import {
   compareVersions,
   deriveStatusBar,
+  extractCpuMetrics,
   type ActionResult,
   type BerthSettingsState,
   type BerthViewState,
@@ -491,8 +492,12 @@ export function createBerthWorker(
     } else {
       const parsed = parseJsonSafe<StatusResponse>(statusResult.stdout)
       if (parsed && parsed.memory && typeof parsed.memory.freePct === 'number') {
+        const cpu = extractCpuMetrics(parsed)
         nextStatus = {
           ...parsed,
+          cpuPct: cpu.cpuPct,
+          cpus: cpu.cpus ?? undefined,
+          maxCpuPct: cpu.maxCpuPct ?? undefined,
           running: Array.isArray(parsed.running) ? parsed.running : [],
           leases: Array.isArray(parsed.leases) ? parsed.leases : [],
           waiting: Array.isArray(parsed.waiting) ? parsed.waiting : []

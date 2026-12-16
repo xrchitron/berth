@@ -14,7 +14,7 @@ When multiple coding agents (Claude Code, Codex, Antigravity) run test suites, c
 - **Admission control auto-scaled to 8–128 GB hosts**:
   - **RAM-scaled defaults**: `minFreePct` defaults to `clamp(round(10 + 240 / totalGB), 12, 30)` (`10%` critical floor + `2.4 GB` launch ramp-up buffer) and `budgetGB` defaults to `clamp(round1(totalGB * 0.42 - 2.4), 2.0, totalGB * 0.50)` (`25%` / `4.3 GB` on 16 GB hosts, `18%` / `11.0 GB` on 32 GB, `14%` / `24.5 GB` on 64 GB).
   - **Lone-run exemption**: When nothing else holds budget, a command launches as soon as host free memory is ≥ `minFreePct`, even under macOS `warn` pressure.
-  - **Concurrent four-way gate**: Additional concurrent jobs require shared budget headroom (counting `max(estimate, live footprint)` plus live measured usage of inherited stack runs), a post-launch settle window (`30s`, automatically bypassed on high-RAM hosts when ≥ 4.0 GB remains above `minFreePct` after reserving all unmaterialized peak estimates), `normal` kernel memory pressure, and ≥ `minFreePct` free RAM.
+  - **Concurrent five-way gate (RAM + lightweight CPU guard)**: Additional concurrent jobs require shared budget headroom (counting `max(estimate, live footprint)` plus live measured usage of inherited stack runs), a post-launch settle window (`30s`, automatically bypassed on high-RAM hosts when ≥ 4.0 GB remains above `minFreePct` after reserving all unmaterialized peak estimates and CPU is ≤ `maxCpuPct`), `normal` kernel memory pressure, ≥ `minFreePct` free RAM, and (for concurrent `background` jobs) real-time host CPU busy % ≤ `maxCpuPct` (default `90%`, `0` disables; lone runs and `interactive` jobs are never blocked on CPU).
   - **FIFO + priority + head-of-line blocking**: `interactive` jobs queue ahead of `background` jobs (OS priority untouched by default for Apple Silicon P-core safety; opt in via `BERTH_NICE` / `niceDelta`), while head-of-line blocking prevents large builds from starving behind smaller runs.
 - **Stack leases with session inheritance**: `berth acquire` reserves budget for long-lived stacks (e.g. `docker compose up`) with TTL persistence across daemon restarts. Child `berth run` / `berth exec` calls matching the same label or agent session pass through immediately without double-counting static estimates against themselves, while their live measured footprint is honestly accounted for when other sessions request capacity.
 - **Multi-agent shell-AST hooks**: Rewrites only heavy subcommands in-place using `mvdan.cc/sh/v3`, preserving `cd`, env prefixes, pipes, quotes, and heredocs across Node/Bun, Go, Rust, Python, Ruby, PHP, Elixir, .NET, Java/Gradle/Maven, C/C++ (`cmake --build`, `ninja`, `bazel`, `buck2`), Swift/Xcode/Flutter, Turborepo/Nx, and Docker/Podman. Supports Claude Code, Codex, Antigravity (`agy`), and Orca's `agent.tool.before` hook—auto-detecting installed agents during `berth setup` / `berth doctor`, never double-wrapping (`isSelf`), and never modifying external agent configs unless you explicitly run `berth setup` or click **Setup Hooks**.
@@ -24,7 +24,7 @@ When multiple coding agents (Claude Code, Codex, Antigravity) run test suites, c
 
 ![Berth Orca Plugin Panel](docs/images/panel-dark.png)
 
-- **Queue**: Shared budget & host RAM gauges, kernel pressure badge, running jobs (live vs estimated GB), active stack leases with **Release**, and waiting queue with exact wait reasons.
+- **Queue**: Shared budget, host RAM, and live CPU load gauges, kernel pressure badge, running jobs (live vs estimated GB), active stack leases with **Release**, and waiting queue with exact wait reasons.
 - **Weights**: Sortable P90 learned-weights table (`repo · command`, estimate, sample count, last peak, source) with two-step sample reset.
 - **Telemetry**: Mode indicator, P90 coverage (`actual <= predicted × 1.10`), average error, critical pressure excursions, and collapsible recent run comparisons.
 - **Setup**: Binary status + SHA-256-verified **Install / Update Berth** button, Claude Code / Codex / Antigravity / Orca hook status + **Setup Hooks** / **Remove Hooks**, and `berth doctor` diagnostics.
@@ -161,7 +161,8 @@ Used before a command accumulates `minSamples` (`3`) real footprint observations
 | `BERTH_HOME` | Isolated state & data directory | macOS: `~/Library/Application Support/berth`<br>Linux: `${XDG_DATA_HOME:-~/.local/share}/berth` |
 | `BERTH_BUDGET_GB` | Shared machine-wide memory budget (GB) | `clamp(round1(totalGB * 0.42 - 2.4), 2.0, totalGB * 0.50)` |
 | `BERTH_MIN_FREE` | Minimum host free memory % required to launch | `clamp(round(10 + 240 / totalGB), 12, 30)` |
-| `BERTH_SETTLE` | Post-launch settle window (seconds) before next concurrent job (bypassed when ample headroom ≥ `minFreePct` + 4 GB) | `30` |
+| `BERTH_SETTLE` | Post-launch settle window (seconds) before next concurrent job (bypassed when ample headroom ≥ `minFreePct` + 4 GB and CPU ≤ `maxCpuPct`) | `30` |
+| `BERTH_MAX_CPU` | Maximum host CPU busy % (`10..100`) allowed before queueing concurrent `background` jobs (`0` disables CPU gating; lone runs and `interactive` jobs are exempt) | `90` |
 | `BERTH_NICE` | Optional nice delta (`0..20`) applied to `background` jobs (`0` preserves Apple Silicon P-core scheduling) | `0` |
 | `BERTH_SESSION` | Explicit agent session ID for stack lease inheritance | Auto-detected from ancestor process tree |
 | `BERTH_POLICY` | Weight strategy: `learned` or `static` | `learned` |

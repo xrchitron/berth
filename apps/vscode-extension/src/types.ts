@@ -11,6 +11,10 @@ export interface MemoryMetrics {
   totalMB?: number
   freeSource: string
   pressureSource: string
+  cpuPct?: number
+  cpus?: number
+  cpuSupported?: boolean
+  cpuSource?: string
 }
 
 export interface HolderView {
@@ -76,6 +80,9 @@ export interface StatusResponse {
   remainingMB: number
   minFreePct: number
   settleSec: number
+  maxCpuPct?: number
+  cpuPct?: number | null
+  cpus?: number
   memory: MemoryMetrics
   swap?: string
   running: HolderView[]
@@ -329,6 +336,36 @@ export function compareVersions(installed: string | null, expected: string): num
   return 0
 }
 
+export interface CpuMetricsSnapshot {
+  cpuPct: number | null
+  cpus: number | null
+  maxCpuPct: number | null
+}
+
+export function extractCpuMetrics(status: StatusResponse | null | undefined): CpuMetricsSnapshot {
+  if (!status) {
+    return { cpuPct: null, cpus: null, maxCpuPct: null }
+  }
+  let rawPct: number | null = null
+  if (typeof status.cpuPct === 'number' && Number.isFinite(status.cpuPct)) {
+    rawPct = status.cpuPct
+  } else if (status.memory?.cpuSupported && typeof status.memory.cpuPct === 'number' && Number.isFinite(status.memory.cpuPct)) {
+    rawPct = status.memory.cpuPct
+  }
+  const cpuPct = rawPct !== null ? Math.max(0, Math.min(100, Math.round(rawPct))) : null
+  const cpus =
+    typeof status.cpus === 'number' && status.cpus > 0
+      ? status.cpus
+      : typeof status.memory?.cpus === 'number' && status.memory.cpus > 0
+        ? status.memory.cpus
+        : null
+  const maxCpuPct =
+    typeof status.maxCpuPct === 'number' && Number.isFinite(status.maxCpuPct) && status.maxCpuPct >= 0
+      ? Math.round(status.maxCpuPct)
+      : null
+  return { cpuPct, cpus, maxCpuPct }
+}
+
 export function deriveStatusBar(
   binary: BinaryState,
   status: StatusResponse | null,
@@ -362,12 +399,14 @@ export function deriveStatusBar(
   const held = formatGB(status.heldMB)
   const budget = formatGB(status.budgetMB)
   const freePct = Math.max(0, Math.min(100, Math.round(status.memory.freePct)))
+  const { cpuPct } = extractCpuMetrics(status)
+  const cpuTip = cpuPct !== null ? ` · CPU ${cpuPct}%` : ''
 
   if (status.memory.pressure === 'critical') {
     return {
       text: '$(error) Berth · critical',
       severity: 'error',
-      tooltip: `Critical memory pressure (${freePct}% free, ${held}/${budget} GB held, ${runningCount} running, ${waitingCount} waiting).`
+      tooltip: `Critical memory pressure (${freePct}% free${cpuTip}, ${held}/${budget} GB held, ${runningCount} running, ${waitingCount} waiting).`
     }
   }
 
@@ -375,7 +414,7 @@ export function deriveStatusBar(
     return {
       text: `$(warning) Berth · ${waitingCount} waiting`,
       severity: 'warning',
-      tooltip: `${held}/${budget} GB held · ${runningCount} running · ${leaseCount} leases · ${waitingCount} waiting (${freePct}% free, pressure ${status.memory.pressure}).`
+      tooltip: `${held}/${budget} GB held · ${runningCount} running · ${leaseCount} leases · ${waitingCount} waiting (${freePct}% free${cpuTip}, pressure ${status.memory.pressure}).`
     }
   }
 
@@ -384,7 +423,7 @@ export function deriveStatusBar(
     return {
       text: `$(pulse) Berth ${held}/${budget} GB · ${runLabel}`,
       severity: 'normal',
-      tooltip: `${held}/${budget} GB held · ${runningCount} running · ${leaseCount} leases · ${freePct}% free (pressure ${status.memory.pressure}).`
+      tooltip: `${held}/${budget} GB held · ${runningCount} running · ${leaseCount} leases · ${freePct}% free${cpuTip} (pressure ${status.memory.pressure}).`
     }
   }
 
@@ -393,13 +432,13 @@ export function deriveStatusBar(
     return {
       text: `$(pulse) Berth ${held}/${budget} GB · ${label}`,
       severity: 'normal',
-      tooltip: `${held}/${budget} GB held by stack leases · ${freePct}% free (pressure ${status.memory.pressure}).`
+      tooltip: `${held}/${budget} GB held by stack leases · ${freePct}% free${cpuTip} (pressure ${status.memory.pressure}).`
     }
   }
 
   return {
     text: `$(pulse) Berth · ${freePct}% free`,
     severity: 'normal',
-    tooltip: `Idle · ${budget} GB budget available · ${freePct}% free (pressure ${status.memory.pressure}).`
+    tooltip: `Idle · ${budget} GB budget available · ${freePct}% free${cpuTip} (pressure ${status.memory.pressure}).`
   }
 }

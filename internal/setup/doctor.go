@@ -83,13 +83,22 @@ func checkMetrics() DoctorCheck {
 		}
 	}
 
-	summary := fmt.Sprintf("footprint=%s, free=%s (%d%%), pressure=%s (%s)",
-		fpMethod, mem.FreeSource, mem.FreePct, mem.PressureSource, mem.Pressure)
+	cpuSummary := "cpu=unavailable"
+	if mem.CPUSupported {
+		src := mem.CPUSource
+		if src == "" {
+			src = "unknown"
+		}
+		cpuSummary = fmt.Sprintf("cpu=%s (%d%%)", src, mem.CPUPct)
+	}
+
+	summary := fmt.Sprintf("footprint=%s, free=%s (%d%%), pressure=%s (%s), %s",
+		fpMethod, mem.FreeSource, mem.FreePct, mem.PressureSource, mem.Pressure, cpuSummary)
 
 	if fpErr != nil || fpMethod == "ps_rss_fallback" {
 		if fpErr != nil {
-			summary = fmt.Sprintf("footprint fallback (%s: %v), free=%s (%d%%), pressure=%s (%s)",
-				fpMethod, fpErr, mem.FreeSource, mem.FreePct, mem.PressureSource, mem.Pressure)
+			summary = fmt.Sprintf("footprint fallback (%s: %v), free=%s (%d%%), pressure=%s (%s), %s",
+				fpMethod, fpErr, mem.FreeSource, mem.FreePct, mem.PressureSource, mem.Pressure, cpuSummary)
 		}
 		return DoctorCheck{
 			ID:      "metrics",

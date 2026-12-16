@@ -65,9 +65,11 @@ Running `berth acquire` again with the same `--label` renews its TTL in place.
 
 - **Exit `75` (`EX_TEMPFAIL`)**: Your command waited longer than `--wait`
   without gaining admission. Read the stderr reason (`budget`, `settle`,
-  `memory pressure`, or `free %`), run `berth status` to inspect active holders,
-  and either wait/retry later or report the bottleneck. Do not bypass `berth`
-  with an unguarded run when the machine is already under memory pressure.
+  `memory pressure`, `free %`, or `cpu`), run `berth status` to inspect active
+  holders, and either wait/retry later or report the bottleneck. Do not bypass
+  `berth` with an unguarded run when the machine is already under memory or CPU
+  pressure. Concurrent `background` jobs also respect `BERTH_MAX_CPU` (default
+  `90%`, `0` disables; lone runs and `--priority interactive` are exempt).
 - **Exit `77`**: The process tree exceeded `--max-memory` (or a configured host
   memory ceiling / critical pressure guard) and was stopped safely to prevent a
   machine freeze. Reduce concurrency (for example `--maxWorkers=2` or
@@ -77,7 +79,7 @@ Running `berth acquire` again with the same `--label` renews its TTL in place.
 ## Inspecting State
 
 ```sh
-berth status         # Live budget, holders, stack leases, queue, memory pressure
+berth status         # Live budget, holders, stack leases, queue, memory pressure, CPU %
 berth stats          # Learned P90 weights, telemetry, and shadow mode metrics
 berth doctor         # Check OS metrics, daemon connectivity, hooks, and skills
 ```

@@ -244,3 +244,58 @@ func TestListDockerComposeProjectsReturnsNotInstalledWhenNoRuntimeOnPath(t *test
 		t.Fatalf("ListDockerComposeProjects() = (%v, %v), want ErrContainerRuntimeNotInstalled", projects, err)
 	}
 }
+
+func TestLinuxProcStatCPUTickDeltaAndLoadAvgFallback(t *testing.T) {
+	procRoot := t.TempDir()
+
+	// Snapshot 1: user=1000 nice=100 system=400 idle=8000 iowait=200 irq=50 softirq=50 steal=200
+	// busy1 = 1000+100+400+50+50+200 = 1800, idle1 = 8000+200 = 8200, total1 = 10000
+	snap1 := `cpu  1000 100 400 8000 200 50 50 200 0 0
+cpu0 500 50 200 4000 100 25 25 100 0 0
+`
+	if err := os.WriteFile(filepath.Join(procRoot, "stat"), []byte(snap1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(procRoot, "loadavg"), []byte("4.00 3.50 2.10 2/412 9876\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sampler := &linuxCPUSampler{coldWait: 0}
+	// First sample without coldWait falls back to /proc/loadavg (4.00 / 8 cores = 50%).
+	pct1, src1, ok1 := sampler.read(procRoot, 8)
+	if !ok1 || src1 != "proc_loadavg" || pct1 != 50 {
+		t.Fatalf("first read = (%d, %q, %v), want (50, proc_loadavg, true)", pct1, src1, ok1)
+	}
+
+	// Snapshot 2: +600 user, +150 system, +200 idle, +50 iowait -> busyDelta=750, totalDelta=1000 -> 75%.
+	snap2 := `cpu  1600 100 550 8200 250 50 50 200 0 0
+cpu0 800 50 275 4100 125 25 25 100 0 0
+`
+	if err := os.WriteFile(filepath.Join(procRoot, "stat"), []byte(snap2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pct2, src2, ok2 := sampler.read(procRoot, 8)
+	if !ok2 || src2 != "proc_stat" || pct2 != 75 {
+		t.Fatalf("second read = (%d, %q, %v), want (75, proc_stat, true)", pct2, src2, ok2)
+	}
+
+	// Same snapshot again (0 elapsed ticks): preserves lastPct without returning 0%.
+	pct3, src3, ok3 := sampler.read(procRoot, 8)
+	if !ok3 || src3 != "proc_stat" || pct3 != 75 {
+		t.Fatalf("same-tick read = (%d, %q, %v), want (75, proc_stat, true)", pct3, src3, ok3)
+	}
+}
+
+func TestReadMemoryMetricsRespectsFakeCPUEnv(t *testing.T) {
+	t.Setenv("BERTH_FAKE_FREE", "55")
+	t.Setenv("BERTH_FAKE_PRESSURE", "normal")
+	t.Setenv("BERTH_FAKE_CPU", "83")
+
+	m, err := ReadMemoryMetrics()
+	if err != nil {
+		t.Fatalf("ReadMemoryMetrics() error: %v", err)
+	}
+	if !m.CPUSupported || m.CPUPct != 83 || m.CPUSource != "fake" || m.CPUs < 1 {
+		t.Fatalf("unexpected CPU metrics: %+v", m)
+	}
+}

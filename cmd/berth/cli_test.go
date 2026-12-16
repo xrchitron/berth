@@ -147,6 +147,8 @@ func TestParseStatusArgsRejectsConflictingOutputModes(t *testing.T) {
 	}
 }
 
+func intPtr(v int) *int { return &v }
+
 func TestFormatShortAndTmuxStatusAcrossStates(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -155,7 +157,18 @@ func TestFormatShortAndTmuxStatusAcrossStates(t *testing.T) {
 		wantTmux  string
 	}{
 		{
-			name: "idle normal pressure",
+			name: "idle normal pressure with CPU",
+			status: daemon.StatusResponse{
+				BudgetMB: 4403,
+				CPUPct:   intPtr(24),
+				CPUs:     10,
+				Memory:   platform.MemoryMetrics{FreePct: 60, Pressure: platform.PressureNormal, CPUPct: 24, CPUs: 10, CPUSupported: true},
+			},
+			wantShort: "Berth 60% free · CPU 24%",
+			wantTmux:  "#[fg=green]●#[default] Berth 60% free · CPU 24%",
+		},
+		{
+			name: "idle normal pressure without CPU",
 			status: daemon.StatusResponse{
 				BudgetMB: 4403,
 				Memory:   platform.MemoryMetrics{FreePct: 46, Pressure: platform.PressureNormal},
@@ -187,15 +200,17 @@ func TestFormatShortAndTmuxStatusAcrossStates(t *testing.T) {
 			wantTmux:  "#[fg=cyan]●#[default] Berth 2.0/4.3G · 1 lease",
 		},
 		{
-			name: "running jobs",
+			name: "running jobs with CPU",
 			status: daemon.StatusResponse{
 				BudgetMB: 4403,
 				HeldMB:   2150,
-				Memory:   platform.MemoryMetrics{FreePct: 38, Pressure: platform.PressureNormal},
+				CPUPct:   intPtr(68),
+				CPUs:     10,
+				Memory:   platform.MemoryMetrics{FreePct: 38, Pressure: platform.PressureNormal, CPUPct: 68, CPUs: 10, CPUSupported: true},
 				Running:  []daemon.HolderView{{Label: "go test"}},
 			},
-			wantShort: "Berth 2.1/4.3G (1 run)",
-			wantTmux:  "#[fg=cyan]●#[default] Berth 2.1/4.3G · 1 run",
+			wantShort: "Berth 2.1/4.3G · CPU 68% · 1 run",
+			wantTmux:  "#[fg=cyan]●#[default] Berth 2.1/4.3G · CPU 68% · 1 run",
 		},
 		{
 			name: "waiting queue with running job",
@@ -269,19 +284,27 @@ func TestCLIStatusShortTmuxAndTopOnceInIsolatedHome(t *testing.T) {
 	t.Setenv("BERTH_HOME", t.TempDir())
 	t.Setenv("BERTH_FAKE_FREE", "48")
 	t.Setenv("BERTH_FAKE_PRESSURE", "normal")
+	t.Setenv("BERTH_FAKE_CPU", "24")
 
 	code, shortOut := captureStdout(t, func() int {
 		return runCLI([]string{"status", "--short", "--no-daemon"})
 	})
-	if code != runner.ExitOK || strings.TrimSpace(shortOut) != "Berth 48%" {
-		t.Fatalf("status --short = (code=%d, %q), want (0, %q)", code, shortOut, "Berth 48%")
+	if code != runner.ExitOK || strings.TrimSpace(shortOut) != "Berth 48% free · CPU 24%" {
+		t.Fatalf("status --short = (code=%d, %q), want (0, %q)", code, shortOut, "Berth 48% free · CPU 24%")
 	}
 
 	code, tmuxOut := captureStdout(t, func() int {
 		return runCLI([]string{"status", "--tmux", "--no-daemon"})
 	})
-	if code != runner.ExitOK || strings.TrimSpace(tmuxOut) != "#[fg=green]●#[default] Berth 48%" {
+	if code != runner.ExitOK || strings.TrimSpace(tmuxOut) != "#[fg=green]●#[default] Berth 48% free · CPU 24%" {
 		t.Fatalf("status --tmux = (code=%d, %q)", code, tmuxOut)
+	}
+
+	code, jsonOut := captureStdout(t, func() int {
+		return runCLI([]string{"status", "--json", "--no-daemon"})
+	})
+	if code != runner.ExitOK || !strings.Contains(jsonOut, `"cpuPct": 24`) || !strings.Contains(jsonOut, `"maxCpuPct": 90`) {
+		t.Fatalf("status --json missing cpu fields (code=%d):\n%s", code, jsonOut)
 	}
 
 	for _, alias := range []string{"top", "ui", "watch"} {
@@ -291,7 +314,7 @@ func TestCLIStatusShortTmuxAndTopOnceInIsolatedHome(t *testing.T) {
 		if code != runner.ExitOK {
 			t.Fatalf("%s --once exited %d", alias, code)
 		}
-		if !strings.Contains(topOut, "BERTH ") || !strings.Contains(topOut, "RAM 48% free") || strings.Contains(topOut, "\x1b[") {
+		if !strings.Contains(topOut, "BERTH ") || !strings.Contains(topOut, "RAM 48% free") || !strings.Contains(topOut, "CPU 24%") || strings.Contains(topOut, "\x1b[") {
 			t.Fatalf("unexpected %s --once output:\n%s", alias, topOut)
 		}
 	}

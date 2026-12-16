@@ -53,6 +53,8 @@ class BerthToolWindowPanel(private val project: Project) : JBPanel<BerthToolWind
     private val budgetBar = JProgressBar(0, 100)
     private val ramLabel = JBLabel("Host Memory: —")
     private val ramBar = JProgressBar(0, 100)
+    private val cpuLabel = JBLabel("CPU Load: —")
+    private val cpuBar = JProgressBar(0, 100)
     private val swapLabel = JBLabel("")
     private val daemonNoticeLabel = JBLabel("")
 
@@ -151,11 +153,14 @@ class BerthToolWindowPanel(private val project: Project) : JBPanel<BerthToolWind
         capPanel.border = JBUI.Borders.emptyBottom(10)
         budgetBar.isStringPainted = true
         ramBar.isStringPainted = true
+        cpuBar.isStringPainted = true
         capPanel.add(policyLabel)
         capPanel.add(budgetLabel)
         capPanel.add(budgetBar)
         capPanel.add(ramLabel)
         capPanel.add(ramBar)
+        capPanel.add(cpuLabel)
+        capPanel.add(cpuBar)
         capPanel.add(swapLabel)
         content.add(capPanel)
 
@@ -373,6 +378,31 @@ class BerthToolWindowPanel(private val project: Project) : JBPanel<BerthToolWind
             ramBar.value = usedPct
             ramBar.string = "$usedPct% used"
 
+            val rawCpu = st.cpuPct ?: if (st.memory.cpuSupported) st.memory.cpuPct else null
+            if (rawCpu != null) {
+                val cpuPct = rawCpu.coerceIn(0, 100)
+                val cores = if (st.cpus > 0) st.cpus else st.memory.cpus
+                val coresPart = if (cores > 0) " · $cores ${if (cores == 1) "core" else "cores"}" else ""
+                val gatePart = when {
+                    st.maxCpuPct > 0 -> " (gate ≤ ${st.maxCpuPct}%)"
+                    else -> " (gate off)"
+                }
+                val over = st.maxCpuPct > 0 && cpuPct > st.maxCpuPct
+                cpuLabel.text = "CPU Load: $cpuPct%$coresPart$gatePart${if (over) " [BUSY]" else ""}"
+                cpuLabel.foreground = when {
+                    over -> JBColor.RED
+                    st.maxCpuPct > 0 && cpuPct >= st.maxCpuPct - 15 -> JBColor.ORANGE
+                    else -> JBColor.foreground()
+                }
+                cpuBar.value = cpuPct
+                cpuBar.string = "$cpuPct% busy"
+                cpuLabel.isVisible = true
+                cpuBar.isVisible = true
+            } else {
+                cpuLabel.isVisible = false
+                cpuBar.isVisible = false
+            }
+
             swapLabel.text = if (st.swap.isNotBlank()) "Swap: ${st.swap}" else ""
             swapLabel.isVisible = st.swap.isNotBlank()
         } else {
@@ -383,6 +413,8 @@ class BerthToolWindowPanel(private val project: Project) : JBPanel<BerthToolWind
             ramLabel.text = "Host Memory: Unavailable"
             ramBar.value = 0
             ramBar.string = "—"
+            cpuLabel.isVisible = false
+            cpuBar.isVisible = false
             swapLabel.isVisible = false
         }
 

@@ -48,6 +48,12 @@ object BerthJsonParser {
         val memObj = obj.obj("memory") ?: return null
         val freePctNum = memObj.fields["freePct"] as? JsonValue.Num ?: return null
 
+        val topCpuPct = (obj.fields["cpuPct"] as? JsonValue.Num)?.asInt()
+        val memCpuSupported = memObj.bool("cpuSupported")
+        val memCpuPct = (memObj.fields["cpuPct"] as? JsonValue.Num)?.asInt()
+        val resolvedCpuPct = topCpuPct ?: if (memCpuSupported) memCpuPct else null
+        val resolvedCpus = obj.int("cpus").let { if (it > 0) it else memObj.int("cpus") }
+
         return StatusResponse(
             daemonVersion = obj.str("daemonVersion"),
             daemonPid = obj.int("daemonPid"),
@@ -58,12 +64,19 @@ object BerthJsonParser {
             remainingMB = obj.int("remainingMB"),
             minFreePct = obj.int("minFreePct"),
             settleSec = obj.int("settleSec"),
+            maxCpuPct = obj.int("maxCpuPct"),
+            cpuPct = resolvedCpuPct,
+            cpus = resolvedCpus,
             memory = MemoryMetrics(
                 freePct = freePctNum.asInt(),
                 pressure = memObj.str("pressure", "normal"),
                 totalBytes = memObj.long("totalBytes"),
                 freeSource = memObj.str("freeSource"),
-                pressureSource = memObj.str("pressureSource")
+                pressureSource = memObj.str("pressureSource"),
+                cpuPct = memCpuPct ?: 0,
+                cpus = memObj.int("cpus"),
+                cpuSupported = memCpuSupported,
+                cpuSource = memObj.str("cpuSource")
             ),
             swap = obj.str("swap"),
             running = obj.arr("running").mapNotNull { decodeHolder(it as? JsonValue.Obj) },

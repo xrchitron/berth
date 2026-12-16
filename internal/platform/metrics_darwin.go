@@ -49,12 +49,14 @@ func ReadMemoryMetrics() (MemoryMetrics, error) {
 	if pct, ok := readFakeFreePct(); ok {
 		m.FreePct = pct
 		m.FreeSource = "fake"
+		populateDarwinCPU(&m)
 		return m, nil
 	}
 
 	if pct, err := readDarwinMemoryPressureFreePct(); err == nil {
 		m.FreePct = pct
 		m.FreeSource = "memory_pressure"
+		populateDarwinCPU(&m)
 		return m, nil
 	}
 
@@ -64,6 +66,7 @@ func ReadMemoryMetrics() (MemoryMetrics, error) {
 	}
 	m.FreePct = pct
 	m.FreeSource = "vm_stat"
+	populateDarwinCPU(&m)
 	return m, nil
 }
 

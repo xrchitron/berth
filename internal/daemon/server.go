@@ -748,6 +748,11 @@ func (s *Server) handleStatus(writer *connWriter) {
 		}
 	}
 
+	var cpuPctPtr *int
+	if s.cachedMetrics.CPUSupported {
+		v := s.cachedMetrics.CPUPct
+		cpuPctPtr = &v
+	}
 	resp := &StatusResponse{
 		DaemonVersion: s.version,
 		DaemonPID:     os.Getpid(),
@@ -758,6 +763,9 @@ func (s *Server) handleStatus(writer *connWriter) {
 		RemainingMB:   remMB,
 		MinFreePct:    s.cfg.MinFreePct,
 		SettleSec:     s.cfg.SettleSec,
+		MaxCPUPct:     s.cfg.MaxCPUPct,
+		CPUPct:        cpuPctPtr,
+		CPUs:          s.cachedMetrics.CPUs,
 		Memory:        s.cachedMetrics,
 		Running:       running,
 		Leases:        leases,

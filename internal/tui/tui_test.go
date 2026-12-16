@@ -18,6 +18,7 @@ func sampleSnapshot() Snapshot {
 	now := time.Date(2026, 12, 16, 14, 30, 0, 0, time.UTC)
 	okBool := true
 	falseBool := false
+	cpuPct := 24
 	return Snapshot{
 		Version:   "0.1.0",
 		UpdatedAt: now,
@@ -30,9 +31,16 @@ func sampleSnapshot() Snapshot {
 			HeldMB:        2150, // ~2.1 GB
 			RemainingMB:   2253,
 			MinFreePct:    20,
+			MaxCPUPct:     90,
+			CPUPct:        &cpuPct,
+			CPUs:          10,
 			Memory: platform.MemoryMetrics{
-				FreePct:  46,
-				Pressure: platform.PressureNormal,
+				FreePct:      46,
+				Pressure:     platform.PressureNormal,
+				CPUPct:       24,
+				CPUs:         10,
+				CPUSupported: true,
+				CPUSource:    "host_statistics",
 			},
 			Swap: "total = 2048.00M  used = 512.00M  free = 1536.00M  (encrypted)",
 			Running: []daemon.HolderView{
@@ -198,7 +206,7 @@ func TestRenderAllTabsStayWithinViewportBounds(t *testing.T) {
 		tab      Tab
 		expected []string
 	}{
-		{TabQueue, []string{"BERTH v0.1.0", "NORMAL", "2.1/4.3 GB", "RAM 46% free", "unit tests", "dev-stack", "webpack prod build"}},
+		{TabQueue, []string{"BERTH v0.1.0", "NORMAL", "2.1/4.3 GB", "RAM 46% free", "CPU 24% (10c, ≤90%)", "unit tests", "dev-stack", "webpack prod build"}},
 		{TabLearned, []string{"COMMAND", "SAMPLES", "ESTIMATE", "LAST PEAK", "SOURCE", "pnpm build", "go test ./..."}},
 		{TabTelemetry, []string{"SCHEDULING TELEMETRY", "95.8%", "SHADOW COUNTERFACTUAL", "RECENT RUNS"}},
 		{TabDoctor, []string{"SETUP & DOCTOR", "metrics", "daemon", "hook.claude", "hook.codex", "hook.agy", "skills"}},

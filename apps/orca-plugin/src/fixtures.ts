@@ -31,12 +31,19 @@ export function makeBusyQueueState(): BerthViewState {
     remainingMB: 1126,
     minFreePct: 25,
     settleSec: 30,
+    maxCpuPct: 90,
+    cpuPct: 68,
+    cpus: 10,
     memory: {
       freePct: 38,
       pressure: 'normal' as const,
       totalBytes: 17179869184,
       freeSource: 'memory_pressure',
-      pressureSource: 'sysctl'
+      pressureSource: 'sysctl',
+      cpuPct: 68,
+      cpus: 10,
+      cpuSupported: true,
+      cpuSource: 'host_statistics'
     },
     swap: 'total = 2048.00M  used = 512.00M  free = 1536.00M',
     running: [
@@ -254,12 +261,19 @@ export function makeIdleHealthyState(): BerthViewState {
     ...base.status!,
     heldMB: 0,
     remainingMB: 4403,
+    maxCpuPct: 90,
+    cpuPct: 24,
+    cpus: 10,
     memory: {
       freePct: 54,
       pressure: 'normal' as const,
       totalBytes: 17179869184,
       freeSource: 'memory_pressure',
-      pressureSource: 'sysctl'
+      pressureSource: 'sysctl',
+      cpuPct: 24,
+      cpus: 10,
+      cpuSupported: true,
+      cpuSource: 'host_statistics'
     },
     swap: 'total = 1024.00M  used = 64.00M  free = 960.00M',
     running: [],

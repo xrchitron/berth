@@ -444,6 +444,11 @@ func StatusFallback(cfg config.Config) (*daemon.StatusResponse, error) {
 				})
 			}
 		}
+		var cpuPctPtr *int
+		if metrics.CPUSupported {
+			v := metrics.CPUPct
+			cpuPctPtr = &v
+		}
 		resp = &daemon.StatusResponse{
 			DaemonVersion: version.Current(),
 			Mode:          "fallback",
@@ -453,6 +458,9 @@ func StatusFallback(cfg config.Config) (*daemon.StatusResponse, error) {
 			RemainingMB:   rem,
 			MinFreePct:    cfg.MinFreePct,
 			SettleSec:     cfg.SettleSec,
+			MaxCPUPct:     cfg.MaxCPUPct,
+			CPUPct:        cpuPctPtr,
+			CPUs:          metrics.CPUs,
 			Memory:        metrics,
 			Running:       running,
 			Leases:        leases,

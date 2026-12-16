@@ -29,10 +29,11 @@ describe('status formatting & statusBar derivation', () => {
     assert.equal(compareVersions(null, '0.1.0'), -1)
   })
 
-  test('shows free memory percent in neutral tone when idle and healthy', () => {
+  test('shows free memory percent in neutral tone and includes CPU % in tooltip when idle and healthy', () => {
     const idle = makeIdleHealthyState()
     assert.equal(idle.statusBar.text, 'Berth · 54% free')
     assert.equal(idle.statusBar.tone, 'neutral')
+    assert.match(idle.statusBar.tooltip, /CPU 24%/)
   })
 
   test('shows waiting count in warning tone when jobs are queued', () => {
@@ -97,6 +98,9 @@ describe('buildPanelViewModel', () => {
     assert.equal(vm.pressureTone, 'success')
     assert.equal(vm.budgetPct, 74)
     assert.equal(vm.ramUsedPct, 62)
+    assert.equal(vm.cpuPct, 68)
+    assert.equal(vm.cpuSummary, 'CPU 68% · 10 cores (gate ≤ 90%)')
+    assert.equal(vm.cpuOverLimit, false)
     assert.equal(vm.running.length, 1)
     assert.equal(vm.running[0].liveGB, '1.4')
     assert.equal(vm.running[0].estimateSource, 'P90')
@@ -173,5 +177,38 @@ describe('buildPanelViewModel', () => {
     assert.equal(critItem?.value, 2)
     assert.equal(critItem?.tone, 'danger')
     assert.equal(vm.recentComparisons[0].tone, 'danger')
+  })
+
+  test('handles legacy status JSON without cpuPct as null and flags CPU over limit', () => {
+    const idle = makeIdleHealthyState()
+    const legacy = {
+      ...idle,
+      status: {
+        ...idle.status!,
+        cpuPct: undefined,
+        cpus: undefined,
+        maxCpuPct: undefined,
+        memory: {
+          freePct: 54,
+          pressure: 'normal' as const,
+          totalBytes: 17179869184,
+          freeSource: 'memory_pressure',
+          pressureSource: 'sysctl'
+        }
+      }
+    }
+    const legacyVm = buildPanelViewModel(legacy)
+    assert.equal(legacyVm.cpuPct, null)
+    assert.equal(legacyVm.cpuSummary, null)
+    assert.equal(legacyVm.cpuOverLimit, false)
+
+    const overloaded = {
+      ...idle,
+      status: { ...idle.status!, cpuPct: 95, cpus: 10, maxCpuPct: 90 }
+    }
+    const hotVm = buildPanelViewModel(overloaded)
+    assert.equal(hotVm.cpuPct, 95)
+    assert.equal(hotVm.cpuOverLimit, true)
+    assert.equal(hotVm.cpuTone, 'danger')
   })
 })

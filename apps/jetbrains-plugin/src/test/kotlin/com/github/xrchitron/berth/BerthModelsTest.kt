@@ -19,6 +19,9 @@ class BerthModelsTest {
         heldMB: Int = 0,
         pressure: String = "normal",
         freePct: Int = 46,
+        cpuPct: Int? = 24,
+        cpus: Int = 10,
+        maxCpuPct: Int = 90,
         running: List<HolderView> = emptyList(),
         leases: List<LeaseView> = emptyList(),
         waiting: List<WaiterSnapshot> = emptyList()
@@ -31,6 +34,9 @@ class BerthModelsTest {
         remainingMB = 4403 - heldMB,
         minFreePct = 25,
         settleSec = 30,
+        maxCpuPct = maxCpuPct,
+        cpuPct = cpuPct,
+        cpus = cpus,
         memory = MemoryMetrics(
             freePct = freePct,
             pressure = pressure,
@@ -48,6 +54,7 @@ class BerthModelsTest {
         val idle = deriveStatusBar(readyBinary(), sampleStatus(), null)
         assertEquals("Berth · 46% free", idle.text)
         assertEquals(StatusBarTone.NORMAL, idle.tone)
+        assertEquals(true, idle.tooltip.contains("CPU 24%"))
 
         val running = deriveStatusBar(
             readyBinary(),

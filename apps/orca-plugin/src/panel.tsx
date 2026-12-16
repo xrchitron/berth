@@ -60,7 +60,7 @@ function hasOrcaComponent(name: string): boolean {
   if (componentAvailabilityCheck) {
     return componentAvailabilityCheck(name)
   }
-  return ui.has(name)
+  return typeof ui?.has === 'function' && ui.has(name)
 }
 
 const LEARNED_COLUMNS: readonly TableColumn[] = [
@@ -212,6 +212,23 @@ function renderLiveTab(state: BerthViewState, busy: string | null) {
             </Row>
           </Row>
           <Progress label="Host memory utilization" labelHidden value={vm.ramUsedPct} />
+
+          {vm.cpuPct !== null && vm.cpuSummary ? (
+            <>
+              <Row justify="between" align="center" wrap>
+                <Text size="sm" weight="medium">
+                  CPU Load
+                </Text>
+                <Row gap="xs" align="center">
+                  <Text size="sm" muted>
+                    {vm.cpuSummary}
+                  </Text>
+                  {vm.cpuOverLimit ? <Badge tone="warning">CPU busy</Badge> : null}
+                </Row>
+              </Row>
+              <Progress label="Host CPU utilization" labelHidden value={vm.cpuPct} />
+            </>
+          ) : null}
 
           {vm.swapSummary ? (
             <Text size="xs" muted>

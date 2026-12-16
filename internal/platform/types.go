@@ -22,7 +22,7 @@ const (
 	PressureCritical PressureLevel = "critical"
 )
 
-// MemoryMetrics holds a snapshot of host memory availability and kernel pressure.
+// MemoryMetrics holds a snapshot of host memory availability, kernel pressure, and CPU busy %.
 type MemoryMetrics struct {
 	FreePct        int           `json:"freePct"`
 	Pressure       PressureLevel `json:"pressure"`
@@ -30,6 +30,10 @@ type MemoryMetrics struct {
 	TotalMB        int           `json:"totalMB,omitempty"`
 	FreeSource     string        `json:"freeSource"`
 	PressureSource string        `json:"pressureSource"`
+	CPUPct         int           `json:"cpuPct"`
+	CPUs           int           `json:"cpus,omitempty"`
+	CPUSupported   bool          `json:"cpuSupported,omitempty"`
+	CPUSource      string        `json:"cpuSource,omitempty"`
 }
 
 // EffectiveTotalMB returns TotalMB when set, otherwise derives it from TotalBytes.
@@ -120,6 +124,18 @@ func readFakePressure() (PressureLevel, bool) {
 		return "", false
 	}
 	return ParsePressureLevel(raw)
+}
+
+func readFakeCPUPct() (int, bool) {
+	raw := strings.TrimSpace(os.Getenv("BERTH_FAKE_CPU"))
+	if raw == "" {
+		return 0, false
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v < 0 || v > 100 {
+		return 0, false
+	}
+	return v, true
 }
 
 func itoa(n int) string {

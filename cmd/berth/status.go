@@ -151,10 +151,32 @@ func clampFreePct(v int) int {
 	return v
 }
 
+func statusCPU(st *daemon.StatusResponse) (pct int, cpus int, ok bool) {
+	if st == nil {
+		return 0, 0, false
+	}
+	cpus = st.CPUs
+	if cpus <= 0 {
+		cpus = st.Memory.CPUs
+	}
+	if st.CPUPct != nil {
+		return clampFreePct(*st.CPUPct), cpus, true
+	}
+	if st.Memory.CPUSupported {
+		return clampFreePct(st.Memory.CPUPct), cpus, true
+	}
+	return 0, cpus, false
+}
+
 func formatShortStatus(st *daemon.StatusResponse) string {
 	freePct := clampFreePct(st.Memory.FreePct)
+	cpuPct, _, hasCPU := statusCPU(st)
+	cpuSeg := ""
+	if hasCPU {
+		cpuSeg = fmt.Sprintf(" · CPU %d%%", cpuPct)
+	}
 	if st.Memory.Pressure == platform.PressureCritical {
-		return fmt.Sprintf("Berth CRIT %d%%", freePct)
+		return fmt.Sprintf("Berth CRIT %d%%%s", freePct, cpuSeg)
 	}
 
 	running := len(st.Running)
@@ -165,11 +187,20 @@ func formatShortStatus(st *daemon.StatusResponse) string {
 
 	if waiting > 0 {
 		if running > 0 {
+			if hasCPU {
+				return fmt.Sprintf("Berth %s/%sG%s · %d run, %d wait", held, budget, cpuSeg, running, waiting)
+			}
 			return fmt.Sprintf("Berth %s/%sG (%d run, %d wait)", held, budget, running, waiting)
+		}
+		if hasCPU {
+			return fmt.Sprintf("Berth %s/%sG%s · %d wait", held, budget, cpuSeg, waiting)
 		}
 		return fmt.Sprintf("Berth %s/%sG (%d wait)", held, budget, waiting)
 	}
 	if running > 0 {
+		if hasCPU {
+			return fmt.Sprintf("Berth %s/%sG%s · %d run", held, budget, cpuSeg, running)
+		}
 		return fmt.Sprintf("Berth %s/%sG (%d run)", held, budget, running)
 	}
 	if leases > 0 {
@@ -177,15 +208,26 @@ func formatShortStatus(st *daemon.StatusResponse) string {
 		if leases == 1 {
 			unit = "lease"
 		}
+		if hasCPU {
+			return fmt.Sprintf("Berth %s/%sG%s · %d %s", held, budget, cpuSeg, leases, unit)
+		}
 		return fmt.Sprintf("Berth %s/%sG (%d %s)", held, budget, leases, unit)
+	}
+	if hasCPU {
+		return fmt.Sprintf("Berth %d%% free%s", freePct, cpuSeg)
 	}
 	return fmt.Sprintf("Berth %d%%", freePct)
 }
 
 func formatTmuxStatus(st *daemon.StatusResponse) string {
 	freePct := clampFreePct(st.Memory.FreePct)
+	cpuPct, _, hasCPU := statusCPU(st)
+	cpuSeg := ""
+	if hasCPU {
+		cpuSeg = fmt.Sprintf(" · CPU %d%%", cpuPct)
+	}
 	if st.Memory.Pressure == platform.PressureCritical {
-		return fmt.Sprintf("#[fg=red,bold]▲ Berth CRIT %d%%#[default]", freePct)
+		return fmt.Sprintf("#[fg=red,bold]▲ Berth CRIT %d%%%s#[default]", freePct, cpuSeg)
 	}
 
 	running := len(st.Running)
@@ -195,22 +237,26 @@ func formatTmuxStatus(st *daemon.StatusResponse) string {
 	budget := config.FormatGB(st.BudgetMB)
 
 	if waiting > 0 {
-		return fmt.Sprintf("#[fg=yellow,bold]⏳ Berth %s/%sG · +%d wait#[default]", held, budget, waiting)
+		return fmt.Sprintf("#[fg=yellow,bold]⏳ Berth %s/%sG%s · +%d wait#[default]", held, budget, cpuSeg, waiting)
 	}
 	if running > 0 {
-		return fmt.Sprintf("#[fg=cyan]●#[default] Berth %s/%sG · %d run", held, budget, running)
+		return fmt.Sprintf("#[fg=cyan]●#[default] Berth %s/%sG%s · %d run", held, budget, cpuSeg, running)
 	}
 	if leases > 0 {
 		unit := "leases"
 		if leases == 1 {
 			unit = "lease"
 		}
-		return fmt.Sprintf("#[fg=cyan]●#[default] Berth %s/%sG · %d %s", held, budget, leases, unit)
+		return fmt.Sprintf("#[fg=cyan]●#[default] Berth %s/%sG%s · %d %s", held, budget, cpuSeg, leases, unit)
+	}
+	idleBody := fmt.Sprintf("Berth %d%%", freePct)
+	if hasCPU {
+		idleBody = fmt.Sprintf("Berth %d%% free%s", freePct, cpuSeg)
 	}
 	if st.Memory.Pressure == platform.PressureWarn {
-		return fmt.Sprintf("#[fg=yellow]●#[default] Berth %d%%", freePct)
+		return fmt.Sprintf("#[fg=yellow]●#[default] %s", idleBody)
 	}
-	return fmt.Sprintf("#[fg=green]●#[default] Berth %d%%", freePct)
+	return fmt.Sprintf("#[fg=green]●#[default] %s", idleBody)
 }
 
 func printHumanStatus(st *daemon.StatusResponse, composeNotInstalled bool) {
@@ -244,6 +290,17 @@ func printHumanStatus(st *daemon.StatusResponse, composeNotInstalled bool) {
 
 	fmt.Printf("memory:  %d%% free, pressure %s (a start needs %d%% free, and normal pressure next to another run)\n",
 		st.Memory.FreePct, st.Memory.Pressure, st.MinFreePct)
+	if cpuPct, cpus, ok := statusCPU(st); ok {
+		gateNote := "CPU gate off"
+		if st.MaxCPUPct > 0 {
+			gateNote = fmt.Sprintf("concurrent background start needs <= %d%%", st.MaxCPUPct)
+		}
+		if cpus > 0 {
+			fmt.Printf("cpu:     %d%% busy across %d cores (%s)\n", cpuPct, cpus, gateNote)
+		} else {
+			fmt.Printf("cpu:     %d%% busy (%s)\n", cpuPct, gateNote)
+		}
+	}
 	fmt.Printf("swap:    %s\n", st.Swap)
 
 	fmt.Println("tests:")

@@ -1,5 +1,6 @@
 import type { KeyValueItem, TableRow, Tone } from 'orca'
 import {
+  extractCpuMetrics,
   formatDurationShort,
   formatGB,
   type BerthViewState,
@@ -81,6 +82,10 @@ export interface PanelViewModel {
   budgetSummary: string
   ramUsedPct: number
   ramSummary: string
+  cpuPct: number | null
+  cpuSummary: string | null
+  cpuTone: Tone
+  cpuOverLimit: boolean
   swapSummary: string | null
   policyLabel: string
   running: RunningItemView[]
@@ -440,6 +445,23 @@ export function buildPanelViewModel(
   const budgetPct = budgetMB > 0 ? Math.min(100, Math.round((heldMB / budgetMB) * 100)) : 0
   const freePct = st ? Math.max(0, Math.min(100, Math.round(st.memory.freePct))) : 0
   const ramUsedPct = st ? 100 - freePct : 0
+  const cpu = extractCpuMetrics(st)
+  const cpuOverLimit = cpu.cpuPct !== null && cpu.maxCpuPct !== null && cpu.maxCpuPct > 0 && cpu.cpuPct > cpu.maxCpuPct
+  const cpuTone: Tone =
+    cpu.cpuPct === null
+      ? 'neutral'
+      : cpuOverLimit
+        ? 'danger'
+        : (cpu.maxCpuPct !== null && cpu.maxCpuPct > 0 && cpu.cpuPct >= cpu.maxCpuPct - 15) || cpu.cpuPct >= 75
+          ? 'warning'
+          : 'success'
+  let cpuSummary: string | null = null
+  if (cpu.cpuPct !== null) {
+    const coresPart = cpu.cpus !== null ? ` · ${cpu.cpus} ${cpu.cpus === 1 ? 'core' : 'cores'}` : ''
+    const gatePart =
+      cpu.maxCpuPct === 0 ? ' (gate off)' : cpu.maxCpuPct !== null ? ` (gate ≤ ${cpu.maxCpuPct}%)` : ''
+    cpuSummary = `CPU ${cpu.cpuPct}%${coresPart}${gatePart}`
+  }
 
   const integrations = buildIntegrations(state)
   const doctorWarnings = (state.doctor?.checks ?? []).filter((c) => c.status !== 'ok')
@@ -455,6 +477,10 @@ export function buildPanelViewModel(
       : 'No active daemon status',
     ramUsedPct,
     ramSummary: st ? `${freePct}% free (min ${st.minFreePct}%)` : 'Unavailable',
+    cpuPct: cpu.cpuPct,
+    cpuSummary,
+    cpuTone,
+    cpuOverLimit,
     swapSummary: st?.swap || null,
     policyLabel: st ? `${st.policy} · ${st.mode}` : state.stats?.policy || 'learned',
     running: (st?.running ?? []).map((r) => mapRunning(r, nowMs)),

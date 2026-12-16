@@ -695,18 +695,20 @@ func (s *Scheduler) canAdmitWithShadow(req Request, metrics platform.MemoryMetri
 	}
 
 	// 2. Settle window after the most recent admission (bypassed only when the host has ample
-	// real headroom above the safety floor after reserving all unmaterialized peak estimates).
+	// real headroom above the safety floor after reserving all unmaterialized peak estimates,
+	// and CPU is not already saturated).
 	settle := time.Duration(effCfg.SettleSec) * time.Second
 	if settle > 0 {
 		elapsed := now.Sub(newest)
-		if elapsed < settle && !canBypassSettle(metrics, effCfg.MinFreePct, unmaterializedMB, req.EstimateMB) {
+		if elapsed < settle && !canBypassSettle(metrics, effCfg.MinFreePct, effCfg.MaxCPUPct, unmaterializedMB, req.EstimateMB) {
 			rem := settle - elapsed
 			return false, fmt.Sprintf("settle: last job started %ds ago, next start %ds after it",
 				int(elapsed.Seconds()), effCfg.SettleSec), rem
 		}
 	}
 
-	// 3. Kernel memory pressure == normal AND 4. Free % >= minFreePct.
+	// 3. Kernel memory pressure == normal, 4. Free % >= minFreePct, and
+	// 5. Lightweight CPU busy gate (concurrent background jobs only; lone-run and interactive exempt).
 	var reasons []string
 	if metrics.Pressure != platform.PressureNormal {
 		reasons = append(reasons, fmt.Sprintf("memory pressure %s, need normal to start next to %s", metrics.Pressure, heldList))
@@ -714,15 +716,21 @@ func (s *Scheduler) canAdmitWithShadow(req Request, metrics platform.MemoryMetri
 	if metrics.FreePct < effCfg.MinFreePct {
 		reasons = append(reasons, fmt.Sprintf("memory: %d%% free, need %d%%", metrics.FreePct, effCfg.MinFreePct))
 	}
+	if req.Priority != PriorityInteractive && effCfg.MaxCPUPct > 0 && metrics.CPUSupported && metrics.CPUPct > effCfg.MaxCPUPct {
+		reasons = append(reasons, fmt.Sprintf("cpu: %d%% busy, need <= %d%%", metrics.CPUPct, effCfg.MaxCPUPct))
+	}
 	if len(reasons) > 0 {
 		return false, strings.Join(reasons, "; "), poll
 	}
 	return true, "", 0
 }
 
-func canBypassSettle(metrics platform.MemoryMetrics, minFreePct, unmaterializedMB, reqEstMB int) bool {
+func canBypassSettle(metrics platform.MemoryMetrics, minFreePct, maxCPUPct, unmaterializedMB, reqEstMB int) bool {
 	totalMB := metrics.EffectiveTotalMB()
 	if totalMB <= 0 || metrics.Pressure != platform.PressureNormal {
+		return false
+	}
+	if maxCPUPct > 0 && metrics.CPUSupported && metrics.CPUPct > maxCPUPct {
 		return false
 	}
 	freeMB := (totalMB * metrics.FreePct) / 100

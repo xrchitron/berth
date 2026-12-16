@@ -127,6 +127,9 @@ func TestLoadUsesDefaultsWhenConfigFileIsAbsent(t *testing.T) {
 	t.Setenv("BERTH_SESSION", "")
 	t.Setenv("BERTH_FAKE_FREE", "")
 	t.Setenv("BERTH_FAKE_PRESSURE", "")
+	t.Setenv("BERTH_FAKE_CPU", "")
+	t.Setenv("BERTH_MAX_CPU", "")
+	t.Setenv("BERTH_NICE", "")
 
 	cfg, err := config.Load(16 * 1024 * 1024 * 1024)
 	if err != nil {
@@ -155,6 +158,9 @@ func TestLoadUsesDefaultsWhenConfigFileIsAbsent(t *testing.T) {
 	}
 	if cfg.NiceDelta != 0 {
 		t.Fatalf("NiceDelta = %d, want 0 (P-core safe default)", cfg.NiceDelta)
+	}
+	if cfg.MaxCPUPct != 90 {
+		t.Fatalf("MaxCPUPct = %d, want 90", cfg.MaxCPUPct)
 	}
 }
 
@@ -268,6 +274,54 @@ func TestNiceDeltaDefaultsToZeroAndSupportsFileAndEnvOptIn(t *testing.T) {
 			t.Setenv("BERTH_NICE", bad)
 			if _, err := config.Load(16 * gib); err == nil {
 				t.Fatalf("expected error for BERTH_NICE=%q", bad)
+			}
+		})
+	}
+}
+
+func TestMaxCPUPctDefaultsFileEnvAndValidation(t *testing.T) {
+	const gib = uint64(1024 * 1024 * 1024)
+
+	t.Run("config.json maxCpuPct=0 disables CPU gate", func(t *testing.T) {
+		home := t.TempDir()
+		if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"maxCpuPct": 0}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("BERTH_HOME", home)
+		t.Setenv("BERTH_MAX_CPU", "")
+
+		cfg, err := config.Load(16 * gib)
+		if err != nil {
+			t.Fatalf("Load() error: %v", err)
+		}
+		if cfg.MaxCPUPct != 0 {
+			t.Fatalf("MaxCPUPct = %d, want 0", cfg.MaxCPUPct)
+		}
+	})
+
+	t.Run("BERTH_MAX_CPU overrides config.json", func(t *testing.T) {
+		home := t.TempDir()
+		if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"maxCpuPct": 85}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("BERTH_HOME", home)
+		t.Setenv("BERTH_MAX_CPU", "75")
+
+		cfg, err := config.Load(16 * gib)
+		if err != nil {
+			t.Fatalf("Load() error: %v", err)
+		}
+		if cfg.MaxCPUPct != 75 {
+			t.Fatalf("MaxCPUPct = %d, want 75", cfg.MaxCPUPct)
+		}
+	})
+
+	for _, bad := range []string{"-1", "5", "9", "101", "abc"} {
+		t.Run("rejects invalid BERTH_MAX_CPU="+bad, func(t *testing.T) {
+			t.Setenv("BERTH_HOME", t.TempDir())
+			t.Setenv("BERTH_MAX_CPU", bad)
+			if _, err := config.Load(16 * gib); err == nil {
+				t.Fatalf("expected error for BERTH_MAX_CPU=%q", bad)
 			}
 		})
 	}

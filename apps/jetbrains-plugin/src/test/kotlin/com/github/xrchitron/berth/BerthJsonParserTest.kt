@@ -21,12 +21,18 @@ class BerthJsonParserTest {
               "remainingMB": 2253,
               "minFreePct": 25,
               "settleSec": 30,
+              "maxCpuPct": 90,
+              "cpuPct": 42,
+              "cpus": 10,
               "memory": {
                 "freePct": 44,
                 "pressure": "normal",
                 "totalBytes": 17179869184,
                 "freeSource": "memory_pressure",
-                "pressureSource": "sysctl"
+                "pressureSource": "sysctl",
+                "cpuPct": 42,
+                "cpus": 10,
+                "cpuSupported": true
               },
               "swap": "total = 1024M",
               "running": [
@@ -75,6 +81,9 @@ class BerthJsonParserTest {
         assertEquals("0.1.0", status.daemonVersion)
         assertEquals(4403, status.budgetMB)
         assertEquals(44, status.memory.freePct)
+        assertEquals(42, status.cpuPct)
+        assertEquals(10, status.cpus)
+        assertEquals(90, status.maxCpuPct)
         assertEquals(17179869184L, status.memory.totalBytes)
         assertEquals(1, status.running.size)
         assertEquals("repo \"core\" \u00b7 go test", status.running[0].label)
@@ -108,6 +117,7 @@ class BerthJsonParserTest {
         assertTrue(status!!.running.isEmpty())
         assertTrue(status.leases.isEmpty())
         assertTrue(status.waiting.isEmpty())
+        assertNull(status.cpuPct)
 
         assertNull(BerthJsonParser.parseStatusResponse("not-json"))
         assertNull(BerthJsonParser.parseStatusResponse("{}"))

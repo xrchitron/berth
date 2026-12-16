@@ -9,6 +9,7 @@ import {
 } from './install'
 import {
   compareVersions,
+  extractCpuMetrics,
   type BinaryState,
   type DoctorResponse,
   type SetupResponse,
@@ -173,8 +174,12 @@ export function parseStatusJson(raw: string): StatusResponse | null {
   if (!parsed || !parsed.memory || typeof parsed.memory.freePct !== 'number') {
     return null
   }
+  const cpu = extractCpuMetrics(parsed)
   return {
     ...parsed,
+    cpuPct: cpu.cpuPct,
+    cpus: cpu.cpus ?? undefined,
+    maxCpuPct: cpu.maxCpuPct ?? undefined,
     running: Array.isArray(parsed.running) ? parsed.running : [],
     leases: Array.isArray(parsed.leases) ? parsed.leases : [],
     waiting: Array.isArray(parsed.waiting) ? parsed.waiting : []

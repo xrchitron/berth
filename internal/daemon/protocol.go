@@ -101,6 +101,9 @@ type StatusResponse struct {
 	RemainingMB     int                       `json:"remainingMB"`
 	MinFreePct      int                       `json:"minFreePct"`
 	SettleSec       int                       `json:"settleSec"`
+	MaxCPUPct       int                       `json:"maxCpuPct"`
+	CPUPct          *int                      `json:"cpuPct,omitempty"`
+	CPUs            int                       `json:"cpus,omitempty"`
 	Memory          platform.MemoryMetrics    `json:"memory"`
 	Swap            string                    `json:"swap,omitempty"`
 	Running         []HolderView              `json:"running"`

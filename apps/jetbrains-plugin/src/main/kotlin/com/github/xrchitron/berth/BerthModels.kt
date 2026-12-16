@@ -13,7 +13,11 @@ data class MemoryMetrics(
     val pressure: String,
     val totalBytes: Long,
     val freeSource: String,
-    val pressureSource: String
+    val pressureSource: String,
+    val cpuPct: Int = 0,
+    val cpus: Int = 0,
+    val cpuSupported: Boolean = false,
+    val cpuSource: String = ""
 )
 
 data class HolderView(
@@ -79,6 +83,9 @@ data class StatusResponse(
     val remainingMB: Int,
     val minFreePct: Int,
     val settleSec: Int,
+    val maxCpuPct: Int = 0,
+    val cpuPct: Int? = null,
+    val cpus: Int = 0,
     val memory: MemoryMetrics,
     val swap: String = "",
     val running: List<HolderView> = emptyList(),
@@ -353,19 +360,21 @@ fun deriveStatusBar(
     val held = formatGB(status.heldMB)
     val budget = formatGB(status.budgetMB)
     val freePct = min(100, max(0, status.memory.freePct))
+    val resolvedCpuPct = status.cpuPct ?: if (status.memory.cpuSupported) status.memory.cpuPct else null
+    val cpuTip = if (resolvedCpuPct != null) " · CPU ${min(100, max(0, resolvedCpuPct))}%" else ""
 
     if (status.memory.pressure == "critical") {
         return StatusBarSnapshot(
             text = "Berth · critical",
             tone = StatusBarTone.ERROR,
-            tooltip = "Critical memory pressure ($freePct% free, $held/$budget GB held, $runningCount running, $waitingCount waiting)."
+            tooltip = "Critical memory pressure ($freePct% free$cpuTip, $held/$budget GB held, $runningCount running, $waitingCount waiting)."
         )
     }
     if (waitingCount > 0) {
         return StatusBarSnapshot(
             text = "Berth · +$waitingCount waiting",
             tone = StatusBarTone.WARNING,
-            tooltip = "$held/$budget GB held · $runningCount running · $leaseCount leases · $waitingCount waiting ($freePct% free, pressure ${status.memory.pressure})."
+            tooltip = "$held/$budget GB held · $runningCount running · $leaseCount leases · $waitingCount waiting ($freePct% free$cpuTip, pressure ${status.memory.pressure})."
         )
     }
     if (runningCount > 0) {
@@ -373,7 +382,7 @@ fun deriveStatusBar(
         return StatusBarSnapshot(
             text = "Berth $held/$budget GB · $runLabel",
             tone = StatusBarTone.NORMAL,
-            tooltip = "$held/$budget GB held · $runningCount running · $leaseCount leases · $freePct% free (pressure ${status.memory.pressure})."
+            tooltip = "$held/$budget GB held · $runningCount running · $leaseCount leases · $freePct% free$cpuTip (pressure ${status.memory.pressure})."
         )
     }
     if (leaseCount > 0) {
@@ -381,13 +390,13 @@ fun deriveStatusBar(
         return StatusBarSnapshot(
             text = "Berth $held/$budget GB · $leaseLabel",
             tone = StatusBarTone.NORMAL,
-            tooltip = "$held/$budget GB held by stack leases · $freePct% free (pressure ${status.memory.pressure})."
+            tooltip = "$held/$budget GB held by stack leases · $freePct% free$cpuTip (pressure ${status.memory.pressure})."
         )
     }
     return StatusBarSnapshot(
         text = "Berth · $freePct% free",
         tone = StatusBarTone.NORMAL,
-        tooltip = "Idle · $budget GB budget available · $freePct% free (pressure ${status.memory.pressure})."
+        tooltip = "Idle · $budget GB budget available · $freePct% free$cpuTip (pressure ${status.memory.pressure})."
     )
 }
 

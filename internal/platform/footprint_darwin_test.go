@@ -107,3 +107,45 @@ func TestProcessTreeFootprintMeasuresReal64MBChildOnDarwin(t *testing.T) {
 		t.Fatalf("measured peak footprint = %d MB, want >= 60 MB", peakMB)
 	}
 }
+
+func TestDarwinHostCPULoadInfoABIAndLiveReading(t *testing.T) {
+	// Lock down Mach <mach/host_info.h> / <mach/machine.h> ABI constants and layout.
+	var info hostCPULoadInfo
+	if got := unsafe.Sizeof(info); got != 16 {
+		t.Fatalf("unsafe.Sizeof(hostCPULoadInfo) = %d, want 16", got)
+	}
+	if hostCPULoadInfoFlavor != 3 || hostCPULoadInfoCount != 4 {
+		t.Fatalf("unexpected Mach flavor/count: (%d, %d)", hostCPULoadInfoFlavor, hostCPULoadInfoCount)
+	}
+	if cpuStateUser != 0 || cpuStateSystem != 1 || cpuStateIdle != 2 || cpuStateNice != 3 {
+		t.Fatalf("unexpected CPU_STATE indices")
+	}
+
+	// Verify tick delta math including uint32 wraparound.
+	prev := hostCPULoadInfo{CPUTicks: [4]uint32{0xFFFFFFF0, 100, 1000, 10}}
+	curr := hostCPULoadInfo{CPUTicks: [4]uint32{0x00000018, 120, 1040, 10}} // dUser=40, dSys=20, dIdle=40 -> 60/100 = 60%
+	pct, ok := computeDarwinCPUBusyPct(prev, curr)
+	if !ok || pct != 60 {
+		t.Fatalf("computeDarwinCPUBusyPct(wraparound) = (%d, %v), want (60, true)", pct, ok)
+	}
+
+	// Verify live purego host_statistics call returns real ticks and valid 0..100% reading.
+	live, err := readDarwinHostCPULoadInfo()
+	if err != nil {
+		t.Fatalf("readDarwinHostCPULoadInfo() error: %v", err)
+	}
+	if live.CPUTicks[cpuStateUser]+live.CPUTicks[cpuStateSystem]+live.CPUTicks[cpuStateIdle] == 0 {
+		t.Fatalf("expected non-zero cumulative Mach CPU ticks, got %+v", live.CPUTicks)
+	}
+
+	sampler := &darwinCPUSampler{coldWait: 40 * time.Millisecond, minInterval: defaultCPUMinSampleWindow}
+	livePct, src, liveOK := sampler.read(8)
+	if !liveOK || livePct < 0 || livePct > 100 || (src != "host_statistics" && src != "sysctl_loadavg") {
+		t.Fatalf("darwinCPUSampler.read() = (%d, %q, %v), want (0..100, host_statistics|sysctl_loadavg, true)", livePct, src, liveOK)
+	}
+	// Back-to-back read within minInterval returns the stable cached sample without quantization jitter.
+	livePct2, src2, liveOK2 := sampler.read(8)
+	if !liveOK2 || livePct2 != livePct || src2 != src {
+		t.Fatalf("immediate re-read = (%d, %q, %v), want cached (%d, %q, true)", livePct2, src2, liveOK2, livePct, src)
+	}
+}

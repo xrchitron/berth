@@ -38,6 +38,7 @@ describe('BerthPanel', () => {
 
     panel = await mount(panelModule, { host, persisted: { plugin: { activeTab: 'live' } } })
 
+    assert.ok(panel.find({ text: /CPU 68% · 10 cores \(gate ≤ 90%\)/ }))
     assert.ok(panel.find({ text: /acme-api: unit tests/ }))
     assert.ok(panel.find({ text: /local-compose-stack/ }))
     assert.ok(panel.find({ text: /#1 acme-web: production build/ }))
