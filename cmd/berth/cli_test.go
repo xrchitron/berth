@@ -83,6 +83,35 @@ func TestParseMemoryMB(t *testing.T) {
 	}
 }
 
+func TestParseObserveArgsValidatesFlags(t *testing.T) {
+	req, code := parseObserveArgs([]string{
+		"--label", "shadow: unit",
+		"--class", "unit",
+		"--source", "cli",
+		"--heavy-run-wait", "2400",
+		"--heavy-run-weight-gb", "2.5",
+		"--",
+		"echo", "hello",
+	})
+	if code != 0 {
+		t.Fatalf("parseObserveArgs failed with code %d", code)
+	}
+	if req.opts.Label != "shadow: unit" || req.opts.Class != "unit" || req.opts.HeavyRunWaitMs != 2400 || req.opts.HeavyRunWeightGB != 2.5 {
+		t.Fatalf("unexpected observe opts: %+v", req.opts)
+	}
+
+	if _, code := parseObserveArgs([]string{"--class", "unit", "--gb", "2.0", "--", "echo", "hi"}); code != runner.ExitUsage {
+		t.Fatalf("expected exit 2 for --class + --gb conflict, got %d", code)
+	}
+	if _, code := parseObserveArgs([]string{"--shadow-acquire"}); code != runner.ExitUsage {
+		t.Fatalf("expected exit 2 when --shadow-acquire omits --label, got %d", code)
+	}
+	sReq, code := parseObserveArgs([]string{"--shadow-acquire", "--label", "dev-stack", "--class", "stack", "--ttl", "1h"})
+	if code != 0 || !sReq.shadowAcquire || sReq.ttl != time.Hour {
+		t.Fatalf("unexpected shadow-acquire parse: %+v code=%d", sReq, code)
+	}
+}
+
 func TestParseSetupArgsValidatesAgents(t *testing.T) {
 	opts, asJSON, code := parseSetupArgs([]string{"--agents", "claude,agy", "--dry-run", "--no-skills", "--json"})
 	if code != 0 || !asJSON || !opts.DryRun || !opts.NoSkills || len(opts.Agents) != 2 {

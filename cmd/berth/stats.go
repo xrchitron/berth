@@ -128,7 +128,9 @@ func printHumanStats(stats *daemon.StatsResponse, reset bool) {
 			stats.Telemetry.TotalWaitMs/1000, stats.Telemetry.CriticalExcursions)
 	}
 	if stats.Shadow.TotalRuns > 0 {
-		fmt.Printf("shadow:    %d runs, coverage %.1f%%, would-wait %d\n",
-			stats.Shadow.TotalRuns, stats.Shadow.CoveragePct, stats.Shadow.WouldWaitCount)
+		fmt.Printf("shadow:    %d runs, coverage %.1f%%, footprint %.1f%%, avg saved weight %d MB, avg wait delta %dms, would-wait %d, critical excursions %d\n",
+			stats.Shadow.TotalRuns, stats.Shadow.CoveragePct, stats.Shadow.FootprintSuccessPct,
+			stats.Shadow.AvgSavedWeightMB, stats.Shadow.AvgWaitDeltaMs,
+			stats.Shadow.WouldWaitCount, stats.Shadow.CriticalExcursions)
 	}
 }

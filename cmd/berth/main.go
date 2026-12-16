@@ -38,6 +38,8 @@ func runCLI(args []string) int {
 		return cmdStatus(rest)
 	case "stats":
 		return cmdStats(rest)
+	case "observe":
+		return cmdObserve(rest)
 	case "hook":
 		return cmdHook(rest)
 	case "setup":
@@ -67,6 +69,7 @@ Usage:
   berth release --label <name>            Release a stack lease
   berth status  [--json]                  Show budget, holders, queue, and memory
   berth stats   [--json] [--reset]        Show learned P90 weights and telemetry
+  berth observe [flags] -- <command...>   Shadow-mode measurement without gating
   berth hook    <claude|codex|agy|orca>   Shell-AST PreToolUse hook adapter
   berth setup   [flags]                   Install or remove agent hooks and skills
   berth doctor  [--json]                  Diagnose metrics, daemon, hooks, and skills

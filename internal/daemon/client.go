@@ -21,7 +21,15 @@ type Client struct {
 
 // Dial connects to an already-running daemon socket under homeDir.
 func Dial(homeDir string) (*Client, error) {
-	conn, err := net.DialTimeout("unix", SocketPath(homeDir), 500*time.Millisecond)
+	return DialTimeout(homeDir, 500*time.Millisecond)
+}
+
+// DialTimeout connects to an already-running daemon socket under homeDir within timeout.
+func DialTimeout(homeDir string, timeout time.Duration) (*Client, error) {
+	if timeout <= 0 {
+		timeout = 500 * time.Millisecond
+	}
+	conn, err := net.DialTimeout("unix", SocketPath(homeDir), timeout)
 	if err != nil {
 		return nil, err
 	}

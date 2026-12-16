@@ -448,6 +448,10 @@ func (s *Server) handleConn(conn net.Conn) {
 			s.handleObserveQuery(writer, msg)
 		case "observe_record":
 			s.handleObserveRecord(writer, msg)
+		case "shadow_acquire":
+			s.handleShadowAcquire(writer, msg)
+		case "shadow_release":
+			s.handleShadowRelease(writer, msg)
 		case "retire":
 			s.handleRetire(writer)
 			return
@@ -804,6 +808,7 @@ func (s *Server) handleObserveQuery(writer *connWriter, msg ClientMsg) {
 
 func (s *Server) handleObserveRecord(writer *connWriter, msg ClientMsg) {
 	now := time.Now().UTC()
+	s.mu.Lock()
 	if msg.PeakMB > 0 && msg.Key != "" {
 		if s.store.RecordSample(msg.Key, msg.NormalizedCmd, store.Sample{
 			Timestamp:  now,
@@ -820,7 +825,46 @@ func (s *Server) handleObserveRecord(writer *connWriter, msg ClientMsg) {
 		}
 		_ = s.store.AppendShadow(*msg.ShadowEntry)
 	}
+	s.mu.Unlock()
 	_ = writer.Send(ServerMsg{Type: "ok", Version: s.version})
+}
+
+func (s *Server) handleShadowAcquire(writer *connWriter, msg ClientMsg) {
+	now := time.Now().UTC()
+	ttl := time.Duration(msg.TTLSec) * time.Second
+	if ttl <= 0 {
+		ttl = time.Duration(config.DefaultTTLSec) * time.Second
+	}
+	s.mu.Lock()
+	est := s.store.Estimate(store.EstimateRequest{
+		Label:      msg.Label,
+		Class:      msg.Class,
+		ExplicitGB: msg.ExplicitGB,
+		Policy:     config.PolicyStatic,
+	}, now)
+	s.scheduler.UpsertShadowLease(gate.Request{
+		Mode:           gate.ModeAcquire,
+		Label:          msg.Label,
+		EstimateMB:     est.EstimateMB,
+		EstimateSource: est.Source,
+		Source:         msg.Source,
+		SessionID:      msg.SessionID,
+		TTL:            ttl,
+	}, now)
+	_ = s.store.SaveLeases(s.scheduler.ExportLeases(now))
+	s.mu.Unlock()
+	_ = writer.Send(ServerMsg{Type: "ok", Version: s.version})
+}
+
+func (s *Server) handleShadowRelease(writer *connWriter, msg ClientMsg) {
+	now := time.Now().UTC()
+	s.mu.Lock()
+	released := s.scheduler.ReleaseShadowLease(msg.Label, now)
+	if released {
+		_ = s.store.SaveLeases(s.scheduler.ExportLeases(now))
+	}
+	s.mu.Unlock()
+	_ = writer.Send(ServerMsg{Type: "ok", Version: s.version, Released: released})
 }
 
 func (s *Server) handleRetire(writer *connWriter) {

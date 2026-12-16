@@ -1,0 +1,353 @@
+package runner
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/xrchitron/berth/internal/config"
+	"github.com/xrchitron/berth/internal/daemon"
+	"github.com/xrchitron/berth/internal/platform"
+	"github.com/xrchitron/berth/internal/store"
+)
+
+func TestObserveRecordsSamplesAndShadowWithoutGating(t *testing.T) {
+	home := t.TempDir()
+	cfg := config.Config{
+		HomeDir:         home,
+		BudgetGB:        4.3,
+		MinFreePct:      25,
+		SettleSec:       30,
+		PollSec:         1,
+		Policy:          config.PolicyLearned,
+		MinSamples:      3,
+		P90SafetyMargin: 1.10,
+		SampleKeep:      20,
+		SampleDecayDays: 90,
+		DaemonIdleSec:   60,
+	}
+
+	// Start a daemon with low free memory (10%) to prove observe NEVER gates or blocks!
+	srv, err := daemon.NewServer(daemon.ServerOptions{
+		Config:      cfg,
+		IdleTimeout: 30 * time.Second,
+		TickEvery:   100 * time.Millisecond,
+		ReadMetrics: func() (platform.MemoryMetrics, error) {
+			return platform.MemoryMetrics{
+				FreePct:    10,
+				Pressure:   platform.PressureWarn,
+				TotalBytes: 16 * 1024 * 1024 * 1024,
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	srvDone := make(chan error, 1)
+	go func() { srvDone <- srv.Serve(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-srvDone
+	})
+
+	var stdout, stderr bytes.Buffer
+	code := Observe(cfg, ObserveOptions{
+		Label:            "shadow-unit",
+		Class:            "unit",
+		Source:           "cli",
+		HeavyRunWaitMs:   1500,
+		HeavyRunWeightGB: 2.5,
+		Argv:             []string{"sh", "-c", "echo observed-ok; exit 0"},
+		Cwd:              home,
+		Stdout:           &stdout,
+		Stderr:           &stderr,
+	})
+	if code != 0 {
+		t.Fatalf("Observe exit = %d, want 0 (stderr=%s)", code, stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) != "observed-ok" {
+		t.Fatalf("stdout = %q, want observed-ok", stdout.String())
+	}
+
+	// Verify shadow.jsonl recorded counterfactual decision (wouldAdmit=false because free=10% < 25%).
+	st, err := store.Open(home, 20, 90)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	shadows, err := st.ReadShadow()
+	if err != nil || len(shadows) != 1 {
+		t.Fatalf("ReadShadow = (%v, %v), want 1 entry", shadows, err)
+	}
+	entry := shadows[0]
+	if entry.BerthWouldAdmit {
+		t.Fatalf("expected BerthWouldAdmit=false under 10%% free, got true")
+	}
+	if entry.HeavyRunWaitMs != 1500 || entry.HeavyRunWeightMB != 2560 {
+		t.Fatalf("heavy-run fields = (wait=%d, weight=%d), want (1500, 2560)", entry.HeavyRunWaitMs, entry.HeavyRunWeightMB)
+	}
+	if entry.Outcome != "ok" {
+		t.Fatalf("outcome = %q, want ok", entry.Outcome)
+	}
+
+	// Verify stats summary aggregates shadow metrics cleanly.
+	stats := daemon.BuildStatsResponse(cfg, st, 0, time.Now().UTC())
+	if stats.Shadow.TotalRuns != 1 || stats.Shadow.WouldWaitCount != 1 {
+		t.Fatalf("unexpected ShadowSummary: %+v", stats.Shadow)
+	}
+}
+
+func TestObservePreservesNonZeroExitCodeAndFailsOpenWhenDaemonDown(t *testing.T) {
+	// Point BERTH_HOME at an unwritable file path so daemon dial AND local store open both fail.
+	tmp := t.TempDir()
+	blocker := filepath.Join(tmp, "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Config{
+		HomeDir:         filepath.Join(blocker, "berth-home"),
+		BudgetGB:        4.3,
+		MinFreePct:      25,
+		SettleSec:       30,
+		Policy:          config.PolicyLearned,
+		MinSamples:      3,
+		P90SafetyMargin: 1.10,
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := Observe(cfg, ObserveOptions{
+		Label:  "fail-open-exit",
+		Class:  "small",
+		Argv:   []string{"sh", "-c", "echo still-runs; exit 42"},
+		Cwd:    tmp,
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+	if code != 42 {
+		t.Fatalf("Observe exit = %d, want exact child exit code 42", code)
+	}
+	if strings.TrimSpace(stdout.String()) != "still-runs" {
+		t.Fatalf("stdout = %q, want still-runs", stdout.String())
+	}
+}
+
+func TestObserveMeasures64MBChildFootprintWithoutRunningDaemon(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("footprint sampling only supported on macOS and Linux")
+	}
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 required to allocate deterministic 64MB test buffer")
+	}
+
+	home := t.TempDir()
+	cfg := config.Config{
+		HomeDir:         home,
+		BudgetGB:        4.3,
+		MinFreePct:      25,
+		SettleSec:       30,
+		Policy:          config.PolicyLearned,
+		MinSamples:      3,
+		P90SafetyMargin: 1.10,
+		SampleKeep:      20,
+		SampleDecayDays: 90,
+	}
+
+	// Allocate and touch 64 MiB and hold for 700ms so the 500ms sampler catches it.
+	script := "import time; b = bytearray(64 * 1024 * 1024)\nfor i in range(0, len(b), 4096): b[i] = 1\ntime.sleep(0.7)\nprint('alloc-ok')"
+	var stdout, stderr bytes.Buffer
+	code := Observe(cfg, ObserveOptions{
+		Label:            "alloc-64mb",
+		Class:            "small",
+		HeavyRunWeightGB: 0.5,
+		Argv:             []string{py, "-c", script},
+		Cwd:              home,
+		Stdout:           &stdout,
+		Stderr:           &stderr,
+	})
+	if code != 0 {
+		t.Fatalf("Observe exit = %d, stderr=%s", code, stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) != "alloc-ok" {
+		t.Fatalf("stdout = %q, want alloc-ok", stdout.String())
+	}
+
+	st, err := store.Open(home, 20, 90)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	shadows, err := st.ReadShadow()
+	if err != nil || len(shadows) != 1 {
+		t.Fatalf("ReadShadow = (%v, %v), want 1 entry", shadows, err)
+	}
+	if shadows[0].PeakMB < 55 {
+		t.Fatalf("observed PeakMB = %d, want >= 55 MB for 64 MiB touched buffer", shadows[0].PeakMB)
+	}
+	if len(st.Records()) != 1 {
+		t.Fatalf("expected samples.json to be populated with 1 key, got %d", len(st.Records()))
+	}
+}
+
+func TestShadowLeasesVisibleToObserveQueryWithoutBlockingLiveJobs(t *testing.T) {
+	home := t.TempDir()
+	cfg := config.Config{
+		HomeDir:         home,
+		BudgetGB:        2.0,
+		MinFreePct:      25,
+		SettleSec:       0,
+		PollSec:         1,
+		Policy:          config.PolicyStatic,
+		MinSamples:      3,
+		P90SafetyMargin: 1.10,
+		SampleKeep:      20,
+		SampleDecayDays: 90,
+		DaemonIdleSec:   60,
+	}
+
+	srv, err := daemon.NewServer(daemon.ServerOptions{
+		Config:      cfg,
+		IdleTimeout: 30 * time.Second,
+		TickEvery:   100 * time.Millisecond,
+		ReadMetrics: func() (platform.MemoryMetrics, error) {
+			return platform.MemoryMetrics{
+				FreePct:    50,
+				Pressure:   platform.PressureNormal,
+				TotalBytes: 16 * 1024 * 1024 * 1024,
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	srvDone := make(chan error, 1)
+	go func() { srvDone <- srv.Serve(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-srvDone
+	})
+
+	// Register a 1.5 GB shadow lease in another session.
+	cfgOtherSession := cfg
+	cfgOtherSession.Session = "session-stack"
+	ObserveShadowAcquire(cfgOtherSession, "local-stack", "stack", 0, time.Hour, "cli")
+
+	// A 1.0 GB observe run in a different session sees the 1.5 GB shadow lease (1.5 + 1.0 > 2.0 -> wouldAdmit=false).
+	cfgRunSession := cfg
+	cfgRunSession.Session = "session-worker"
+	var out bytes.Buffer
+	code := Observe(cfgRunSession, ObserveOptions{
+		Label:  "browser-job",
+		Class:  "browser",
+		Argv:   []string{"sh", "-c", "echo ok"},
+		Cwd:    home,
+		Stdout: &out,
+	})
+	if code != 0 {
+		t.Fatalf("Observe exit = %d", code)
+	}
+
+	st, _ := store.Open(home, 20, 90)
+	shadows, _ := st.ReadShadow()
+	if len(shadows) != 1 || shadows[0].BerthWouldAdmit {
+		t.Fatalf("expected counterfactual wouldAdmit=false due to shadow lease, got %+v", shadows)
+	}
+	if !strings.Contains(shadows[0].BerthWaitReason, "1.5 GB") {
+		t.Fatalf("expected shadow wait reason to show 1.5 GB weight, got %q", shadows[0].BerthWaitReason)
+	}
+
+	// Real `berth release --label local-stack` must NOT remove a shadow lease.
+	var relOut, relErr bytes.Buffer
+	_ = Release(cfgOtherSession, "local-stack", false, &relOut, &relErr)
+	if leases, err := st.LoadLiveLeases(time.Now().UTC()); err != nil || len(leases) != 1 || !leases[0].Shadow {
+		t.Fatalf("expected real release to leave shadow lease intact, got leases=%+v err=%v", leases, err)
+	}
+
+	// Meanwhile, a REAL scheduled exec of 1.0 GB must NOT be blocked by the shadow lease!
+	var execOut, execErr bytes.Buffer
+	execCode := Exec(cfgRunSession, ExecOptions{
+		Label:  "live-browser",
+		Class:  "browser",
+		Wait:   2 * time.Second,
+		Argv:   []string{"sh", "-c", "echo live-ok"},
+		Cwd:    home,
+		Stdout: &execOut,
+		Stderr: &execErr,
+	})
+	if execCode != 0 || strings.TrimSpace(execOut.String()) != "live-ok" {
+		t.Fatalf("expected real exec to ignore shadow lease, got code=%d out=%q err=%q", execCode, execOut.String(), execErr.String())
+	}
+
+	// Releasing the shadow lease makes subsequent observe_query see wouldAdmit=true.
+	ObserveShadowRelease(cfgOtherSession, "local-stack")
+	code = Observe(cfgRunSession, ObserveOptions{
+		Label:  "browser-job-2",
+		Class:  "browser",
+		Argv:   []string{"sh", "-c", "echo ok2"},
+		Cwd:    home,
+		Stdout: &out,
+	})
+	if code != 0 {
+		t.Fatalf("second Observe exit = %d", code)
+	}
+	shadows, _ = st.ReadShadow()
+	if len(shadows) != 2 || !shadows[1].BerthWouldAdmit {
+		t.Fatalf("expected wouldAdmit=true after shadow lease release, got %+v", shadows)
+	}
+}
+
+// Scenario S16: generic shadow-mode wrapper fails open cleanly when berth binary is missing
+// or broken, still executing the wrapped command and returning its exact output & exit code.
+func TestShadowWrapperFailsOpenWhenBerthMissingOrBroken(t *testing.T) {
+	tmp := t.TempDir()
+	// Generic open-source fail-open wrapper snippet (mirrors how shadow-mode callers invoke berth observe).
+	wrapper := filepath.Join(tmp, "shadow-wrap.sh")
+	script := `#!/bin/sh
+BERTH_BIN="${BERTH_BIN:-}"
+if [ -n "$BERTH_BIN" ] && [ -x "$BERTH_BIN" ]; then
+  "$BERTH_BIN" observe --label "test" --class small -- "$@"
+  rc=$?
+  # Only fall back if berth itself failed to launch (126/127); preserve real command exit codes.
+  if [ "$rc" -ne 126 ] && [ "$rc" -ne 127 ]; then
+    exit "$rc"
+  fi
+fi
+exec "$@"
+`
+	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: berth binary does not exist -> falls back cleanly to direct execution.
+	cmd := exec.Command(wrapper, "echo", "ok")
+	cmd.Env = append(os.Environ(), "BERTH_BIN="+filepath.Join(tmp, "nonexistent-berth"))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("missing berth wrapper failed: %v (out=%s)", err, string(out))
+	}
+	if strings.TrimSpace(string(out)) != "ok" {
+		t.Fatalf("output = %q, want ok", string(out))
+	}
+
+	// Case 2: berth binary is corrupted / non-executable -> falls back cleanly.
+	broken := filepath.Join(tmp, "broken-berth")
+	if err := os.WriteFile(broken, []byte("not-a-binary"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd2 := exec.Command(wrapper, "echo", "ok")
+	cmd2.Env = append(os.Environ(), "BERTH_BIN="+broken)
+	out2, err := cmd2.CombinedOutput()
+	if err != nil {
+		t.Fatalf("broken berth wrapper failed: %v (out=%s)", err, string(out2))
+	}
+	if strings.TrimSpace(string(out2)) != "ok" {
+		t.Fatalf("output = %q, want ok", string(out2))
+	}
+}

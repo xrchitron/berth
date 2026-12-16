@@ -94,6 +94,8 @@ type ShadowEntry struct {
 	PeakMB              int       `json:"peakMB"`
 	DurationMs          int64     `json:"durationMs"`
 	Outcome             string    `json:"outcome"`
+	PressureAtStart     string    `json:"pressureAtStart,omitempty"`
+	PressureAtEnd       string    `json:"pressureAtEnd,omitempty"`
 }
 
 // EstimateRequest specifies the inputs for memory weight estimation.

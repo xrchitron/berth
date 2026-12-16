@@ -138,10 +138,14 @@ type TelemetrySummary struct {
 
 // ShadowSummary aggregates Shadow Mode counterfactual runs.
 type ShadowSummary struct {
-	TotalRuns      int                 `json:"totalRuns"`
-	CoveragePct    float64             `json:"coveragePct"`
-	WouldWaitCount int                 `json:"wouldWaitCount"`
-	Recent         []store.ShadowEntry `json:"recent"`
+	TotalRuns           int                 `json:"totalRuns"`
+	CoveragePct         float64             `json:"coveragePct"`
+	WouldWaitCount      int                 `json:"wouldWaitCount"`
+	AvgSavedWeightMB    int                 `json:"avgSavedWeightMB"`
+	AvgWaitDeltaMs      int64               `json:"avgWaitDeltaMs"`
+	CriticalExcursions  int                 `json:"criticalExcursions"`
+	FootprintSuccessPct float64             `json:"footprintSuccessPct"`
+	Recent              []store.ShadowEntry `json:"recent"`
 }
 
 // StatsResponse is the JSON schema returned by `berth stats --json`.

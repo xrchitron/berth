@@ -138,21 +138,41 @@ func summarizeShadow(entries []store.ShadowEntry, cutoff time.Time) ShadowSummar
 	if len(filtered) == 0 {
 		return summary
 	}
-	var covered, measured int
+	var covered, measured, peakCount, savedCount int
+	var sumSavedWeightMB int64
+	var sumWaitDeltaMs int64
 	for _, e := range filtered {
 		if !e.BerthWouldAdmit {
 			summary.WouldWaitCount++
+		} else {
+			sumWaitDeltaMs += e.HeavyRunWaitMs
 		}
-		if e.PeakMB > 0 && e.BerthEstimateMB > 0 {
-			measured++
-			if float64(e.PeakMB) <= float64(e.BerthEstimateMB)*1.10 {
-				covered++
+		if e.PressureAtEnd == "critical" {
+			summary.CriticalExcursions++
+		}
+		if e.PeakMB > 0 {
+			peakCount++
+			if e.BerthEstimateMB > 0 {
+				measured++
+				if float64(e.PeakMB) <= float64(e.BerthEstimateMB)*1.10 {
+					covered++
+				}
 			}
+		}
+		if e.HeavyRunWeightMB > 0 && e.BerthEstimateMB > 0 {
+			savedCount++
+			sumSavedWeightMB += int64(e.HeavyRunWeightMB - e.BerthEstimateMB)
 		}
 	}
 	if measured > 0 {
 		summary.CoveragePct = math.Round(float64(covered)*1000.0/float64(measured)) / 10.0
 	}
+	if savedCount > 0 {
+		summary.AvgSavedWeightMB = int(sumSavedWeightMB / int64(savedCount))
+	}
+	summary.AvgWaitDeltaMs = sumWaitDeltaMs / int64(len(filtered))
+	summary.FootprintSuccessPct = math.Round(float64(peakCount)*1000.0/float64(len(filtered))) / 10.0
+
 	start := len(filtered) - 10
 	if start < 0 {
 		start = 0

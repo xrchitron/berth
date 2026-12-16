@@ -315,9 +315,11 @@ func (s *Scheduler) EvaluateQueue(metrics platform.MemoryMetrics, now time.Time)
 }
 
 // SimulateAdmit evaluates whether req would be admitted right now without mutating scheduler state
-// (used by Shadow Mode observe_query).
+// (used by Shadow Mode observe_query). Unlike live scheduling, it also considers shadow leases
+// so counterfactual telemetry reflects active legacy stacks without affecting real jobs.
 func (s *Scheduler) SimulateAdmit(req Request, metrics platform.MemoryMetrics, now time.Time) (wouldAdmit bool, reason string) {
-	if s.matchingLease(req) != nil {
+	s.PruneExpired(now)
+	if s.matchingLeaseIncludeShadow(req) != nil {
 		return true, ""
 	}
 	if len(s.queue) > 0 {
@@ -326,8 +328,58 @@ func (s *Scheduler) SimulateAdmit(req Request, metrics platform.MemoryMetrics, n
 			return false, fmt.Sprintf("queued behind \"%s\"", head.Label)
 		}
 	}
-	ok, why, _ := s.canAdmit(req, metrics, now)
+	ok, why, _ := s.canAdmitWithShadow(req, metrics, now, true)
 	return ok, why
+}
+
+// UpsertShadowLease records or renews a shadow stack lease (marked Shadow=true) so observe_query
+// sees stack occupancy without interfering with live scheduled jobs.
+func (s *Scheduler) UpsertShadowLease(req Request, now time.Time) Holder {
+	s.PruneExpired(now)
+	for _, h := range s.holders {
+		if h.Mode == ModeAcquire && h.Shadow && h.Label == req.Label {
+			h.ExpiresAt = now.Add(req.TTL)
+			if req.EstimateMB > 0 {
+				h.EstimateMB = req.EstimateMB
+			}
+			if req.SessionID != "" {
+				h.SessionID = req.SessionID
+			}
+			return *h
+		}
+	}
+	id := s.nextID
+	s.nextID++
+	h := &Holder{
+		ID:             id,
+		Mode:           ModeAcquire,
+		Label:          req.Label,
+		EstimateMB:     req.EstimateMB,
+		EstimateSource: req.EstimateSource,
+		Source:         req.Source,
+		SessionID:      req.SessionID,
+		Since:          now,
+		ExpiresAt:      now.Add(req.TTL),
+		Shadow:         true,
+	}
+	s.holders = append(s.holders, h)
+	return *h
+}
+
+// ReleaseShadowLease removes shadow acquire leases matching label.
+func (s *Scheduler) ReleaseShadowLease(label string, now time.Time) bool {
+	s.PruneExpired(now)
+	released := false
+	kept := s.holders[:0]
+	for _, h := range s.holders {
+		if h.Mode == ModeAcquire && h.Shadow && h.Label == label {
+			released = true
+			continue
+		}
+		kept = append(kept, h)
+	}
+	s.holders = kept
+	return released
 }
 
 // UpdateUsage updates the live observed physical footprint of an active holder.
@@ -358,7 +410,7 @@ func (s *Scheduler) ReleaseLeaseByLabel(label string, now time.Time) (released b
 	var others []string
 	kept := s.holders[:0]
 	for _, h := range s.holders {
-		if h.Mode == ModeAcquire && h.Label == label {
+		if h.Mode == ModeAcquire && !h.Shadow && h.Label == label {
 			released = true
 			continue
 		}
@@ -490,6 +542,21 @@ func (s *Scheduler) matchingLease(req Request) *Holder {
 	return nil
 }
 
+func (s *Scheduler) matchingLeaseIncludeShadow(req Request) *Holder {
+	for _, h := range s.holders {
+		if h.Mode != ModeAcquire {
+			continue
+		}
+		if h.Label == req.Label {
+			return h
+		}
+		if req.Mode == ModeExec && req.SessionID != "" && h.SessionID == req.SessionID {
+			return h
+		}
+	}
+	return nil
+}
+
 func (s *Scheduler) addHolder(req Request, now time.Time, inheritedFrom string) Holder {
 	id := s.nextID
 	s.nextID++
@@ -554,6 +621,10 @@ func (s *Scheduler) waiterStatus(token uint64, metrics platform.MemoryMetrics, n
 }
 
 func (s *Scheduler) canAdmit(req Request, metrics platform.MemoryMetrics, now time.Time) (bool, string, time.Duration) {
+	return s.canAdmitWithShadow(req, metrics, now, false)
+}
+
+func (s *Scheduler) canAdmitWithShadow(req Request, metrics platform.MemoryMetrics, now time.Time, includeShadow bool) (bool, string, time.Duration) {
 	poll := time.Duration(s.cfg.PollSec) * time.Second
 	if poll <= 0 {
 		poll = 60 * time.Second
@@ -564,10 +635,17 @@ func (s *Scheduler) canAdmit(req Request, metrics platform.MemoryMetrics, now ti
 	var heldDescs []string
 
 	for _, h := range s.holders {
-		if h.InheritedFrom != "" || h.Shadow {
+		if h.InheritedFrom != "" {
 			continue
 		}
-		heldMB += h.EffectiveMB()
+		if h.Shadow && !includeShadow {
+			continue
+		}
+		weight := h.EffectiveMB()
+		if h.Shadow && includeShadow {
+			weight = h.EstimateMB
+		}
+		heldMB += weight
 		if h.Since.After(newest) {
 			newest = h.Since
 		}
@@ -641,7 +719,11 @@ func (s *Scheduler) estimateWaitETA(now time.Time, retry time.Duration) int {
 
 func describeHolder(h Holder, now time.Time) string {
 	age := FormatDurationShort(now.Sub(h.Since))
-	weight := config.FormatGB(h.EffectiveMB())
+	weightMB := h.EffectiveMB()
+	if h.Shadow {
+		weightMB = h.EstimateMB
+	}
+	weight := config.FormatGB(weightMB)
 	if h.Mode == ModeAcquire {
 		rem := FormatDurationShort(h.ExpiresAt.Sub(now))
 		return fmt.Sprintf("\"%s\" (%s GB, acquire, held %s, expires in %s)", h.Label, weight, age, rem)
