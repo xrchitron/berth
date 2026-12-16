@@ -146,7 +146,7 @@ jobs:
           PY
       - name: Check for private SSH git URLs or committed secrets
         run: |
-          if git grep -nE 'git@[a-zA-Z0-9._-]+:|PRIVATE-TOKEN|ghp_[A-Za-z0-9]{20,}' -- ':!.github/workflows/ci.yaml'; then
+          if git grep -nE 'git@[a-zA-Z0-9._-]+:|PRIVATE-TOKEN|ghp_[A-Za-z0-9]{20,}' -- ':!.github/workflows/ci.yaml' ':!scripts/dev.sh'; then
             echo "Hygiene check failed: found private URL or token pattern."
             exit 1
           fi

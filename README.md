@@ -193,6 +193,8 @@ Default scaling across common host RAM sizes (when `config.json`, `BERTH_BUDGET_
 
 ## Development & Verification
 
+See [CONTRIBUTING.md](./CONTRIBUTING.md) for the full worktree + symlink development workflow (`make setup-worktree`, `make test-sandbox`, `make dev-use` / `make dev-main`, and `make release`).
+
 ```sh
 # Go core, daemon, and TUI tests (zero-CGO + race detector)
 CGO_ENABLED=0 go vet ./...
