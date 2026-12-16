@@ -39,7 +39,7 @@ title = "Berth: Open Dashboard (Popup)"
 description = "Open the interactive Berth TUI in a floating popup."
 contexts = ["global"]
 platforms = ["macos", "linux"]
-command = ["sh", "scripts/herdr-berth.sh", "open-popup"]
+command = ["/bin/sh", "-c", "exec \"${HERDR_PLUGIN_ROOT:-.}/scripts/herdr-berth.sh\" open-popup"]
 
 [[actions]]
 id = "open-split"
@@ -47,7 +47,7 @@ title = "Berth: Open Dashboard (Split)"
 description = "Open the interactive Berth TUI in a split pane beside the current work."
 contexts = ["global"]
 platforms = ["macos", "linux"]
-command = ["sh", "scripts/herdr-berth.sh", "open-split"]
+command = ["/bin/sh", "-c", "exec \"${HERDR_PLUGIN_ROOT:-.}/scripts/herdr-berth.sh\" open-split"]
 
 [[actions]]
 id = "setup"
@@ -55,7 +55,7 @@ title = "Berth: Install Agent Hooks & Skills"
 description = "Run `berth setup` to configure Claude Code, Codex, and Antigravity hooks and skills."
 contexts = ["global"]
 platforms = ["macos", "linux"]
-command = ["sh", "scripts/herdr-berth.sh", "setup"]
+command = ["/bin/sh", "-c", "exec \"${HERDR_PLUGIN_ROOT:-.}/scripts/herdr-berth.sh\" setup"]
 
 [[actions]]
 id = "doctor"
@@ -63,4 +63,4 @@ title = "Berth: Run Doctor Diagnostics"
 description = "Run `berth doctor` to verify OS memory metrics, daemon health, hooks, and skills."
 contexts = ["global"]
 platforms = ["macos", "linux"]
-command = ["sh", "scripts/herdr-berth.sh", "doctor"]
+command = ["/bin/sh", "-c", "exec \"${HERDR_PLUGIN_ROOT:-.}/scripts/herdr-berth.sh\" doctor"]

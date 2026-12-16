@@ -131,10 +131,27 @@ class BerthCliClient(
     fun buildExecEnv(configuredBerthHome: String = ""): Map<String, String> {
         val berthHome = resolveBerthHome(configuredBerthHome)
         val result = LinkedHashMap<String, String>(env)
-        if (result["HOME"].isNullOrBlank() && userHome.isNotBlank()) {
-            result["HOME"] = userHome
+        val effectiveHome = result["HOME"]?.takeIf { it.isNotBlank() } ?: userHome
+        if (effectiveHome.isNotBlank()) {
+            result["HOME"] = effectiveHome
         }
         result["BERTH_HOME"] = berthHome
+
+        val pathEntries = LinkedHashSet<String>()
+        pathEntries.add(Path.of(berthHome, "bin").toString())
+        for (dir in env["PATH"].orEmpty().split(File.pathSeparatorChar)) {
+            val trimmed = dir.trim()
+            if (trimmed.isNotEmpty()) {
+                pathEntries.add(trimmed)
+            }
+        }
+        if (effectiveHome.isNotBlank()) {
+            pathEntries.add(Path.of(effectiveHome, ".local", "bin").toString())
+            pathEntries.add(Path.of(effectiveHome, "go", "bin").toString())
+        }
+        pathEntries.add("/opt/homebrew/bin")
+        pathEntries.add("/usr/local/bin")
+        result["PATH"] = pathEntries.joinToString(File.pathSeparator)
         return result
     }
 

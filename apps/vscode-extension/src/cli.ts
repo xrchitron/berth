@@ -204,12 +204,27 @@ export function buildExecEnv(
 ): { berthHome: string; env: Record<string, string | undefined> } {
   const homeDir = deps.homedir()
   const berthHome = resolveBerthHome(deps.env, deps.platform, homeDir, configuredBerthHome)
+  const pathEntries: string[] = [path.join(berthHome, 'bin')]
+  for (const dir of (deps.env.PATH ?? '').split(path.delimiter)) {
+    const trimmed = dir.trim()
+    if (trimmed) {
+      pathEntries.push(trimmed)
+    }
+  }
+  pathEntries.push(
+    path.join(homeDir, '.local', 'bin'),
+    path.join(homeDir, 'go', 'bin'),
+    '/opt/homebrew/bin',
+    '/usr/local/bin'
+  )
+  const mergedPath = [...new Set(pathEntries.filter(Boolean))].join(path.delimiter)
   return {
     berthHome,
     env: {
       ...deps.env,
       HOME: deps.env.HOME || homeDir,
-      BERTH_HOME: berthHome
+      BERTH_HOME: berthHome,
+      PATH: mergedPath
     }
   }
 }

@@ -38,6 +38,8 @@ resolve_berth_bin() {
     "${XDG_DATA_HOME:-$HOME/.local/share}/berth/bin/berth"
     "$HOME/.local/bin/berth"
     "$HOME/go/bin/berth"
+    "/opt/homebrew/bin/berth"
+    "/usr/local/bin/berth"
   )
 
   local c

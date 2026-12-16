@@ -2,10 +2,12 @@ package com.github.xrchitron.berth
 
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.wm.ToolWindowManager
+import com.intellij.util.concurrency.AppExecutorUtil
 import org.jetbrains.plugins.terminal.TerminalToolWindowManager
 import java.awt.datatransfer.StringSelection
 
@@ -14,35 +16,40 @@ object BerthTerminalLauncher {
 
     fun openBerthTop(project: Project) {
         val service = BerthService.getInstance()
-        val (binaryPath, berthHome) = service.currentBinaryAndHome()
-        if (binaryPath.isNullOrBlank()) {
-            service.notifyBalloon(
-                project,
-                "Berth binary is not installed. Run Tools -> Berth -> Install / Update Berth Binary first.",
-                ok = false
-            )
-            return
-        }
+        AppExecutorUtil.getAppExecutorService().execute {
+            val (binaryPath, berthHome) = service.currentBinaryAndHome()
+            ApplicationManager.getApplication().invokeLater {
+                if (project.isDisposed) return@invokeLater
+                if (binaryPath.isNullOrBlank()) {
+                    service.notifyBalloon(
+                        project,
+                        "Berth binary is not installed. Run Tools -> Berth -> Install / Update Berth Binary first.",
+                        ok = false
+                    )
+                    return@invokeLater
+                }
 
-        val command = if (berthHome.isNotBlank()) {
-            "BERTH_HOME=${shellQuote(berthHome)} ${shellQuote(binaryPath)} top"
-        } else {
-            "${shellQuote(binaryPath)} top"
-        }
+                val command = if (berthHome.isNotBlank()) {
+                    "BERTH_HOME=${shellQuote(berthHome)} ${shellQuote(binaryPath)} top"
+                } else {
+                    "${shellQuote(binaryPath)} top"
+                }
 
-        val launched = runCatching {
-            OptionalTerminalBridge.open(project, command)
-        }.getOrDefault(false)
+                val launched = runCatching {
+                    OptionalTerminalBridge.open(project, command)
+                }.getOrDefault(false)
 
-        if (!launched) {
-            runCatching {
-                CopyPasteManager.getInstance().setContents(StringSelection(command))
+                if (!launched) {
+                    runCatching {
+                        CopyPasteManager.getInstance().setContents(StringSelection(command))
+                    }
+                    service.notifyBalloon(
+                        project,
+                        "Terminal plugin unavailable. Copied command to clipboard: $command",
+                        ok = true
+                    )
+                }
             }
-            service.notifyBalloon(
-                project,
-                "Terminal plugin unavailable. Copied command to clipboard: $command",
-                ok = true
-            )
         }
     }
 }

@@ -50,7 +50,7 @@ export interface VsCodeHostAdapter {
   updateStatusBar(snapshot: StatusBarSnapshot): void
   postWebviewMessage(message: HostToWebviewMessage): void
   focusSidebar(): Promise<void>
-  openTuiTerminal(binaryPath: string, berthHome: string): void
+  openTuiTerminal(binaryPath: string, berthHome: string, env?: Record<string, string | undefined>): void
   showInfo(message: string): void
   showWarning(message: string): void
   showError(message: string): void
@@ -72,6 +72,14 @@ function clampPollInterval(raw: number): number {
 function errorMessage(err: unknown): string {
   if (err instanceof Error) return err.message
   return String(err)
+}
+
+function isValidTab(tab: unknown): tab is PanelTabId {
+  return tab === 'queue' || tab === 'weights' || tab === 'telemetry' || tab === 'setup'
+}
+
+function isValidSortColumn(col: unknown): col is LearnedSort['column'] {
+  return col === 'command' || col === 'estimate' || col === 'samples' || col === 'lastPeak' || col === 'source'
 }
 
 export class BerthController {
@@ -205,6 +213,9 @@ export class BerthController {
     const { berthHome, env } = buildExecEnv(this.deps, this.config.berthHome)
     const binaryPath = findBerthBinary(this.deps, this.config.binaryPath, this.config.berthHome)
     const binary = await inspectBinary(this.deps, binaryPath, berthHome, env)
+    if (this.disposed) {
+      return this.state
+    }
 
     if (!binaryPath || binary.status === 'missing' || binary.status === 'unsupported') {
       const statusBar = deriveStatusBar(binary, null, null)
@@ -235,6 +246,9 @@ export class BerthController {
         .catch((err: unknown) => ({ error: errorMessage(err) })),
       shouldRunDoctor ? fetchDoctor(this.deps, binaryPath, env) : Promise.resolve(this.state.doctor)
     ])
+    if (this.disposed) {
+      return this.state
+    }
 
     let nextStatus = null
     let nextStats = this.state.stats
@@ -288,10 +302,12 @@ export class BerthController {
         }
         return
       case 'selectTab':
+        if (!isValidTab(message.tab)) return
         this.activeTab = message.tab
         this.pushRender()
         return
       case 'sortLearned':
+        if (!isValidSortColumn(message.column)) return
         if (this.learnedSort.column === message.column) {
           this.learnedSort = {
             column: message.column,
@@ -336,14 +352,14 @@ export class BerthController {
   }
 
   public async openTui(): Promise<void> {
-    const { berthHome } = buildExecEnv(this.deps, this.config.berthHome)
+    const { berthHome, env } = buildExecEnv(this.deps, this.config.berthHome)
     const binaryPath =
       this.state.binary.path ?? findBerthBinary(this.deps, this.config.binaryPath, this.config.berthHome)
     if (!binaryPath) {
       this.host.showWarning('Berth binary is not installed yet. Run "Berth: Install / Update Berth Binary" first.')
       return
     }
-    this.host.openTuiTerminal(binaryPath, berthHome)
+    this.host.openTuiTerminal(binaryPath, berthHome, env)
   }
 
   public async installBinary(): Promise<ActionResult> {

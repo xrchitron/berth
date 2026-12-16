@@ -29,12 +29,13 @@ class BerthSidebarViewProvider implements vscode.WebviewViewProvider {
     const initialBody = this.controller?.getCurrentBodyHtml() ?? ''
     webviewView.webview.html = buildWebviewDocument(nonce, initialBody)
 
-    webviewView.webview.onDidReceiveMessage((raw: unknown) => {
+    const msgSub = webviewView.webview.onDidReceiveMessage((raw: unknown) => {
       if (!this.controller || !raw || typeof raw !== 'object') return
       void this.controller.handleWebviewMessage(raw as WebviewToHostMessage)
     })
 
     webviewView.onDidDispose(() => {
+      msgSub.dispose()
       if (this.view === webviewView) {
         this.view = null
       }
@@ -84,17 +85,24 @@ export function activate(context: vscode.ExtensionContext): void {
     async focusSidebar(): Promise<void> {
       await vscode.commands.executeCommand('berth.sidebarView.focus')
     },
-    openTuiTerminal(binaryPath: string, berthHome: string): void {
+    openTuiTerminal(binaryPath: string, berthHome: string, env?: Record<string, string | undefined>): void {
       const existing = vscode.window.terminals.find((t) => t.name === TUI_TERMINAL_NAME)
       if (existing) {
         existing.show()
         return
       }
+      const termEnv: Record<string, string | null | undefined> = {}
+      if (berthHome) {
+        termEnv.BERTH_HOME = berthHome
+      }
+      if (env?.PATH) {
+        termEnv.PATH = env.PATH
+      }
       const terminal = vscode.window.createTerminal({
         name: TUI_TERMINAL_NAME,
         shellPath: binaryPath,
         shellArgs: ['top'],
-        env: berthHome ? { BERTH_HOME: berthHome } : undefined
+        env: Object.keys(termEnv).length > 0 ? termEnv : undefined
       })
       terminal.show()
     },

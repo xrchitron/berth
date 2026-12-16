@@ -47,7 +47,7 @@ func Run(ctx context.Context, backend Backend, opts Options) error {
 		if f, ok := opts.Stdout.(*os.File); ok {
 			outFD = int(f.Fd())
 		} else {
-			outFD = int(os.Stdout.Fd())
+			outFD = -1
 		}
 	}
 

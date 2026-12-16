@@ -11,13 +11,21 @@ resolve_berth() {
     printf '%s\n' "$BERTH_BIN"
     return 0
   fi
+  if [ -x "$PLUGIN_ROOT/bin/berth" ]; then
+    printf '%s\n' "$PLUGIN_ROOT/bin/berth"
+    return 0
+  fi
+  if [ -n "${BERTH_HOME:-}" ] && [ -x "$BERTH_HOME/bin/berth" ]; then
+    printf '%s\n' "$BERTH_HOME/bin/berth"
+    return 0
+  fi
   for cand in \
-    "$PLUGIN_ROOT/bin/berth" \
-    "${BERTH_HOME:-}/bin/berth" \
     "$HOME/Library/Application Support/berth/bin/berth" \
     "${XDG_DATA_HOME:-$HOME/.local/share}/berth/bin/berth" \
     "$HOME/.local/bin/berth" \
-    "$HOME/go/bin/berth"
+    "$HOME/go/bin/berth" \
+    "/opt/homebrew/bin/berth" \
+    "/usr/local/bin/berth"
   do
     if [ -n "$cand" ] && [ -x "$cand" ]; then
       printf '%s\n' "$cand"

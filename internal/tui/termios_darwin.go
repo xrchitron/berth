@@ -9,11 +9,17 @@ type termState struct {
 }
 
 func isTerminal(fd int) bool {
+	if fd < 0 {
+		return false
+	}
 	_, err := unix.IoctlGetTermios(fd, unix.TIOCGETA)
 	return err == nil
 }
 
 func terminalSize(fd int) (width, height int, ok bool) {
+	if fd < 0 {
+		return 0, 0, false
+	}
 	ws, err := unix.IoctlGetWinsize(fd, unix.TIOCGWINSZ)
 	if err != nil || ws.Col == 0 || ws.Row == 0 {
 		return 0, 0, false

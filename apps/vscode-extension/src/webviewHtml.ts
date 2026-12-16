@@ -160,7 +160,7 @@ function renderQueueTab(state: BerthViewState, vm: PanelViewModel, busy: string 
           .map((w) => {
             const queued = formatRelativeTime(w.queuedAtMs, vm.nowMs)
             return `<li class="list-item">
-              <div class="item-title">#${w.position} ${escapeHtml(w.label)}</div>
+              <div class="item-title">#${escapeHtml(String(w.position))} ${escapeHtml(w.label)}</div>
               <div class="item-sub muted small">${escapeHtml(w.reason)}</div>
               <div class="item-meta">
                 ${renderBadge(w.priority, w.priorityTone)}
@@ -190,7 +190,7 @@ function renderWeightsTab(vm: PanelViewModel, sort: LearnedSort, busy: string | 
   const header = `<div class="section-bar">
     <div>
       <div class="card-title">Learned P90 Weights</div>
-      <div class="muted xs">Physical process-tree peaks (min ${vm.minSamples} samples for P90).</div>
+      <div class="muted xs">Physical process-tree peaks (min ${escapeHtml(String(vm.minSamples))} samples for P90).</div>
     </div>
     <button class="btn btn-danger btn-xs" data-action="resetStats"${disabled}>${busy === 'reset' ? 'Resetting…' : 'Reset'}</button>
   </div>`
@@ -206,7 +206,7 @@ function renderWeightsTab(vm: PanelViewModel, sort: LearnedSort, busy: string | 
     .map(
       (row) => `<tr>
         <td class="col-cmd" title="${escapeHtml(row.command)}">${escapeHtml(row.command)}</td>
-        <td class="num">${row.samples}</td>
+        <td class="num">${escapeHtml(String(row.samples))}</td>
         <td class="num">${escapeHtml(row.estimate)}</td>
         <td class="num">${escapeHtml(row.lastPeak)}</td>
         <td class="num">${renderBadge(row.source, row.source === 'P90' ? 'success' : 'neutral')}</td>
@@ -437,7 +437,8 @@ export function renderPanelBody(
 }
 
 export function buildWebviewDocument(nonce: string, initialBodyHtml: string): string {
-  const csp = `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';`
+  const safeNonce = escapeHtml(nonce)
+  const csp = `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${safeNonce}';`
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -792,7 +793,7 @@ export function buildWebviewDocument(nonce: string, initialBodyHtml: string): st
 </head>
 <body>
   <div id="app">${initialBodyHtml}</div>
-  <script nonce="${nonce}">
+  <script nonce="${safeNonce}">
     (function () {
       const vscode = acquireVsCodeApi();
       const app = document.getElementById('app');

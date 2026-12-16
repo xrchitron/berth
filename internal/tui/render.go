@@ -776,7 +776,7 @@ func fitLine(s string, maxCols int) string {
 		}
 		r, sz := utf8.DecodeRuneInString(s[i:])
 		if cols+1 >= maxCols {
-			if maxCols > 1 {
+			if maxCols >= 1 {
 				b.WriteRune('…')
 			}
 			break

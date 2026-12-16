@@ -116,8 +116,8 @@ download_release() {
   say "downloading $asset from $base..."
   ok=1
   if fetch "$base/$asset" "$tmp/$asset" && fetch "$base/checksums.txt" "$tmp/checksums.txt"; then
-    expected=$(awk -v name="$asset" '$2 == name || $2 == "*" name {print $1; exit}' "$tmp/checksums.txt")
-    actual=$(sha256_file "$tmp/$asset")
+    expected=$(awk -v name="$asset" '$2 == name || $2 == "*" name {print tolower($1); exit}' "$tmp/checksums.txt")
+    actual=$(sha256_file "$tmp/$asset" | tr '[:upper:]' '[:lower:]')
     if [ -z "$expected" ]; then
       say "checksums.txt has no entry for $asset"
     elif [ "$expected" != "$actual" ]; then
@@ -133,12 +133,19 @@ download_release() {
 }
 
 reuse_existing() {
+  if [ -n "${BERTH_HOME:-}" ] && [ -x "$BERTH_HOME/bin/berth" ]; then
+    if install_atomic "$BERTH_HOME/bin/berth"; then
+      say "installed berth from existing binary at $BERTH_HOME/bin/berth"
+      return 0
+    fi
+  fi
   for cand in \
-    "${BERTH_HOME:-}/bin/berth" \
     "$HOME/Library/Application Support/berth/bin/berth" \
     "${XDG_DATA_HOME:-$HOME/.local/share}/berth/bin/berth" \
     "$HOME/.local/bin/berth" \
-    "$HOME/go/bin/berth"
+    "$HOME/go/bin/berth" \
+    "/opt/homebrew/bin/berth" \
+    "/usr/local/bin/berth"
   do
     if [ -n "$cand" ] && [ -x "$cand" ]; then
       if install_atomic "$cand"; then

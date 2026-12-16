@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import java.io.File
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
@@ -88,5 +89,25 @@ class BerthBinaryInstallerTest {
         }
 
         assertFalse(Files.exists(tmpDir.resolve("bin").resolve("berth")))
+    }
+
+    @Test
+    fun `propagates BERTH_HOME and GUI PATH fallbacks on macOS`() {
+        val client = BerthCliClient(
+            env = mapOf("PATH" to "/usr/bin:/bin"),
+            osName = "Mac OS X",
+            osArch = "aarch64",
+            userHome = "/Users/demo"
+        )
+        val execEnv = client.buildExecEnv()
+        val expectedHome = Path.of("/Users/demo", "Library", "Application Support", "berth").toString()
+        assertEquals(expectedHome, execEnv["BERTH_HOME"])
+        assertEquals("/Users/demo", execEnv["HOME"])
+
+        val pathEntries = execEnv["PATH"].orEmpty().split(File.pathSeparatorChar)
+        assertTrue(pathEntries.contains(Path.of(expectedHome, "bin").toString()))
+        assertTrue(pathEntries.contains(Path.of("/Users/demo", ".local", "bin").toString()))
+        assertTrue(pathEntries.contains("/opt/homebrew/bin"))
+        assertTrue(pathEntries.contains("/usr/local/bin"))
     }
 }

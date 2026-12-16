@@ -1,5 +1,3 @@
-import org.jetbrains.intellij.platform.gradle.TestFrameworkType
-
 plugins {
     id("java")
     id("org.jetbrains.kotlin.jvm") version "2.1.0"
@@ -27,7 +25,6 @@ dependencies {
             providers.gradleProperty("platformVersion")
         )
         bundledPlugin("org.jetbrains.plugins.terminal")
-        testFramework(TestFrameworkType.Platform)
     }
 
     testImplementation("org.junit.jupiter:junit-jupiter:5.11.4")
@@ -35,6 +32,8 @@ dependencies {
 }
 
 intellijPlatform {
+    buildSearchableOptions.set(false)
+
     pluginConfiguration {
         id.set("com.github.xrchitron.berth")
         name.set(providers.gradleProperty("pluginName"))

@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { describe, it } from 'node:test'
-import { createDefaultCliDeps, findBerthBinary } from '../src/cli'
+import { buildExecEnv, createDefaultCliDeps, findBerthBinary } from '../src/cli'
 import { BerthController, type QuickPickItemLike, type VsCodeHostAdapter } from '../src/controller'
 import type { BerthConfig, HostToWebviewMessage, StatusBarSnapshot } from '../src/types'
 
@@ -204,6 +204,24 @@ describe('BerthController with mock VS Code host', () => {
     } finally {
       controller.dispose()
     }
+  })
+
+  it('propagates BERTH_HOME and GUI PATH fallbacks on macOS when shell PATH is minimal', () => {
+    const { berthHome, env } = buildExecEnv({
+      env: { PATH: '/usr/bin:/bin' },
+      platform: 'darwin',
+      homedir: () => '/Users/demo'
+    })
+
+    assert.equal(berthHome, '/Users/demo/Library/Application Support/berth')
+    assert.equal(env.BERTH_HOME, '/Users/demo/Library/Application Support/berth')
+    assert.equal(env.HOME, '/Users/demo')
+
+    const parts = (env.PATH ?? '').split(path.delimiter)
+    assert.ok(parts.includes('/Users/demo/Library/Application Support/berth/bin'))
+    assert.ok(parts.includes('/Users/demo/.local/bin'))
+    assert.ok(parts.includes('/opt/homebrew/bin'))
+    assert.ok(parts.includes('/usr/local/bin'))
   })
 })
 

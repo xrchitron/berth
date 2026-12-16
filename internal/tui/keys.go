@@ -1,5 +1,7 @@
 package tui
 
+import "unicode/utf8"
+
 // KeyKind identifies a normalized terminal input event.
 type KeyKind int
 
@@ -79,6 +81,12 @@ func ParseKey(buf []byte) (Key, int) {
 	default:
 		if b >= 0x20 && b < 0x7f {
 			return Key{Kind: KeyRune, Rune: rune(b)}, 1
+		}
+		if b >= 0x80 && utf8.FullRune(buf) {
+			r, sz := utf8.DecodeRune(buf)
+			if r != utf8.RuneError || sz > 1 {
+				return Key{Kind: KeyRune, Rune: r}, sz
+			}
 		}
 		return Key{Kind: KeyNone}, 1
 	}

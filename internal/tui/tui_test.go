@@ -356,6 +356,7 @@ func TestParseKeyHandlesRawAndEscapeSequences(t *testing.T) {
 		{"shift-tab", []byte("\x1b[Z"), KeyShiftTab, 0, 3},
 		{"arrow left SS3", []byte("\x1bOD"), KeyLeft, 0, 3},
 		{"unknown CSI skipped", []byte("\x1b[15~"), KeyNone, 0, 5},
+		{"utf8 multibyte rune", []byte("測"), KeyRune, '測', len("測")},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -393,5 +394,22 @@ func TestRunOnceHonorsNoColorEnvAndSkipsAltScreen(t *testing.T) {
 	}
 	if !strings.Contains(rendered, "BERTH v0.1.0") || !strings.Contains(rendered, "dev-stack") {
 		t.Fatalf("unexpected --once snapshot output:\n%s", rendered)
+	}
+}
+
+func TestNonFileStdoutRendersSingleSnapshotWithoutEnteringRawMode(t *testing.T) {
+	backend := &stubBackend{snap: sampleSnapshot()}
+	var out bytes.Buffer
+
+	if err := Run(context.Background(), backend, Options{
+		Once:   false,
+		Width:  72,
+		Height: 20,
+		Stdout: &out,
+	}); err != nil {
+		t.Fatalf("Run(non-file stdout) failed: %v", err)
+	}
+	if strings.Contains(out.String(), "\x1b[?1049h") {
+		t.Fatalf("non-file stdout must not enter alternate screen")
 	}
 }
