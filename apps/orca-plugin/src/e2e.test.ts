@@ -4,6 +4,7 @@ import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, assert, describe, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
+import { PLUGIN_VERSION } from './install'
 import { createBerthWorker, type BerthWorkerController } from './main'
 import { buildPanelViewModel } from './view'
 
@@ -76,7 +77,7 @@ async function ensureCompiledBinaryBytes(): Promise<Buffer> {
       'build',
       '-trimpath',
       '-ldflags',
-      '-s -w -X github.com/xrchitron/berth/internal/version.Version=0.1.0',
+      `-s -w -X github.com/xrchitron/berth/internal/version.Version=${PLUGIN_VERSION}`,
       '-o',
       outBin,
       './cmd/berth'
@@ -237,12 +238,12 @@ describe('real Go binary <-> Orca plugin worker E2E integration', () => {
     const view = await worker.request('berth.view.get')
     assert.equal(view.error, null)
     assert.equal(view.binary.status, 'ready')
-    assert.equal(view.binary.version, '0.1.0')
+    assert.equal(view.binary.version, PLUGIN_VERSION)
     assert.equal(view.binary.path, sb.binaryPath)
 
     assert.ok(view.status)
     assert.equal(view.status.mode, 'daemon')
-    assert.equal(view.status.daemonVersion, '0.1.0')
+    assert.equal(view.status.daemonVersion, PLUGIN_VERSION)
     assert.equal(view.status.budgetMB, 4096)
     assert.equal(view.status.heldMB, 0)
     assert.equal(view.status.memory.freePct, 60)

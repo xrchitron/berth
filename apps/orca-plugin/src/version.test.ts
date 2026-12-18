@@ -35,7 +35,7 @@ describe('manifest version sync', () => {
     assert.ok(gradleVerMatch?.[1], 'apps/jetbrains-plugin/gradle.properties must define pluginVersion')
     assert.ok(jbConstMatch?.[1], 'BerthModels.kt must define PLUGIN_VERSION')
 
-    assert.equal(orca.version, '0.1.0')
+    assert.match(orca.version!, /^\d+\.\d+\.\d+$/)
     assert.equal(PLUGIN_VERSION, orca.version)
     assert.equal(herdrMatch[1], orca.version)
     assert.equal(vscodePkg.version, orca.version)

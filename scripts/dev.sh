@@ -186,14 +186,19 @@ activate_dir() {
   [ -d "$target_dir" ] || die "directory does not exist: $target_dir"
   [ -f "$target_dir/orca-plugin.json" ] || die "missing orca-plugin.json in $target_dir"
 
-  local base_ver slug short_sha dirty_suffix="" build_ver
+  local base_ver slug short_sha dirty_suffix="" exact_tag="" build_ver
   base_ver="$(read_manifest_version "$target_dir")"
   slug="$(branch_slug "$target_dir")"
   short_sha="$(git -C "$target_dir" rev-parse --short HEAD 2>/dev/null || echo unknown)"
   if [ -n "$(git -C "$target_dir" status --porcelain 2>/dev/null || true)" ]; then
     dirty_suffix=".dirty"
   fi
-  build_ver="${base_ver}-dev+${slug}.${short_sha}${dirty_suffix}"
+  exact_tag="$(git -C "$target_dir" describe --tags --exact-match HEAD 2>/dev/null || true)"
+  if [ -z "$dirty_suffix" ] && [ "$exact_tag" = "v${base_ver}" ]; then
+    build_ver="${base_ver}"
+  else
+    build_ver="${base_ver}-dev+${slug}.${short_sha}${dirty_suffix}"
+  fi
 
   local local_bin_dir="$HOME/.local/bin"
   local local_bin="$local_bin_dir/berth"
@@ -307,16 +312,31 @@ with open("apps/jetbrains-plugin/gradle.properties", "r", encoding="utf-8") as f
     jb_ver = re.search(r'^pluginVersion\s*=\s*(\S+)', f.read(), re.M)
 assert jb_ver, "gradle.properties missing pluginVersion"
 
+with open("apps/orca-plugin/src/install.ts", "r", encoding="utf-8") as f:
+    orca_const = re.search(r"^export const PLUGIN_VERSION\s*=\s*'([^']+)'", f.read(), re.M)
+assert orca_const, "apps/orca-plugin/src/install.ts missing PLUGIN_VERSION"
+
+with open("apps/vscode-extension/src/install.ts", "r", encoding="utf-8") as f:
+    vscode_const = re.search(r"^export const EXTENSION_VERSION\s*=\s*'([^']+)'", f.read(), re.M)
+assert vscode_const, "apps/vscode-extension/src/install.ts missing EXTENSION_VERSION"
+
+with open("apps/jetbrains-plugin/src/main/kotlin/com/github/xrchitron/berth/BerthModels.kt", "r", encoding="utf-8") as f:
+    jb_const = re.search(r'^const val PLUGIN_VERSION\s*=\s*"([^"]+)"', f.read(), re.M)
+assert jb_const, "BerthModels.kt missing PLUGIN_VERSION"
+
 versions = {
     "orca-plugin.json": manifest.get("version"),
     "herdr-plugin.toml": herdr_ver.group(1),
     "apps/vscode-extension/package.json": vscode_pkg.get("version"),
     "apps/jetbrains-plugin/gradle.properties": jb_ver.group(1),
+    "apps/orca-plugin/src/install.ts": orca_const.group(1),
+    "apps/vscode-extension/src/install.ts": vscode_const.group(1),
+    "BerthModels.kt": jb_const.group(1),
 }
 if len(set(versions.values())) != 1:
     sys.exit(f"Manifest version mismatch: {versions}")
 
-print(f"berth(dev): all 4 manifests verified at v{manifest['version']}.", file=sys.stderr)
+print(f"berth(dev): all manifests and installer constants verified at v{manifest['version']}.", file=sys.stderr)
 PY
 
   if git -C "$WORKTREE_ROOT" grep -nE 'git@[a-zA-Z0-9._-]+:|PRIVATE-TOKEN|ghp_[A-Za-z0-9]{20,}' -- ':!.github/workflows/ci.yaml' ':!scripts/dev.sh'; then
@@ -456,13 +476,26 @@ if update_regex("herdr-plugin.toml", r'^(version\s*=\s*")[^"]+(")', rf'\g<1>{ver
     touched.append("herdr-plugin.toml")
 if update_regex("apps/jetbrains-plugin/gradle.properties", r'^(pluginVersion\s*=\s*)\S+', rf'\g<1>{ver}'):
     touched.append("apps/jetbrains-plugin/gradle.properties")
+if update_regex("apps/orca-plugin/src/install.ts", r"^(export const PLUGIN_VERSION\s*=\s*')[^']+(')", rf"\g<1>{ver}\g<2>"):
+    touched.append("apps/orca-plugin/src/install.ts")
+if update_regex("apps/vscode-extension/src/install.ts", r"^(export const EXTENSION_VERSION\s*=\s*')[^']+(')", rf"\g<1>{ver}\g<2>"):
+    touched.append("apps/vscode-extension/src/install.ts")
+if update_regex("apps/jetbrains-plugin/src/main/kotlin/com/github/xrchitron/berth/BerthModels.kt", r'^(const val PLUGIN_VERSION\s*=\s*")[^"]+(")', rf'\g<1>{ver}\g<2>'):
+    touched.append("apps/jetbrains-plugin/src/main/kotlin/com/github/xrchitron/berth/BerthModels.kt")
 
 if touched:
     print("berth(dev): updated version in: " + ", ".join(touched), file=sys.stderr)
 PY
 
   if [ -n "$(git status --porcelain)" ]; then
-    git add orca-plugin.json herdr-plugin.toml apps/vscode-extension/package.json apps/jetbrains-plugin/gradle.properties
+    git add \
+      orca-plugin.json \
+      herdr-plugin.toml \
+      apps/vscode-extension/package.json \
+      apps/jetbrains-plugin/gradle.properties \
+      apps/orca-plugin/src/install.ts \
+      apps/vscode-extension/src/install.ts \
+      apps/jetbrains-plugin/src/main/kotlin/com/github/xrchitron/berth/BerthModels.kt
     [ -f apps/vscode-extension/package-lock.json ] && git add apps/vscode-extension/package-lock.json
     git commit -m "chore(release): v${ver}"
     say "committed chore(release): v${ver}"

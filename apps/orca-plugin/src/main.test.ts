@@ -1,5 +1,6 @@
 import { afterEach, assert, describe, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import { makeBusyQueueState, makeSetupNeededState } from './fixtures'
+import { PLUGIN_VERSION } from './install'
 import {
   candidateBinaryPaths,
   candidateOrcaCliPaths,
@@ -98,7 +99,7 @@ describe('Berth worker lifecycle, polling & actions', () => {
         isExecutable: (p) => p === '/tmp/berth-test/bin/berth',
         exec: async (_bin, args): Promise<ExecResult> => {
           if (args[0] === 'version') {
-            return { exitCode: 0, stdout: JSON.stringify({ version: '0.1.0' }), stderr: '' }
+            return { exitCode: 0, stdout: JSON.stringify({ version: PLUGIN_VERSION }), stderr: '' }
           }
           if (args[0] === 'status') {
             return { exitCode: 0, stdout: JSON.stringify(fixture.status), stderr: '' }
@@ -152,14 +153,14 @@ describe('Berth worker lifecycle, polling & actions', () => {
           installed = true
           return {
             binaryPath: '/tmp/berth-actions/bin/berth',
-            version: '0.1.0',
+            version: PLUGIN_VERSION,
             sha256: 'a'.repeat(64),
-            assetName: 'berth_0.1.0_darwin_arm64'
+            assetName: `berth_${PLUGIN_VERSION}_darwin_arm64`
           }
         },
         exec: async (_bin, args): Promise<ExecResult> => {
           calls.push([...args])
-          if (args[0] === 'version') return { exitCode: 0, stdout: '{"version":"0.1.0"}', stderr: '' }
+          if (args[0] === 'version') return { exitCode: 0, stdout: JSON.stringify({ version: PLUGIN_VERSION }), stderr: '' }
           if (args[0] === 'status') return { exitCode: 0, stdout: JSON.stringify(fixture.status), stderr: '' }
           if (args[0] === 'stats') return { exitCode: 0, stdout: JSON.stringify(fixture.stats), stderr: '' }
           if (args[0] === 'doctor') return { exitCode: 0, stdout: JSON.stringify(fixture.doctor), stderr: '' }

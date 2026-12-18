@@ -1,10 +1,13 @@
 import * as assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { describe, it } from 'node:test'
 import { buildExecEnv, createDefaultCliDeps, findBerthBinary } from '../src/cli'
 import { BerthController, type QuickPickItemLike, type VsCodeHostAdapter } from '../src/controller'
+import { EXTENSION_VERSION } from '../src/install'
 import type { BerthConfig, HostToWebviewMessage, StatusBarSnapshot } from '../src/types'
 
 interface RecordedHost {
@@ -85,13 +88,13 @@ describe('BerthController with mock VS Code host', () => {
       exec: async (_bin, args) => {
         calls.push([...args])
         if (args[0] === 'version') {
-          return { exitCode: 0, stdout: JSON.stringify({ version: '0.1.0' }), stderr: '' }
+          return { exitCode: 0, stdout: JSON.stringify({ version: EXTENSION_VERSION }), stderr: '' }
         }
         if (args[0] === 'status') {
           return {
             exitCode: 0,
             stdout: JSON.stringify({
-              daemonVersion: '0.1.0',
+              daemonVersion: EXTENSION_VERSION,
               mode: 'daemon',
               policy: 'learned',
               budgetMB: 4096,
@@ -154,7 +157,7 @@ describe('BerthController with mock VS Code host', () => {
             exitCode: 0,
             stdout: JSON.stringify({
               ok: true,
-              version: '0.1.0',
+              version: EXTENSION_VERSION,
               os: 'darwin',
               arch: 'arm64',
               berthHome: '/tmp/fake-berth',
@@ -230,15 +233,49 @@ describe('BerthController with mock VS Code host', () => {
 
 describe('Berth CLI E2E integration (isolated BERTH_HOME)', () => {
   const defaultDeps = createDefaultCliDeps()
-  const berthBin = process.env.BERTH_E2E_BIN?.trim() || findBerthBinary(defaultDeps)
 
   it('refreshes status, stats, and doctor against real berth binary in an isolated temp dir', async (t) => {
+    const tmpBerthHome = await mkdtemp(path.join(os.tmpdir(), 'berth-vscode-e2e-'))
+    let berthBin: string | null = process.env.BERTH_E2E_BIN?.trim() || null
+
     if (!berthBin) {
+      const repoRoot = [process.cwd(), path.resolve(process.cwd(), '..', '..')].find((d) =>
+        existsSync(path.join(d, 'go.mod'))
+      )
+      if (repoRoot) {
+        try {
+          const binDir = path.join(tmpBerthHome, 'bin')
+          await mkdir(binDir, { recursive: true })
+          const outBin = path.join(binDir, 'berth')
+          execFileSync(
+            'go',
+            [
+              'build',
+              '-trimpath',
+              '-ldflags',
+              `-s -w -X github.com/xrchitron/berth/internal/version.Version=${EXTENSION_VERSION}`,
+              '-o',
+              outBin,
+              './cmd/berth'
+            ],
+            { cwd: repoRoot, env: { ...process.env, CGO_ENABLED: '0' }, stdio: 'ignore' }
+          )
+          berthBin = outBin
+        } catch {
+          // Fall back to pre-installed binary when Go toolchain is unavailable (e.g. Node-only CI).
+        }
+      }
+      if (!berthBin) {
+        berthBin = findBerthBinary(defaultDeps)
+      }
+    }
+
+    if (!berthBin) {
+      await rm(tmpBerthHome, { recursive: true, force: true })
       t.skip('berth binary not installed in this environment')
       return
     }
 
-    const tmpBerthHome = await mkdtemp(path.join(os.tmpdir(), 'berth-vscode-e2e-'))
     const host = createMockHost({ binaryPath: berthBin, berthHome: tmpBerthHome })
     const controller = new BerthController(host.adapter, {
       env: { ...process.env, BERTH_HOME: tmpBerthHome, BERTH_NO_DAEMON: '1' },

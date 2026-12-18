@@ -133,16 +133,31 @@ jobs:
               jb_ver = re.search(r'^pluginVersion\s*=\s*(\S+)', f.read(), re.M)
           assert jb_ver, "gradle.properties missing pluginVersion"
 
+          with open("apps/orca-plugin/src/install.ts", "r", encoding="utf-8") as f:
+              orca_const = re.search(r"^export const PLUGIN_VERSION\s*=\s*'([^']+)'", f.read(), re.M)
+          assert orca_const, "apps/orca-plugin/src/install.ts missing PLUGIN_VERSION"
+
+          with open("apps/vscode-extension/src/install.ts", "r", encoding="utf-8") as f:
+              vscode_const = re.search(r"^export const EXTENSION_VERSION\s*=\s*'([^']+)'", f.read(), re.M)
+          assert vscode_const, "apps/vscode-extension/src/install.ts missing EXTENSION_VERSION"
+
+          with open("apps/jetbrains-plugin/src/main/kotlin/com/github/xrchitron/berth/BerthModels.kt", "r", encoding="utf-8") as f:
+              jb_const = re.search(r'^const val PLUGIN_VERSION\s*=\s*"([^"]+)"', f.read(), re.M)
+          assert jb_const, "BerthModels.kt missing PLUGIN_VERSION"
+
           versions = {
               "orca-plugin.json": manifest.get("version"),
               "herdr-plugin.toml": herdr_ver.group(1),
               "apps/vscode-extension/package.json": vscode_pkg.get("version"),
               "apps/jetbrains-plugin/gradle.properties": jb_ver.group(1),
+              "apps/orca-plugin/src/install.ts": orca_const.group(1),
+              "apps/vscode-extension/src/install.ts": vscode_const.group(1),
+              "BerthModels.kt": jb_const.group(1),
           }
           if len(set(versions.values())) != 1:
               sys.exit(f"Manifest version mismatch: {versions}")
 
-          print(f"All 4 manifests verified cleanly at v{manifest['version']}.")
+          print(f"All manifests and installer constants verified cleanly at v{manifest['version']}.")
           PY
       - name: Check for private SSH git URLs or committed secrets
         run: |
