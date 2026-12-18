@@ -184,3 +184,57 @@ func TestStoreLeasesAndRollingTelemetry(t *testing.T) {
 		t.Fatalf("telemetry.jsonl missing: %v", err)
 	}
 }
+
+func TestStoreLeasesRoundTripOwnerFieldsAndLegacyJSON(t *testing.T) {
+	home := t.TempDir()
+	st, err := store.Open(home, 20, 90)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// 1. Legacy v1 leases.json without ownerPid / ownerPidStart / detached loads cleanly.
+	legacyJSON := `{
+  "version": 1,
+  "leases": [
+    {
+      "id": 7,
+      "label": "legacy-stack",
+      "weightMB": 1536,
+      "sessionId": "claude:42|t0",
+      "since": "` + now.Format(time.RFC3339) + `",
+      "expiresAt": "` + now.Add(time.Hour).Format(time.RFC3339) + `"
+    }
+  ]
+}
+`
+	if err := os.WriteFile(filepath.Join(home, "leases.json"), []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loadedLegacy, err := st.LoadLiveLeases(now)
+	if err != nil {
+		t.Fatalf("LoadLiveLeases(legacy): %v", err)
+	}
+	if len(loadedLegacy) != 1 || loadedLegacy[0].Label != "legacy-stack" || loadedLegacy[0].OwnerPID != 0 || loadedLegacy[0].Detached {
+		t.Fatalf("unexpected legacy lease load: %+v", loadedLegacy)
+	}
+
+	// 2. New leases with OwnerPID / OwnerPIDStart and Detached round-trip accurately.
+	leases := []store.Lease{
+		{ID: 1, Label: "bound", WeightMB: 1536, SessionID: "agy:100|t1", OwnerPID: 100, OwnerPIDStart: "t1", Since: now, ExpiresAt: now.Add(time.Hour)},
+		{ID: 2, Label: "detached", WeightMB: 1536, SessionID: "agy:100|t1", Detached: true, Since: now, ExpiresAt: now.Add(time.Hour)},
+	}
+	if err := st.SaveLeases(leases); err != nil {
+		t.Fatalf("SaveLeases: %v", err)
+	}
+	loaded, err := st.LoadLiveLeases(now)
+	if err != nil || len(loaded) != 2 {
+		t.Fatalf("LoadLiveLeases = (%+v, %v)", loaded, err)
+	}
+	if loaded[0].OwnerPID != 100 || loaded[0].OwnerPIDStart != "t1" || loaded[0].Detached {
+		t.Fatalf("bound lease mismatch: %+v", loaded[0])
+	}
+	if loaded[1].OwnerPID != 0 || loaded[1].OwnerPIDStart != "" || !loaded[1].Detached {
+		t.Fatalf("detached lease mismatch: %+v", loaded[1])
+	}
+}

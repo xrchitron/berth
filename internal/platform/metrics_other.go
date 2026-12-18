@@ -11,6 +11,7 @@ func FootprintDiagnostics() (string, error)             { return "", ErrUnsuppor
 func ProcessTreeFootprint(int) (FootprintSample, error) { return FootprintSample{}, ErrUnsupportedOS }
 func ListProcessTree(int) []int                         { return nil }
 func PidStartTime(int) (string, error)                  { return "", ErrUnsupportedOS }
+func IsProcessPIDAlive(int) bool                        { return false }
 func IsProcessAlive(int, string) bool                   { return false }
 func MaxNiceValue() int                                 { return 19 }
 func CurrentProcessNice() (int, error)                  { return 0, ErrUnsupportedOS }
@@ -31,4 +32,4 @@ func (*FileLock) Close() error               { return ErrUnsupportedOS }
 func (*FileLock) ReadProgress() uint64       { return 0 }
 func (*FileLock) TouchProgress()             {}
 
-func lookupProcessInfo(int) (int, string, string, bool) { return 0, "", "", false }
+func lookupProcessDetails(int) (ProcessInfo, bool) { return ProcessInfo{}, false }

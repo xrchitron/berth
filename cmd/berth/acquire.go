@@ -104,6 +104,8 @@ func parseAcquireArgs(args []string) (runner.AcquireOptions, int) {
 				return acquireUsageErr("--source requires a value")
 			}
 			opts.Source = v
+		case "--detached":
+			opts.Detached = true
 		case "--no-daemon":
 			opts.NoDaemon = true
 		default:
@@ -127,5 +129,7 @@ func acquireUsageErr(msg string) (runner.AcquireOptions, int) {
 }
 
 func printAcquireUsage() {
-	fmt.Fprintln(os.Stderr, "Usage: berth acquire --label <name> [--class <class> | --gb <GB>] [--ttl <dur>] [--wait <dur>] [--source <agent>] [--no-daemon]")
+	fmt.Fprintln(os.Stderr, "Usage: berth acquire --label <name> [--class <class> | --gb <GB>] [--ttl <dur>] [--wait <dur>] [--source <agent>] [--detached] [--no-daemon]")
+	fmt.Fprintln(os.Stderr, "  By default, the lease auto-releases if the owning agent or interactive shell exits.")
+	fmt.Fprintln(os.Stderr, "  Pass --detached for long-lived stacks meant to outlive the current session (TTL-only).")
 }

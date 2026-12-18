@@ -95,6 +95,157 @@ func TestDetectSessionPrefersBerthSessionEnv(t *testing.T) {
 	if got := DetectSession(); got != "claude:9001|test-session" {
 		t.Fatalf("DetectSession() = %q, want claude:9001|test-session", got)
 	}
+	info := DetectSessionInfo()
+	if info.ID != "claude:9001|test-session" {
+		t.Fatalf("DetectSessionInfo().ID = %q, want claude:9001|test-session", info.ID)
+	}
+}
+
+func TestFindSessionInfoTiersAndShellFiltering(t *testing.T) {
+	lookupFrom := func(tree map[int]ProcessInfo) func(int) (ProcessInfo, bool) {
+		return func(pid int) (ProcessInfo, bool) {
+			p, ok := tree[pid]
+			return p, ok
+		}
+	}
+
+	t.Run("Tier 1 agent beats outer interactive shell", func(t *testing.T) {
+		tree := map[int]ProcessInfo{
+			600: {PPID: 500, TTY: "ttys003", Comm: "berth", Args: "berth acquire --label dev"},
+			500: {PPID: 400, TTY: "ttys003", Comm: "zsh", Args: "zsh -c berth acquire --label dev"},
+			400: {PPID: 300, TTY: "ttys000", Comm: "/usr/local/bin/claude", Args: "claude", StartTime: "Fri Dec 18 10:00:00 2026"},
+			300: {PPID: 200, TTY: "ttys000", Comm: "-zsh", Args: "-zsh", StartTime: "Fri Dec 18 09:00:00 2026"},
+			200: {PPID: 1, TTY: "??", Comm: "/usr/bin/login", Args: "/usr/bin/login"},
+		}
+		got := FindSessionInfo(600, lookupFrom(tree))
+		if got.ID != "claude:400|Fri Dec 18 10:00:00 2026" || got.OwnerPID != 400 || got.OwnerPIDStart != "Fri Dec 18 10:00:00 2026" {
+			t.Fatalf("got %+v, want claude pid 400", got)
+		}
+	})
+
+	t.Run("Tier 1 agy skips zsh -c even when zsh -c has a real TTY", func(t *testing.T) {
+		tree := map[int]ProcessInfo{
+			700: {PPID: 600, TTY: "ttys003", Comm: "berth", Args: "berth acquire --label dev"},
+			600: {PPID: 500, TTY: "ttys003", Comm: "zsh", Args: "zsh -c berth acquire --label dev", StartTime: "Fri Dec 18 10:02:00 2026"},
+			500: {PPID: 400, TTY: "??", Comm: "/opt/bin/agy", Args: "/opt/bin/agy acp", StartTime: "Fri Dec 18 10:01:00 2026"},
+			400: {PPID: 1, TTY: "??", Comm: "provider-exec", Args: "provider-exec"},
+		}
+		got := FindSessionInfo(700, lookupFrom(tree))
+		if got.ID != "agy:500|Fri Dec 18 10:01:00 2026" || got.OwnerPID != 500 || got.OwnerPIDStart != "Fri Dec 18 10:01:00 2026" {
+			t.Fatalf("got %+v, want agy pid 500", got)
+		}
+	})
+
+	t.Run("Tier 2 interactive login shell and tmux pane shell", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			tree    map[int]ProcessInfo
+			wantPID int
+		}{
+			{
+				name: "terminal tab with -/bin/zsh -l",
+				tree: map[int]ProcessInfo{
+					500: {PPID: 400, TTY: "ttys005", Comm: "berth", Args: "berth acquire --label dev"},
+					400: {PPID: 300, TTY: "ttys005", Comm: "-/bin/zsh", Args: "-/bin/zsh -l", StartTime: "t-shell"},
+					300: {PPID: 200, TTY: "ttys005", Comm: "/usr/bin/login", Args: "/usr/bin/login -flpq dev"},
+					200: {PPID: 1, TTY: "??", Comm: "terminal-host", Args: "terminal-host"},
+				},
+				wantPID: 400,
+			},
+			{
+				name: "wrapper script walks past script subshell to parent interactive -zsh",
+				tree: map[int]ProcessInfo{
+					600: {PPID: 500, TTY: "ttys000", Comm: "berth", Args: "berth acquire --label dev"},
+					500: {PPID: 400, TTY: "ttys000", Comm: "/bin/bash", Args: "/bin/bash ./scripts/up.sh", StartTime: "t-script"},
+					400: {PPID: 300, TTY: "ttys000", Comm: "-zsh", Args: "-zsh", StartTime: "t-shell"},
+					300: {PPID: 1, TTY: "??", Comm: "tmux", Args: "tmux"},
+				},
+				wantPID: 400,
+			},
+			{
+				name: "bash with --rcfile and -i counts as interactive",
+				tree: map[int]ProcessInfo{
+					500: {PPID: 400, TTY: "pts/2", Comm: "berth", Args: "berth acquire --label dev"},
+					400: {PPID: 1, TTY: "pts/2", Comm: "/bin/bash", Args: "/bin/bash --rcfile /etc/profile -i", StartTime: "t-shell"},
+				},
+				wantPID: 400,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := FindSessionInfo(500, lookupFrom(tc.tree))
+				if tc.name == "wrapper script walks past script subshell to parent interactive -zsh" {
+					got = FindSessionInfo(600, lookupFrom(tc.tree))
+				}
+				if got.ID != "shell:400|t-shell" || got.OwnerPID != tc.wantPID || got.OwnerPIDStart != "t-shell" {
+					t.Fatalf("got %+v, want shell:%d|t-shell", got, tc.wantPID)
+				}
+			})
+		}
+	})
+
+	t.Run("ephemeral subshells with real TTY are never misidentified as interactive", func(t *testing.T) {
+		ephemeralShells := []ProcessInfo{
+			{PPID: 1, TTY: "ttys003", Comm: "zsh", Args: "zsh -c berth acquire --label dev", StartTime: "t0"},
+			{PPID: 1, TTY: "ttys003", Comm: "/bin/zsh", Args: "/bin/zsh -lc berth acquire --label dev", StartTime: "t0"},
+			{PPID: 1, TTY: "ttys003", Comm: "/bin/bash", Args: "/bin/bash -ic berth acquire --label dev", StartTime: "t0"},
+			{PPID: 1, TTY: "ttys003", Comm: "/opt/homebrew/bin/fish", Args: "/opt/homebrew/bin/fish --command berth acquire", StartTime: "t0"},
+			{PPID: 1, TTY: "ttys003", Comm: "/bin/sh", Args: "/bin/sh -s", StartTime: "t0"},
+			{PPID: 1, TTY: "ttys003", Comm: "/bin/bash", Args: "/bin/bash -- ./scripts/up.sh", StartTime: "t0"},
+			{PPID: 1, TTY: "??", Comm: "-/bin/zsh", Args: "-/bin/zsh -l", StartTime: "t0"},
+		}
+		for _, sh := range ephemeralShells {
+			tree := map[int]ProcessInfo{
+				500: {PPID: 400, TTY: sh.TTY, Comm: "berth", Args: "berth acquire --label dev"},
+				400: sh,
+			}
+			got := FindSessionInfo(500, lookupFrom(tree))
+			if got.OwnerPID != 0 || got.ID != "" {
+				t.Fatalf("ephemeral shell %+v misidentified as %+v", sh, got)
+			}
+		}
+	})
+
+	t.Run("launchd or headless CI yields OwnerPID 0", func(t *testing.T) {
+		tree := map[int]ProcessInfo{
+			500: {PPID: 400, TTY: "??", Comm: "berth", Args: "berth acquire --label bg"},
+			400: {PPID: 1, TTY: "??", Comm: "/bin/sh", Args: "/bin/sh -c berth acquire --label bg", StartTime: "t0"},
+		}
+		got := FindSessionInfo(500, lookupFrom(tree))
+		if got.OwnerPID != 0 || got.ID != "" || got.OwnerPIDStart != "" {
+			t.Fatalf("expected zero SessionInfo for launchd/headless tree, got %+v", got)
+		}
+	})
+}
+
+func TestParsePPIDTTYCommHandlesSpacesInPath(t *testing.T) {
+	ppid, tty, comm, ok := parsePPIDTTYComm("  15089 ??       /Applications/Example App.app/Contents/MacOS/Example App\n")
+	if !ok || ppid != 15089 || tty != "??" || comm != "/Applications/Example App.app/Contents/MacOS/Example App" {
+		t.Fatalf("parsePPIDTTYComm() = (%d, %q, %q, %v)", ppid, tty, comm, ok)
+	}
+}
+
+func TestIsProcessPIDAliveAndIsProcessAlive(t *testing.T) {
+	self := os.Getpid()
+	if !IsProcessPIDAlive(self) {
+		t.Fatalf("expected current process %d to be alive", self)
+	}
+	st, err := PidStartTime(self)
+	if err != nil || st == "" {
+		t.Fatalf("PidStartTime(%d) = (%q, %v)", self, st, err)
+	}
+	if !IsProcessAlive(self, st) {
+		t.Fatalf("expected IsProcessAlive(%d, %q) = true", self, st)
+	}
+	if IsProcessAlive(self, "Mon Jan  1 00:00:00 1970") {
+		t.Fatalf("expected mismatched lstart to return false")
+	}
+	if IsProcessPIDAlive(0) || IsProcessPIDAlive(-1) || IsProcessPIDAlive(99999999) {
+		t.Fatalf("expected invalid/non-existent PIDs to return false")
+	}
+	if IsProcessAlive(99999999, "ignored") {
+		t.Fatalf("expected dead PID to short-circuit false")
+	}
 }
 
 func TestReadLinuxMemoryMetricsFromProcAndCgroupFixtures(t *testing.T) {

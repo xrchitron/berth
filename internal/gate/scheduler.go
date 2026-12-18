@@ -41,6 +41,7 @@ type Holder struct {
 	SessionID      string    `json:"sessionId,omitempty"`
 	PID            int       `json:"pid,omitempty"`
 	PIDStart       string    `json:"pidStart,omitempty"`
+	Detached       bool      `json:"detached,omitempty"`
 	Since          time.Time `json:"since"`
 	ExpiresAt      time.Time `json:"expiresAt,omitempty"`
 	InheritedFrom  string    `json:"inheritedFrom,omitempty"`
@@ -84,6 +85,7 @@ type Request struct {
 	SessionID      string
 	PID            int
 	PIDStart       string
+	Detached       bool
 	TTL            time.Duration
 	AvgDurationMs  int64
 	QueuedAt       time.Time
@@ -155,6 +157,12 @@ func (s *Scheduler) RestoreLeases(leases []store.Lease, now time.Time) {
 		if id >= s.nextID {
 			s.nextID = id + 1
 		}
+		ownerPID := l.OwnerPID
+		ownerPIDStart := l.OwnerPIDStart
+		if l.Detached {
+			ownerPID = 0
+			ownerPIDStart = ""
+		}
 		s.holders = append(s.holders, &Holder{
 			ID:             id,
 			Mode:           ModeAcquire,
@@ -163,6 +171,9 @@ func (s *Scheduler) RestoreLeases(leases []store.Lease, now time.Time) {
 			EstimateSource: "lease",
 			Source:         l.Source,
 			SessionID:      l.SessionID,
+			PID:            ownerPID,
+			PIDStart:       ownerPIDStart,
+			Detached:       l.Detached,
 			Since:          l.Since,
 			ExpiresAt:      l.ExpiresAt,
 			Shadow:         l.Shadow,
@@ -190,15 +201,24 @@ func (s *Scheduler) ExportLeases(now time.Time) []store.Lease {
 		if h.Mode != ModeAcquire {
 			continue
 		}
+		ownerPID := h.PID
+		ownerPIDStart := h.PIDStart
+		if h.Detached {
+			ownerPID = 0
+			ownerPIDStart = ""
+		}
 		out = append(out, store.Lease{
-			ID:        h.ID,
-			Label:     h.Label,
-			WeightMB:  h.EstimateMB,
-			Source:    h.Source,
-			SessionID: h.SessionID,
-			Since:     h.Since,
-			ExpiresAt: h.ExpiresAt,
-			Shadow:    h.Shadow,
+			ID:            h.ID,
+			Label:         h.Label,
+			WeightMB:      h.EstimateMB,
+			Source:        h.Source,
+			SessionID:     h.SessionID,
+			OwnerPID:      ownerPID,
+			OwnerPIDStart: ownerPIDStart,
+			Detached:      h.Detached,
+			Since:         h.Since,
+			ExpiresAt:     h.ExpiresAt,
+			Shadow:        h.Shadow,
 		})
 	}
 	return out
@@ -217,6 +237,25 @@ func (s *Scheduler) PruneExpired(now time.Time) bool {
 	}
 	s.holders = kept
 	return removed
+}
+
+// PruneDeadHolders removes exec holders and non-detached acquire leases (including shadow leases)
+// whose tracked PID+startTime is no longer alive.
+func (s *Scheduler) PruneDeadHolders(isAlive func(pid int, start string) bool) (deadExecs bool, deadLeases bool) {
+	kept := s.holders[:0]
+	for _, h := range s.holders {
+		if h.PID > 0 && !(h.Mode == ModeAcquire && h.Detached) && !isAlive(h.PID, h.PIDStart) {
+			if h.Mode == ModeAcquire {
+				deadLeases = true
+			} else {
+				deadExecs = true
+			}
+			continue
+		}
+		kept = append(kept, h)
+	}
+	s.holders = kept
+	return deadExecs, deadLeases
 }
 
 // PruneDeadExecHolders removes exec holders whose PID+startTime is no longer alive.
@@ -260,6 +299,15 @@ func (s *Scheduler) TryAdmitOrEnqueue(req Request, metrics platform.MemoryMetric
 		lease.ExpiresAt = now.Add(req.TTL)
 		if req.SessionID != "" {
 			lease.SessionID = req.SessionID
+		}
+		if req.Detached {
+			lease.Detached = true
+			lease.PID = 0
+			lease.PIDStart = ""
+		} else if req.PID > 0 {
+			lease.Detached = false
+			lease.PID = req.PID
+			lease.PIDStart = req.PIDStart
 		}
 		return Decision{
 			Token:   req.Token,
@@ -357,11 +405,26 @@ func (s *Scheduler) UpsertShadowLease(req Request, now time.Time) Holder {
 			if req.SessionID != "" {
 				h.SessionID = req.SessionID
 			}
+			if req.Detached {
+				h.Detached = true
+				h.PID = 0
+				h.PIDStart = ""
+			} else if req.PID > 0 {
+				h.Detached = false
+				h.PID = req.PID
+				h.PIDStart = req.PIDStart
+			}
 			return *h
 		}
 	}
 	id := s.nextID
 	s.nextID++
+	pid := req.PID
+	pidStart := req.PIDStart
+	if req.Detached {
+		pid = 0
+		pidStart = ""
+	}
 	h := &Holder{
 		ID:             id,
 		Mode:           ModeAcquire,
@@ -370,6 +433,9 @@ func (s *Scheduler) UpsertShadowLease(req Request, now time.Time) Holder {
 		EstimateSource: req.EstimateSource,
 		Source:         req.Source,
 		SessionID:      req.SessionID,
+		PID:            pid,
+		PIDStart:       pidStart,
+		Detached:       req.Detached,
 		Since:          now,
 		ExpiresAt:      now.Add(req.TTL),
 		Shadow:         true,
@@ -573,6 +639,13 @@ func (s *Scheduler) matchingLeaseIncludeShadow(req Request) *Holder {
 func (s *Scheduler) addHolder(req Request, now time.Time, inheritedFrom string) Holder {
 	id := s.nextID
 	s.nextID++
+	pid := req.PID
+	pidStart := req.PIDStart
+	detached := req.Mode == ModeAcquire && req.Detached
+	if detached {
+		pid = 0
+		pidStart = ""
+	}
 	h := &Holder{
 		ID:             id,
 		Mode:           req.Mode,
@@ -583,8 +656,9 @@ func (s *Scheduler) addHolder(req Request, now time.Time, inheritedFrom string) 
 		Priority:       req.Priority,
 		Source:         req.Source,
 		SessionID:      req.SessionID,
-		PID:            req.PID,
-		PIDStart:       req.PIDStart,
+		PID:            pid,
+		PIDStart:       pidStart,
+		Detached:       detached,
 		Since:          now,
 		InheritedFrom:  inheritedFrom,
 		AvgDurationMs:  req.AvgDurationMs,

@@ -21,7 +21,10 @@ import (
 	"github.com/xrchitron/berth/internal/version"
 )
 
-const maxUnixSocketPathLen = 100
+const (
+	maxUnixSocketPathLen       = 100
+	fullLivenessVerifyInterval = 30 * time.Second
+)
 
 // SocketPath returns the Unix domain socket path for homeDir.
 // macOS limits sockaddr_un.sun_path to 104 bytes (Linux 108); when $BERTH_HOME/berth.sock
@@ -124,6 +127,7 @@ type Server struct {
 	cleanupOnce    sync.Once
 	waiters        map[uint64]*waiterState
 	holdersMeta    map[uint64]*activeHolderMeta
+	lastFullPrune  time.Time
 	criticalSince  time.Time
 	shutdownCancel context.CancelFunc
 }
@@ -205,6 +209,9 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	sched := gate.NewScheduler(opts.Config)
 	if liveLeases, err := st.LoadLiveLeases(now); err == nil && len(liveLeases) > 0 {
 		sched.RestoreLeases(liveLeases, now)
+		if _, deadLeases := sched.PruneDeadHolders(platform.IsProcessAlive); deadLeases {
+			_ = st.SaveLeases(sched.ExportLeases(now))
+		}
 	}
 
 	var cfgMod time.Time
@@ -228,6 +235,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		cachedMetrics: initialMetrics,
 		nextToken:     1,
 		lastActive:    now,
+		lastFullPrune: now,
 		waiters:       make(map[uint64]*waiterState),
 		holdersMeta:   make(map[uint64]*activeHolderMeta),
 	}, nil
@@ -318,11 +326,18 @@ func (s *Server) onTick() {
 	s.hotReloadConfigLocked()
 
 	expiredLeases := s.scheduler.PruneExpired(now)
-	if expiredLeases {
+	isAlive := func(pid int, _ string) bool {
+		return platform.IsProcessPIDAlive(pid)
+	}
+	if now.Sub(s.lastFullPrune) >= fullLivenessVerifyInterval {
+		isAlive = platform.IsProcessAlive
+		s.lastFullPrune = now
+	}
+	deadExecs, deadLeases := s.scheduler.PruneDeadHolders(isAlive)
+	if expiredLeases || deadLeases {
 		_ = s.store.SaveLeases(s.scheduler.ExportLeases(now))
 	}
-	deadExecs := s.scheduler.PruneDeadExecHolders(platform.IsProcessAlive)
-	if expiredLeases || deadExecs {
+	if expiredLeases || deadExecs || deadLeases {
 		s.cleanupOrphanedMetaLocked()
 	}
 
@@ -536,6 +551,14 @@ func (s *Server) handleAdmit(writer *connWriter, msg ClientMsg) (waiterToken uin
 		ttl = time.Duration(config.DefaultTTLSec) * time.Second
 	}
 
+	deadExecs, deadLeases := s.scheduler.PruneDeadHolders(platform.IsProcessAlive)
+	if deadLeases {
+		_ = s.store.SaveLeases(s.scheduler.ExportLeases(now))
+	}
+	if deadExecs || deadLeases {
+		s.cleanupOrphanedMetaLocked()
+	}
+
 	req := gate.Request{
 		Token:          token,
 		Mode:           mode,
@@ -548,6 +571,7 @@ func (s *Server) handleAdmit(writer *connWriter, msg ClientMsg) (waiterToken uin
 		SessionID:      msg.SessionID,
 		PID:            msg.PID,
 		PIDStart:       msg.PIDStart,
+		Detached:       msg.Detached,
 		TTL:            ttl,
 		AvgDurationMs:  est.AvgDurationMs,
 		QueuedAt:       now,
@@ -697,7 +721,15 @@ func (s *Server) handleStatus(writer *connWriter) {
 
 	now := time.Now().UTC()
 	s.mu.Lock()
-	s.scheduler.PruneExpired(now)
+	expiredLeases := s.scheduler.PruneExpired(now)
+	deadExecs, deadLeases := s.scheduler.PruneDeadHolders(platform.IsProcessAlive)
+	if expiredLeases || deadLeases {
+		_ = s.store.SaveLeases(s.scheduler.ExportLeases(now))
+	}
+	if expiredLeases || deadExecs || deadLeases {
+		s.cleanupOrphanedMetaLocked()
+		s.evaluateQueueLocked(now)
+	}
 	holders := s.scheduler.Holders()
 	heldMB := s.scheduler.HeldMB()
 	budgetMB := s.cfg.BudgetMB()
@@ -723,6 +755,8 @@ func (s *Server) handleStatus(writer *connWriter) {
 				Source:       h.Source,
 				WeightMB:     h.EstimateMB,
 				SessionID:    h.SessionID,
+				OwnerPID:     h.PID,
+				Detached:     h.Detached,
 				Since:        h.Since,
 				ExpiresAt:    h.ExpiresAt,
 				HeldSec:      int(now.Sub(h.Since).Seconds()),
@@ -808,6 +842,12 @@ func (s *Server) handleResetStats(writer *connWriter) {
 func (s *Server) handleObserveQuery(writer *connWriter, msg ClientMsg) {
 	now := time.Now().UTC()
 	s.mu.Lock()
+	_, deadLeases := s.scheduler.PruneDeadHolders(func(pid int, _ string) bool {
+		return platform.IsProcessPIDAlive(pid)
+	})
+	if deadLeases {
+		_ = s.store.SaveLeases(s.scheduler.ExportLeases(now))
+	}
 	est := s.store.Estimate(store.EstimateRequest{
 		Key:          msg.Key,
 		Label:        msg.NormalizedCmd,
@@ -867,6 +907,9 @@ func (s *Server) handleShadowAcquire(writer *connWriter, msg ClientMsg) {
 		ttl = time.Duration(config.DefaultTTLSec) * time.Second
 	}
 	s.mu.Lock()
+	s.scheduler.PruneDeadHolders(func(pid int, _ string) bool {
+		return platform.IsProcessPIDAlive(pid)
+	})
 	est := s.store.Estimate(store.EstimateRequest{
 		Label:      msg.Label,
 		Class:      msg.Class,
@@ -880,6 +923,9 @@ func (s *Server) handleShadowAcquire(writer *connWriter, msg ClientMsg) {
 		EstimateSource: est.Source,
 		Source:         msg.Source,
 		SessionID:      msg.SessionID,
+		PID:            msg.PID,
+		PIDStart:       msg.PIDStart,
+		Detached:       msg.Detached,
 		TTL:            ttl,
 	}, now)
 	_ = s.store.SaveLeases(s.scheduler.ExportLeases(now))

@@ -65,8 +65,12 @@ func TestParseAcquireArgsRequiresLabelAndRejectsClassGBConflict(t *testing.T) {
 		t.Fatalf("expected exit 2 for --class + --gb, got %d", code)
 	}
 	opts, code := parseAcquireArgs([]string{"--label", "dev-stack", "--class", "stack", "--ttl", "3600", "--wait", "10m"})
-	if code != 0 || opts.TTL != time.Hour || opts.Wait != 10*time.Minute {
+	if code != 0 || opts.TTL != time.Hour || opts.Wait != 10*time.Minute || opts.Detached {
 		t.Fatalf("unexpected acquire opts: %+v code=%d", opts, code)
+	}
+	detOpts, code := parseAcquireArgs([]string{"--label", "bg-stack", "--class", "stack", "--detached"})
+	if code != 0 || !detOpts.Detached {
+		t.Fatalf("expected Detached=true with --detached, got %+v code=%d", detOpts, code)
 	}
 }
 
