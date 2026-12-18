@@ -8,6 +8,7 @@ import (
 	"github.com/xrchitron/berth/internal/config"
 	"github.com/xrchitron/berth/internal/gate"
 	"github.com/xrchitron/berth/internal/platform"
+	"github.com/xrchitron/berth/internal/store"
 )
 
 func testScheduler() *gate.Scheduler {
@@ -388,17 +389,17 @@ func TestHeadroomAwareSettleBypassAcross16GBAnd64GBHosts(t *testing.T) {
 	const mib = uint64(1024 * 1024)
 
 	cases := []struct {
-		name           string
-		totalMB        int
-		budgetGB       float64
-		minFreePct     int
-		freePct        int
-		pressure       platform.PressureLevel
-		holderEstMB    int
-		holderCurMB    int
-		incomingEstMB  int
-		wantAdmitted   bool
-		wantReasonSub  string
+		name          string
+		totalMB       int
+		budgetGB      float64
+		minFreePct    int
+		freePct       int
+		pressure      platform.PressureLevel
+		holderEstMB   int
+		holderCurMB   int
+		incomingEstMB int
+		wantAdmitted  bool
+		wantReasonSub string
 	}{
 		{
 			name:          "16 GB Mac at 46% free still enforces 30s settle",
@@ -889,4 +890,232 @@ func TestCPUBusyGateAcrossBackgroundLoneRunInteractiveAndDisabled(t *testing.T) 
 			t.Fatalf("expected settle wait when CPU is saturated on 64 GB host, got granted=%v reason=%q", d2.Granted, d2.Reason)
 		}
 	})
+}
+
+func TestPruneDeadHoldersCoversExecBoundLeasesAndPreservesDetachedAndLegacy(t *testing.T) {
+	s := testScheduler()
+	t0 := time.Unix(10000, 0)
+	metrics := platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal}
+
+	// Restore 3 leases: one bound to a dead owner, one detached, one legacy (OwnerPID=0).
+	s.RestoreLeases([]store.Lease{
+		{ID: 1, Label: "bound-dead", WeightMB: 1536, SessionID: "claude:101|t0", OwnerPID: 101, OwnerPIDStart: "t0", Since: t0, ExpiresAt: t0.Add(time.Hour)},
+		{ID: 2, Label: "bound-live", WeightMB: 512, SessionID: "shell:202|t1", OwnerPID: 202, OwnerPIDStart: "t1", Since: t0, ExpiresAt: t0.Add(time.Hour)},
+		{ID: 3, Label: "detached-lease", WeightMB: 512, SessionID: "claude:303|t2", Detached: true, Since: t0, ExpiresAt: t0.Add(time.Hour)},
+		{ID: 4, Label: "legacy-lease", WeightMB: 512, SessionID: "claude:404|t3", Since: t0, ExpiresAt: t0.Add(time.Hour)},
+	}, t0)
+
+	// Add a shadow lease bound to a dead owner and a dead exec holder.
+	s.UpsertShadowLease(gate.Request{
+		Mode:       gate.ModeAcquire,
+		Label:      "shadow-dead",
+		EstimateMB: 1024,
+		SessionID:  "agy:505|t4",
+		PID:        505,
+		PIDStart:   "t4",
+		TTL:        time.Hour,
+	}, t0)
+	s.RestoreExecHolder(gate.Holder{
+		ID:         10,
+		Mode:       gate.ModeExec,
+		Label:      "exec-dead",
+		EstimateMB: 512,
+		PID:        606,
+		PIDStart:   "t5",
+		Since:      t0,
+	})
+
+	deadExecs, deadLeases := s.PruneDeadHolders(func(pid int, start string) bool {
+		return pid == 202 && start == "t1"
+	})
+	if !deadExecs || !deadLeases {
+		t.Fatalf("PruneDeadHolders() = (execs=%v, leases=%v), want (true, true)", deadExecs, deadLeases)
+	}
+
+	remaining := make(map[string]bool)
+	for _, h := range s.Holders() {
+		remaining[h.Label] = true
+	}
+	for _, want := range []string{"bound-live", "detached-lease", "legacy-lease"} {
+		if !remaining[want] {
+			t.Fatalf("expected %q to survive pruning, remaining=%v", want, remaining)
+		}
+	}
+	for _, gone := range []string{"bound-dead", "shadow-dead", "exec-dead"} {
+		if remaining[gone] {
+			t.Fatalf("expected %q to be pruned, remaining=%v", gone, remaining)
+		}
+	}
+
+	// ExportLeases round-trips OwnerPID, OwnerPIDStart, and Detached accurately.
+	exported := s.ExportLeases(t0.Add(time.Minute))
+	byLabel := make(map[string]store.Lease)
+	for _, l := range exported {
+		byLabel[l.Label] = l
+	}
+	if byLabel["bound-live"].OwnerPID != 202 || byLabel["bound-live"].OwnerPIDStart != "t1" || byLabel["bound-live"].Detached {
+		t.Fatalf("unexpected bound-live export: %+v", byLabel["bound-live"])
+	}
+	if byLabel["detached-lease"].OwnerPID != 0 || !byLabel["detached-lease"].Detached {
+		t.Fatalf("unexpected detached-lease export: %+v", byLabel["detached-lease"])
+	}
+	if byLabel["legacy-lease"].OwnerPID != 0 || byLabel["legacy-lease"].Detached {
+		t.Fatalf("unexpected legacy-lease export: %+v", byLabel["legacy-lease"])
+	}
+
+	// Detached lease still grants same-session exec inheritance!
+	inh := s.TryAdmitOrEnqueue(gate.Request{
+		Token:      99,
+		Mode:       gate.ModeExec,
+		Label:      "verify-under-detached",
+		EstimateMB: 2048,
+		SessionID:  "claude:303|t2",
+		Priority:   gate.PriorityBackground,
+	}, metrics, t0.Add(2*time.Second))
+	if !inh.Granted || !inh.Inherited || inh.Holder.InheritedFrom != "detached-lease" {
+		t.Fatalf("expected detached lease to grant same-session inheritance, got %+v", inh)
+	}
+}
+
+func TestSameLabelRenewalUpdatesOwnerAndDetachedState(t *testing.T) {
+	s := testScheduler()
+	t0 := time.Unix(11000, 0)
+	metrics := platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal}
+
+	// 1. Initial bound acquire (owner PID 111).
+	d1 := s.TryAdmitOrEnqueue(gate.Request{
+		Token:      1,
+		Mode:       gate.ModeAcquire,
+		Label:      "dev-stack",
+		EstimateMB: 1536,
+		SessionID:  "claude:111|t1",
+		PID:        111,
+		PIDStart:   "t1",
+		TTL:        time.Hour,
+	}, metrics, t0)
+	if !d1.Granted || d1.Holder.PID != 111 || d1.Holder.Detached {
+		t.Fatalf("initial acquire = %+v", d1)
+	}
+
+	// 2. Renew with --detached -> clears owner PID and sets Detached=true.
+	d2 := s.TryAdmitOrEnqueue(gate.Request{
+		Token:      2,
+		Mode:       gate.ModeAcquire,
+		Label:      "dev-stack",
+		EstimateMB: 1536,
+		SessionID:  "claude:111|t1",
+		Detached:   true,
+		TTL:        2 * time.Hour,
+	}, metrics, t0.Add(time.Minute))
+	if !d2.Granted || !d2.Renewed || !d2.Holder.Detached || d2.Holder.PID != 0 || d2.Holder.PIDStart != "" {
+		t.Fatalf("renew to detached = %+v", d2)
+	}
+
+	// 3. Renew from another live session without --detached -> re-binds to new owner PID 222.
+	d3 := s.TryAdmitOrEnqueue(gate.Request{
+		Token:      3,
+		Mode:       gate.ModeAcquire,
+		Label:      "dev-stack",
+		EstimateMB: 1536,
+		SessionID:  "agy:222|t2",
+		PID:        222,
+		PIDStart:   "t2",
+		TTL:        2 * time.Hour,
+	}, metrics, t0.Add(2*time.Minute))
+	if !d3.Granted || !d3.Renewed || d3.Holder.Detached || d3.Holder.PID != 222 || d3.Holder.PIDStart != "t2" {
+		t.Fatalf("renew to new live owner = %+v", d3)
+	}
+
+	// 4. Renew from a headless/background environment with no matching session ancestor
+	// (PID == 0 && !Detached) -> clears stale PID 222 so old owner exit cannot kill the renewed lease.
+	d4 := s.TryAdmitOrEnqueue(gate.Request{
+		Token:      4,
+		Mode:       gate.ModeAcquire,
+		Label:      "dev-stack",
+		EstimateMB: 1536,
+		PID:        0,
+		PIDStart:   "",
+		Detached:   false,
+		TTL:        2 * time.Hour,
+	}, metrics, t0.Add(3*time.Minute))
+	if !d4.Granted || !d4.Renewed || d4.Holder.Detached || d4.Holder.PID != 0 || d4.Holder.PIDStart != "" {
+		t.Fatalf("renew from unmatched background env = %+v", d4)
+	}
+	if deadExecs, deadLeases := s.PruneDeadHolders(func(int, string) bool { return false }); deadExecs || deadLeases {
+		t.Fatalf("expected TTL-only renewed lease to survive old owner exit, got (%v, %v)", deadExecs, deadLeases)
+	}
+	if exported := s.ExportLeases(t0.Add(3 * time.Minute)); len(exported) != 1 || exported[0].OwnerPID != 0 || exported[0].OwnerPIDStart != "" || exported[0].Detached {
+		t.Fatalf("unexpected exported lease after background renewal: %+v", exported)
+	}
+
+	// 5. Renew as --detached and then renew again without --detached from unmatched env -> clears Detached=false.
+	s.TryAdmitOrEnqueue(gate.Request{
+		Token:      5,
+		Mode:       gate.ModeAcquire,
+		Label:      "dev-stack",
+		EstimateMB: 1536,
+		Detached:   true,
+		TTL:        2 * time.Hour,
+	}, metrics, t0.Add(4*time.Minute))
+	d6 := s.TryAdmitOrEnqueue(gate.Request{
+		Token:      6,
+		Mode:       gate.ModeAcquire,
+		Label:      "dev-stack",
+		EstimateMB: 1536,
+		PID:        0,
+		PIDStart:   "",
+		Detached:   false,
+		TTL:        2 * time.Hour,
+	}, metrics, t0.Add(5*time.Minute))
+	if !d6.Granted || !d6.Renewed || d6.Holder.Detached || d6.Holder.PID != 0 || d6.Holder.PIDStart != "" {
+		t.Fatalf("renew from detached to unmatched non-detached = %+v", d6)
+	}
+
+	// 6. UpsertShadowLease mirrors the exact same owner/detached transitions on renewal.
+	sh1 := s.UpsertShadowLease(gate.Request{
+		Mode:       gate.ModeAcquire,
+		Label:      "shadow-stack",
+		EstimateMB: 1024,
+		SessionID:  "claude:333|t3",
+		PID:        333,
+		PIDStart:   "t3",
+		TTL:        time.Hour,
+	}, t0)
+	if sh1.PID != 333 || sh1.PIDStart != "t3" || sh1.Detached {
+		t.Fatalf("initial shadow lease = %+v", sh1)
+	}
+	sh2 := s.UpsertShadowLease(gate.Request{
+		Mode:       gate.ModeAcquire,
+		Label:      "shadow-stack",
+		EstimateMB: 1024,
+		PID:        0,
+		PIDStart:   "",
+		Detached:   false,
+		TTL:        2 * time.Hour,
+	}, t0.Add(time.Minute))
+	if sh2.PID != 0 || sh2.PIDStart != "" || sh2.Detached {
+		t.Fatalf("shadow renewal from unmatched env = %+v", sh2)
+	}
+	sh3 := s.UpsertShadowLease(gate.Request{
+		Mode:       gate.ModeAcquire,
+		Label:      "shadow-stack",
+		EstimateMB: 1024,
+		Detached:   true,
+		TTL:        2 * time.Hour,
+	}, t0.Add(2*time.Minute))
+	if !sh3.Detached || sh3.PID != 0 || sh3.PIDStart != "" {
+		t.Fatalf("shadow renewal with --detached = %+v", sh3)
+	}
+	sh4 := s.UpsertShadowLease(gate.Request{
+		Mode:       gate.ModeAcquire,
+		Label:      "shadow-stack",
+		EstimateMB: 1024,
+		PID:        0,
+		PIDStart:   "",
+		Detached:   false,
+		TTL:        2 * time.Hour,
+	}, t0.Add(3*time.Minute))
+	if sh4.Detached || sh4.PID != 0 || sh4.PIDStart != "" {
+		t.Fatalf("shadow renewal clearing --detached = %+v", sh4)
+	}
 }

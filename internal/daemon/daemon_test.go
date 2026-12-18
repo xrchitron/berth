@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/xrchitron/berth/internal/daemon"
 	"github.com/xrchitron/berth/internal/gate"
 	"github.com/xrchitron/berth/internal/platform"
+	"github.com/xrchitron/berth/internal/store"
 )
 
 func startTestServer(t *testing.T, home string, cfg config.Config, idle time.Duration, metricsFn func() (platform.MemoryMetrics, error)) (*daemon.Server, context.CancelFunc, <-chan error) {
@@ -678,5 +680,255 @@ func TestServerResolvesRAMScaledDefaultsWhenConfigFieldsAreUnset(t *testing.T) {
 	}
 	if st.MinFreePct != 14 {
 		t.Fatalf("MinFreePct = %d, want 14", st.MinFreePct)
+	}
+}
+
+func startSleepingOwner(t *testing.T) (*exec.Cmd, int, string) {
+	t.Helper()
+	cmd := exec.Command("sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start sleeping owner: %v", err)
+	}
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+	})
+	pid := cmd.Process.Pid
+	start, err := platform.PidStartTime(pid)
+	if err != nil {
+		t.Fatalf("PidStartTime(%d): %v", pid, err)
+	}
+	return cmd, pid, start
+}
+
+func TestSessionBoundLeaseAutoReleasesWithinOneSecondAndUnblocksQueue(t *testing.T) {
+	home := t.TempDir()
+	cfg := config.Config{
+		BudgetGB:        4.3,
+		MinFreePct:      25,
+		SettleSec:       0,
+		PollSec:         1,
+		Policy:          config.PolicyLearned,
+		MinSamples:      3,
+		P90SafetyMargin: 1.10,
+	}
+	_, cancel, doneCh := startTestServer(t, home, cfg, 30*time.Second, func() (platform.MemoryMetrics, error) {
+		return platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal}, nil
+	})
+	defer func() {
+		cancel()
+		<-doneCh
+	}()
+
+	ownerCmd, ownerPID, ownerStart := startSleepingOwner(t)
+
+	// Acquire a 1.5 GB stack lease bound to ownerPID (1.5 + 4.0 = 5.5 > 4.3 GB budget).
+	cAcq, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial acquire: %v", err)
+	}
+	grant, err := cAcq.Send(daemon.ClientMsg{
+		Type:      "admit",
+		Mode:      gate.ModeAcquire,
+		Label:     "dev-stack",
+		Class:     "stack",
+		SessionID: "agy:session-a",
+		PID:       ownerPID,
+		PIDStart:  ownerStart,
+		TTLSec:    7200,
+	})
+	_ = cAcq.Close()
+	if err != nil || grant.Type != "grant" {
+		t.Fatalf("acquire failed: resp=%+v err=%v", grant, err)
+	}
+
+	// Queue a 4.0 GB build job from another session; it must wait on budget.
+	waiter, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial waiter: %v", err)
+	}
+	defer waiter.Close()
+	waitResp, err := waiter.Send(daemon.ClientMsg{
+		Type:       "admit",
+		Mode:       gate.ModeExec,
+		Label:      "web-build",
+		Key:        "dir:/tmp\nbuild",
+		Class:      "build",
+		Priority:   gate.PriorityBackground,
+		SessionID:  "claude:session-b",
+		PID:        os.Getpid(),
+	})
+	if err != nil || waitResp.Type != "wait" {
+		t.Fatalf("expected build to wait behind stack lease, got resp=%+v err=%v", waitResp, err)
+	}
+
+	// Kill the session owner process and verify daemon prunes the lease and grants the queued build within 1s.
+	killAt := time.Now()
+	if err := ownerCmd.Process.Kill(); err != nil {
+		t.Fatalf("kill owner: %v", err)
+	}
+	_ = ownerCmd.Wait()
+
+	for {
+		msg, err := waiter.ReadWithTimeout(1 * time.Second)
+		if err != nil {
+			t.Fatalf("queued build did not receive grant within 1s after owner exit: %v", err)
+		}
+		if msg.Type == "grant" {
+			if elapsed := time.Since(killAt); elapsed > time.Second {
+				t.Fatalf("grant took %v after owner exit, want <= 1s", elapsed)
+			}
+			break
+		}
+	}
+
+	// Verify leases.json was updated on disk to drop the dead lease.
+	st, err := store.Open(home, 20, 90)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	live, err := st.LoadLiveLeases(time.Now().UTC())
+	if err != nil {
+		t.Fatalf("LoadLiveLeases: %v", err)
+	}
+	if len(live) != 0 {
+		t.Fatalf("expected leases.json to have 0 live leases after auto-release, got %+v", live)
+	}
+}
+
+func TestDetachedAndLegacyLeasesSurviveOwnerExitAndRestartWhileDeadBoundLeaseIsPruned(t *testing.T) {
+	home := t.TempDir()
+	cfg := config.Config{
+		BudgetGB:        4.3,
+		MinFreePct:      25,
+		SettleSec:       0,
+		PollSec:         1,
+		Policy:          config.PolicyLearned,
+		MinSamples:      3,
+		P90SafetyMargin: 1.10,
+	}
+	metricsFn := func() (platform.MemoryMetrics, error) {
+		return platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal}, nil
+	}
+
+	// Pre-write a legacy leases.json (no ownerPid field) to verify backward compatibility.
+	now := time.Now().UTC()
+	legacyJSON := `{
+  "version": 1,
+  "leases": [
+    {
+      "id": 1,
+      "label": "legacy-stack",
+      "weightMB": 512,
+      "sessionId": "claude:999999|old",
+      "since": "` + now.Format(time.RFC3339) + `",
+      "expiresAt": "` + now.Add(time.Hour).Format(time.RFC3339) + `"
+    }
+  ]
+}
+`
+	if err := os.WriteFile(filepath.Join(home, "leases.json"), []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, cancel1, done1 := startTestServer(t, home, cfg, 30*time.Second, metricsFn)
+
+	// Acquire a detached lease and a session-bound lease on daemon #1.
+	ownerCmd, ownerPID, ownerStart := startSleepingOwner(t)
+
+	c1, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial #1: %v", err)
+	}
+	if resp, err := c1.Send(daemon.ClientMsg{
+		Type:      "admit",
+		Mode:      gate.ModeAcquire,
+		Label:     "detached-stack",
+		Class:     "small",
+		SessionID: "sess-detached",
+		Detached:  true,
+		TTLSec:    3600,
+	}); err != nil || resp.Type != "grant" {
+		t.Fatalf("detached acquire failed: resp=%+v err=%v", resp, err)
+	}
+	if resp, err := c1.Send(daemon.ClientMsg{
+		Type:      "admit",
+		Mode:      gate.ModeAcquire,
+		Label:     "bound-stack",
+		Class:     "small",
+		SessionID: "sess-bound",
+		PID:       ownerPID,
+		PIDStart:  ownerStart,
+		TTLSec:    3600,
+	}); err != nil || resp.Type != "grant" {
+		t.Fatalf("bound acquire failed: resp=%+v err=%v", resp, err)
+	}
+
+	// Same-session exec inherits the detached lease cleanly.
+	inhResp, err := c1.Send(daemon.ClientMsg{
+		Type:      "admit",
+		Mode:      gate.ModeExec,
+		Label:     "verify-under-detached",
+		Key:       "dir:/tmp\nverify",
+		Class:     "integration",
+		SessionID: "sess-detached",
+		PID:       os.Getpid(),
+	})
+	if err != nil || inhResp.Type != "grant" || !inhResp.Inherited || inhResp.InheritedFrom != "detached-stack" {
+		t.Fatalf("expected detached lease inheritance, got resp=%+v err=%v", inhResp, err)
+	}
+	_, _ = c1.Send(daemon.ClientMsg{Type: "done", ID: inhResp.ID, Outcome: "ok"})
+	_ = c1.Close()
+
+	// Stop daemon #1, then kill ownerCmd while no daemon is running.
+	cancel1()
+	<-done1
+
+	if err := ownerCmd.Process.Kill(); err != nil {
+		t.Fatalf("kill owner while daemon down: %v", err)
+	}
+	_ = ownerCmd.Wait()
+
+	// Restart daemon #2: bound-stack must be pruned on startup, while legacy-stack and detached-stack remain.
+	_, cancel2, done2 := startTestServer(t, home, cfg, 30*time.Second, metricsFn)
+	defer func() {
+		cancel2()
+		<-done2
+	}()
+
+	c2, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial #2: %v", err)
+	}
+	defer c2.Close()
+
+	st, err := c2.Status()
+	if err != nil {
+		t.Fatalf("Status #2: %v", err)
+	}
+	byLabel := make(map[string]daemon.LeaseView)
+	for _, l := range st.Leases {
+		byLabel[l.Label] = l
+	}
+	if _, ok := byLabel["bound-stack"]; ok {
+		t.Fatalf("expected bound-stack to be pruned on daemon restart, got %+v", st.Leases)
+	}
+	if _, ok := byLabel["legacy-stack"]; !ok {
+		t.Fatalf("expected legacy-stack to survive restart, got %+v", st.Leases)
+	}
+	if det, ok := byLabel["detached-stack"]; !ok || !det.Detached || det.OwnerPID != 0 {
+		t.Fatalf("expected detached-stack to survive restart with Detached=true OwnerPID=0, got %+v", st.Leases)
+	}
+
+	// Verify leases.json on disk also dropped bound-stack.
+	diskStore, err := store.Open(home, 20, 90)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	diskLeases, err := diskStore.LoadLiveLeases(time.Now().UTC())
+	if err != nil || len(diskLeases) != 2 {
+		t.Fatalf("expected 2 persisted leases on disk after startup prune, got (%+v, %v)", diskLeases, err)
 	}
 }

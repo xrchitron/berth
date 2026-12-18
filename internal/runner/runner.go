@@ -59,6 +59,7 @@ type AcquireOptions struct {
 	TTL        time.Duration
 	Wait       time.Duration
 	Source     string
+	Detached   bool
 	NoDaemon   bool
 	Stdout     io.Writer
 	Stderr     io.Writer
@@ -186,13 +187,20 @@ func Acquire(cfg config.Config, opts AcquireOptions) int {
 	if opts.Wait <= 0 {
 		opts.Wait = time.Duration(config.DefaultWaitSec) * time.Second
 	}
+	sessInfo := platform.DetectSessionInfo()
 	sessionID := cfg.Session
 	if sessionID == "" {
-		sessionID = platform.DetectSession()
+		sessionID = sessInfo.ID
+	}
+	var ownerPID int
+	var ownerPIDStart string
+	if !opts.Detached {
+		ownerPID = sessInfo.OwnerPID
+		ownerPIDStart = sessInfo.OwnerPIDStart
 	}
 
 	if opts.NoDaemon || cfg.NoDaemon {
-		return acquireFallback(cfg, opts, sessionID)
+		return acquireFallback(cfg, opts, sessionID, ownerPID, ownerPIDStart)
 	}
 
 	client, err := daemon.DialOrStart(cfg.HomeDir)
@@ -211,6 +219,9 @@ func Acquire(cfg config.Config, opts AcquireOptions) int {
 		Priority:   gate.PriorityBackground,
 		Source:     opts.Source,
 		SessionID:  sessionID,
+		PID:        ownerPID,
+		PIDStart:   ownerPIDStart,
+		Detached:   opts.Detached,
 		TTLSec:     int(opts.TTL.Seconds()),
 	}); err != nil {
 		fmt.Fprintf(opts.Stderr, "berth: send acquire: %v\n", err)
@@ -227,9 +238,20 @@ func Acquire(cfg config.Config, opts AcquireOptions) int {
 	if grant.Renewed {
 		verb = "renewed"
 	}
-	fmt.Fprintf(opts.Stdout, "berth: %q %s %s GB for %s. After stopping your stack: berth release --label %q\n",
-		opts.Label, verb, config.FormatGB(grant.EstimateMB), gate.FormatDurationShort(opts.TTL), opts.Label)
+	fmt.Fprintf(opts.Stdout, "berth: %q %s %s GB for %s%s. After stopping your stack: berth release --label %q\n",
+		opts.Label, verb, config.FormatGB(grant.EstimateMB), gate.FormatDurationShort(opts.TTL),
+		formatAcquireLifecycleNote(opts.Detached, ownerPID), opts.Label)
 	return ExitOK
+}
+
+func formatAcquireLifecycleNote(detached bool, ownerPID int) string {
+	if detached {
+		return " (detached; TTL-only)"
+	}
+	if ownerPID > 0 {
+		return fmt.Sprintf(" (auto-releases when session pid %d exits)", ownerPID)
+	}
+	return ""
 }
 
 // Release releases a named acquire lease.

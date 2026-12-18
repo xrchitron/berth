@@ -23,6 +23,7 @@ type ClientMsg struct {
 	SessionID     string             `json:"sessionId,omitempty"`
 	PID           int                `json:"pid,omitempty"`
 	PIDStart      string             `json:"pidStart,omitempty"`
+	Detached      bool               `json:"detached,omitempty"`
 	TTLSec        int                `json:"ttlSec,omitempty"`
 	Policy        string             `json:"policy,omitempty"`
 	CurrentMB     int                `json:"currentMB,omitempty"`
@@ -83,6 +84,8 @@ type LeaseView struct {
 	Source       string    `json:"source,omitempty"`
 	WeightMB     int       `json:"weightMB"`
 	SessionID    string    `json:"sessionId,omitempty"`
+	OwnerPID     int       `json:"ownerPid,omitempty"`
+	Detached     bool      `json:"detached,omitempty"`
 	Since        time.Time `json:"since"`
 	ExpiresAt    time.Time `json:"expiresAt"`
 	HeldSec      int       `json:"heldSec"`

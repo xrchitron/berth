@@ -265,6 +265,55 @@ func parseLinuxProcStat(content string) (ppid int, rss uint64, ok bool) {
 	return p, r, true
 }
 
+// parseLinuxProcStatStartTime extracts the immutable starttime (field 22, in clock ticks)
+// from /proc/<pid>/stat, returning ok=false for malformed input or zombie ('Z') processes.
+// Handles process names containing spaces, newlines, or parentheses by locating the last ')'.
+func parseLinuxProcStatStartTime(content string) (startTicks uint64, ok bool) {
+	rparen := strings.LastIndexByte(content, ')')
+	if rparen < 0 || rparen+1 >= len(content) {
+		return 0, false
+	}
+	fields := strings.Fields(content[rparen+1:])
+	// fields[0] is field 3 (state); fields[19] is field 22 (starttime).
+	if len(fields) < 20 {
+		return 0, false
+	}
+	if strings.HasPrefix(fields[0], "Z") {
+		return 0, false
+	}
+	ticks, err := strconv.ParseUint(fields[19], 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return ticks, true
+}
+
+func readLinuxPidStartTime(procRoot string, pid int) (string, error) {
+	if pid <= 0 {
+		return "", fmt.Errorf("invalid pid %d", pid)
+	}
+	raw, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "stat"))
+	if err != nil {
+		return "", err
+	}
+	ticks, ok := parseLinuxProcStatStartTime(string(raw))
+	if !ok {
+		return "", fmt.Errorf("process %d unavailable or zombie", pid)
+	}
+	if bootID := readLinuxBootID(procRoot); bootID != "" {
+		return fmt.Sprintf("%s:%d", bootID, ticks), nil
+	}
+	return strconv.FormatUint(ticks, 10), nil
+}
+
+func readLinuxBootID(procRoot string) string {
+	raw, err := os.ReadFile(filepath.Join(procRoot, "sys", "kernel", "random", "boot_id"))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
+}
+
 func readLinuxSmapsRollupBytes(path string) (uint64, bool) {
 	raw, err := os.ReadFile(path)
 	if err != nil {

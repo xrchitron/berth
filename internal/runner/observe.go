@@ -118,9 +118,10 @@ func ObserveShadowAcquire(cfg config.Config, label, class string, explicitGB flo
 	if label == "" {
 		return
 	}
+	sessInfo := platform.DetectSessionInfo()
 	sessionID := cfg.Session
 	if sessionID == "" {
-		sessionID = platform.DetectSession()
+		sessionID = sessInfo.ID
 	}
 	if ttl <= 0 {
 		ttl = time.Duration(config.DefaultTTLSec) * time.Second
@@ -134,6 +135,8 @@ func ObserveShadowAcquire(cfg config.Config, label, class string, explicitGB flo
 			ExplicitGB: explicitGB,
 			Source:     source,
 			SessionID:  sessionID,
+			PID:        sessInfo.OwnerPID,
+			PIDStart:   sessInfo.OwnerPIDStart,
 			TTLSec:     int(ttl.Seconds()),
 		}); err == nil {
 			if resp, err := client.ReadWithTimeout(observeDaemonTimeout); err == nil && resp.Type == "ok" {
@@ -152,6 +155,7 @@ func ObserveShadowAcquire(cfg config.Config, label, class string, explicitGB flo
 		sched := gate.NewScheduler(cfg)
 		if live, err := st.LoadLiveLeases(now); err == nil && len(live) > 0 {
 			sched.RestoreLeases(live, now)
+			sched.PruneDeadHolders(platform.IsProcessAlive)
 		}
 		est := st.Estimate(store.EstimateRequest{
 			Label:      label,
@@ -166,6 +170,8 @@ func ObserveShadowAcquire(cfg config.Config, label, class string, explicitGB flo
 			EstimateSource: est.Source,
 			Source:         source,
 			SessionID:      sessionID,
+			PID:            sessInfo.OwnerPID,
+			PIDStart:       sessInfo.OwnerPIDStart,
 			TTL:            ttl,
 		}, now)
 		return st.SaveLeases(sched.ExportLeases(now))
@@ -259,6 +265,7 @@ func queryObserveCounterfactual(cfg config.Config, label, key, normCmd, sessionI
 		estSrc = est.Source
 		if liveLeases, err := st.LoadLiveLeases(now); err == nil && len(liveLeases) > 0 {
 			sched.RestoreLeases(liveLeases, now)
+			sched.PruneDeadHolders(platform.IsProcessAlive)
 		}
 	}
 

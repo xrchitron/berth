@@ -83,21 +83,25 @@ func withFallbackLockTimeout(home string, timeout time.Duration, fn func() error
 	}
 }
 
-func loadFallbackScheduler(cfg config.Config, st *store.Store, now time.Time) (*gate.Scheduler, error) {
+func loadFallbackScheduler(cfg config.Config, st *store.Store, now time.Time) (*gate.Scheduler, bool, error) {
 	sched := gate.NewScheduler(cfg)
+	prunedLeases := false
 	if leases, err := st.LoadLiveLeases(now); err == nil {
 		sched.RestoreLeases(leases, now)
+		if _, deadLeases := sched.PruneDeadHolders(platform.IsProcessAlive); deadLeases {
+			prunedLeases = true
+		}
 	}
 	raw, err := os.ReadFile(fallbackHoldersPath(cfg.HomeDir))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return sched, nil
+			return sched, prunedLeases, nil
 		}
-		return nil, err
+		return nil, false, err
 	}
 	var fh fallbackHoldersFile
 	if err := json.Unmarshal(raw, &fh); err != nil {
-		return sched, nil
+		return sched, prunedLeases, nil
 	}
 	for _, h := range fh.Holders {
 		if h.Mode != gate.ModeExec {
@@ -109,7 +113,7 @@ func loadFallbackScheduler(cfg config.Config, st *store.Store, now time.Time) (*
 		// Re-inject live exec holders directly via RestoreHolders.
 		sched.RestoreExecHolder(h)
 	}
-	return sched, nil
+	return sched, prunedLeases, nil
 }
 
 func saveFallbackHolders(home string, sched *gate.Scheduler, st *store.Store, now time.Time) error {
@@ -179,7 +183,7 @@ func execFallback(cfg config.Config, opts ExecOptions, label, key, normCmd, sess
 
 		var dec gate.Decision
 		lockErr := withFallbackLock(cfg.HomeDir, func() error {
-			sched, err := loadFallbackScheduler(effCfg, st, now)
+			sched, prunedLeases, err := loadFallbackScheduler(effCfg, st, now)
 			if err != nil {
 				return err
 			}
@@ -209,6 +213,9 @@ func execFallback(cfg config.Config, opts ExecOptions, label, key, normCmd, sess
 			}, metrics, now)
 			if dec.Granted {
 				return saveFallbackHolders(cfg.HomeDir, sched, st, now)
+			}
+			if prunedLeases {
+				return st.SaveLeases(sched.ExportLeases(now))
 			}
 			return nil
 		})
@@ -256,7 +263,7 @@ func execFallback(cfg config.Config, opts ExecOptions, label, key, normCmd, sess
 	endMetrics, _ := platform.ReadMemoryMetrics()
 	now := time.Now().UTC()
 	_ = withFallbackLock(cfg.HomeDir, func() error {
-		sched, err := loadFallbackScheduler(cfg, st, now)
+		sched, _, err := loadFallbackScheduler(cfg, st, now)
 		if err != nil {
 			return err
 		}
@@ -297,7 +304,7 @@ func execFallback(cfg config.Config, opts ExecOptions, label, key, normCmd, sess
 	return result.exitCode
 }
 
-func acquireFallback(cfg config.Config, opts AcquireOptions, sessionID string) int {
+func acquireFallback(cfg config.Config, opts AcquireOptions, sessionID string, ownerPID int, ownerPIDStart string) int {
 	st, err := store.Open(cfg.HomeDir, cfg.SampleKeep, cfg.SampleDecayDays)
 	if err != nil {
 		fmt.Fprintf(opts.Stderr, "berth: %v\n", err)
@@ -317,7 +324,7 @@ func acquireFallback(cfg config.Config, opts AcquireOptions, sessionID string) i
 
 		var dec gate.Decision
 		lockErr := withFallbackLock(cfg.HomeDir, func() error {
-			sched, err := loadFallbackScheduler(effCfg, st, now)
+			sched, prunedLeases, err := loadFallbackScheduler(effCfg, st, now)
 			if err != nil {
 				return err
 			}
@@ -336,11 +343,17 @@ func acquireFallback(cfg config.Config, opts AcquireOptions, sessionID string) i
 				Priority:       gate.PriorityBackground,
 				Source:         opts.Source,
 				SessionID:      sessionID,
+				PID:            ownerPID,
+				PIDStart:       ownerPIDStart,
+				Detached:       opts.Detached,
 				TTL:            opts.TTL,
 				QueuedAt:       now,
 			}, metrics, now)
 			if dec.Granted {
 				return saveFallbackHolders(cfg.HomeDir, sched, st, now)
+			}
+			if prunedLeases {
+				return st.SaveLeases(sched.ExportLeases(now))
 			}
 			return nil
 		})
@@ -353,8 +366,9 @@ func acquireFallback(cfg config.Config, opts AcquireOptions, sessionID string) i
 			if dec.Renewed {
 				verb = "renewed"
 			}
-			fmt.Fprintf(opts.Stdout, "berth: %q %s %s GB for %s. After stopping your stack: berth release --label %q\n",
-				opts.Label, verb, config.FormatGB(dec.Holder.EstimateMB), gate.FormatDurationShort(opts.TTL), opts.Label)
+			fmt.Fprintf(opts.Stdout, "berth: %q %s %s GB for %s%s. After stopping your stack: berth release --label %q\n",
+				opts.Label, verb, config.FormatGB(dec.Holder.EstimateMB), gate.FormatDurationShort(opts.TTL),
+				formatAcquireLifecycleNote(opts.Detached, ownerPID), opts.Label)
 			return ExitOK
 		}
 		left := time.Until(deadline)
@@ -376,12 +390,12 @@ func releaseFallback(cfg config.Config, label string, stdout, stderr io.Writer) 
 	var released bool
 	var remaining string
 	if err := withFallbackLock(cfg.HomeDir, func() error {
-		sched, err := loadFallbackScheduler(cfg, st, now)
+		sched, prunedLeases, err := loadFallbackScheduler(cfg, st, now)
 		if err != nil {
 			return err
 		}
 		released, remaining = sched.ReleaseLeaseByLabel(label, now)
-		if released {
+		if released || prunedLeases {
 			return saveFallbackHolders(cfg.HomeDir, sched, st, now)
 		}
 		return nil
@@ -412,11 +426,14 @@ func StatusFallback(cfg config.Config) (*daemon.StatusResponse, error) {
 	now := time.Now().UTC()
 	var resp *daemon.StatusResponse
 	err = withFallbackLock(cfg.HomeDir, func() error {
-		sched, err := loadFallbackScheduler(cfg, st, now)
+		sched, prunedLeases, err := loadFallbackScheduler(cfg, st, now)
 		if err != nil {
 			return err
 		}
-		sched.PruneExpired(now)
+		expired := sched.PruneExpired(now)
+		if expired || prunedLeases {
+			_ = st.SaveLeases(sched.ExportLeases(now))
+		}
 		heldMB := sched.HeldMB()
 		budgetMB := cfg.BudgetMB()
 		rem := budgetMB - heldMB
@@ -437,6 +454,8 @@ func StatusFallback(cfg config.Config) (*daemon.StatusResponse, error) {
 					Source:       h.Source,
 					WeightMB:     h.EstimateMB,
 					SessionID:    h.SessionID,
+					OwnerPID:     h.PID,
+					Detached:     h.Detached,
 					Since:        h.Since,
 					ExpiresAt:    h.ExpiresAt,
 					HeldSec:      int(now.Sub(h.Since).Seconds()),

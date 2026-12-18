@@ -43,14 +43,17 @@ type samplesFile struct {
 
 // Lease represents a persisted acquire lease stored in leases.json.
 type Lease struct {
-	ID        uint64    `json:"id"`
-	Label     string    `json:"label"`
-	WeightMB  int       `json:"weightMB"`
-	Source    string    `json:"source,omitempty"`
-	SessionID string    `json:"sessionId,omitempty"`
-	Since     time.Time `json:"since"`
-	ExpiresAt time.Time `json:"expiresAt"`
-	Shadow    bool      `json:"shadow,omitempty"`
+	ID            uint64    `json:"id"`
+	Label         string    `json:"label"`
+	WeightMB      int       `json:"weightMB"`
+	Source        string    `json:"source,omitempty"`
+	SessionID     string    `json:"sessionId,omitempty"`
+	OwnerPID      int       `json:"ownerPid,omitempty"`
+	OwnerPIDStart string    `json:"ownerPidStart,omitempty"`
+	Detached      bool      `json:"detached,omitempty"`
+	Since         time.Time `json:"since"`
+	ExpiresAt     time.Time `json:"expiresAt"`
+	Shadow        bool      `json:"shadow,omitempty"`
 }
 
 type leasesFile struct {

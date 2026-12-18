@@ -54,12 +54,34 @@ docker compose down
 berth release --label "dev-stack"
 ```
 
+### Session-Bound Auto-Release & `--detached`
+
+By default, `berth acquire` binds the lease to the owning coding agent (or
+interactive shell / `tmux` pane) process. If the session closes or crashes
+without running `berth release`, Berth automatically releases the lease so
+queued builds and tests are not stranded until `--ttl` expires. (Note: Berth
+only releases its budget lease — stop background containers or dev servers
+explicitly when tearing down.)
+
+For stacks intentionally meant to keep running after the current session exits
+(such as a background service handed off to the user), pass `--detached`:
+
+```sh
+berth acquire --label "shared-dev-stack" --class stack --ttl 7200 --detached
+```
+
+Detached leases remain active until `berth release --label <name>` or `--ttl`
+expiry, while still allowing same-session `berth run` calls to inherit them
+while the session is open.
+
 ### Same-Session Stack Inheritance
 
-While your agent session holds an active `acquire` lease, subsequent `berth run`
-(or `berth exec`) calls from the same session — or with the same `--label` —
-are admitted immediately without queueing or double-counting memory budget.
-Running `berth acquire` again with the same `--label` renews its TTL in place.
+While your agent or interactive terminal session holds an active `acquire`
+lease, subsequent `berth run` (or `berth exec`) calls from the same session —
+or with the same `--label` — are admitted immediately without queueing or
+double-counting memory budget. Running `berth acquire` again with the same
+`--label` renews its TTL in place (and updates its session binding or
+`--detached` mode).
 
 ## Handling Special Exit Codes
 

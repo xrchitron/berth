@@ -264,8 +264,14 @@ func printHumanStatus(st *daemon.StatusResponse, composeNotInstalled bool) {
 		config.FormatGB(st.HeldMB), config.FormatGB(st.BudgetMB), config.FormatGB(st.RemainingMB), st.Policy, st.Mode)
 
 	for _, l := range st.Leases {
-		fmt.Printf("  %q (%s GB, acquire, held %s, expires in %s)\n",
-			l.Label, config.FormatGB(l.WeightMB),
+		lifecycle := ""
+		if l.Detached {
+			lifecycle = ", detached"
+		} else if l.OwnerPID > 0 {
+			lifecycle = fmt.Sprintf(", owner pid %d", l.OwnerPID)
+		}
+		fmt.Printf("  %q (%s GB, acquire%s, held %s, expires in %s)\n",
+			l.Label, config.FormatGB(l.WeightMB), lifecycle,
 			gate.FormatDurationShort(time.Duration(l.HeldSec)*time.Second),
 			gate.FormatDurationShort(time.Duration(l.ExpiresInSec)*time.Second))
 	}

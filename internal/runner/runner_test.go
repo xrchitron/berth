@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/xrchitron/berth/internal/gate"
 	"github.com/xrchitron/berth/internal/platform"
 	"github.com/xrchitron/berth/internal/runner"
+	"github.com/xrchitron/berth/internal/store"
 )
 
 func startRunnerTestDaemon(t *testing.T, home string, cfg config.Config, metrics platform.MemoryMetrics) context.CancelFunc {
@@ -293,5 +295,122 @@ func TestRunnerNiceDeltaDefaultPreservesPriorityAndOptInRaisesNice(t *testing.T)
 	// Interactive jobs never get niced even when NiceDelta > 0.
 	if got := readChildNice(optInCfg, gate.PriorityInteractive); got != baseNice {
 		t.Fatalf("interactive child nice = %d, want parent nice %d", got, baseNice)
+	}
+}
+
+func TestNoDaemonFallbackPrunesDeadOwnerLeaseAndKeepsDetached(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("BERTH_FAKE_FREE", "50")
+	t.Setenv("BERTH_FAKE_PRESSURE", "normal")
+
+	// Spawn a short-lived process and wait for it to exit so its PID is guaranteed dead.
+	cmd := exec.Command("true")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start true: %v", err)
+	}
+	deadPID := cmd.Process.Pid
+	_ = cmd.Wait()
+
+	st, err := store.Open(home, 20, 90)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	now := time.Now().UTC()
+	if err := st.SaveLeases([]store.Lease{
+		{ID: 1, Label: "dead-stack", WeightMB: 1536, SessionID: "claude:dead|t0", OwnerPID: deadPID, OwnerPIDStart: "t0", Since: now, ExpiresAt: now.Add(time.Hour)},
+		{ID: 2, Label: "detached-stack", WeightMB: 256, SessionID: "claude:det|t1", Detached: true, Since: now, ExpiresAt: now.Add(time.Hour)},
+	}); err != nil {
+		t.Fatalf("SaveLeases: %v", err)
+	}
+
+	cfg := baseCfg(home)
+	cfg.NoDaemon = true
+
+	// StatusFallback prunes dead-stack, keeps detached-stack, and updates leases.json.
+	status, err := runner.StatusFallback(cfg)
+	if err != nil {
+		t.Fatalf("StatusFallback: %v", err)
+	}
+	if len(status.Leases) != 1 || status.Leases[0].Label != "detached-stack" || !status.Leases[0].Detached {
+		t.Fatalf("StatusFallback leases = %+v, want only detached-stack", status.Leases)
+	}
+	if status.HeldMB != 256 {
+		t.Fatalf("HeldMB = %d, want 256 after pruning dead-stack", status.HeldMB)
+	}
+
+	// Re-seed dead-stack (1.5 GB) and verify a 4.0 GB build in fallback mode prunes it and succeeds immediately!
+	if err := st.SaveLeases([]store.Lease{
+		{ID: 1, Label: "dead-stack", WeightMB: 1536, SessionID: "claude:dead|t0", OwnerPID: deadPID, OwnerPIDStart: "t0", Since: now, ExpiresAt: now.Add(time.Hour)},
+	}); err != nil {
+		t.Fatalf("re-seed SaveLeases: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runner.Exec(cfg, runner.ExecOptions{
+		Label:    "build-after-dead-lease",
+		Class:    "build",
+		Wait:     2 * time.Second,
+		NoDaemon: true,
+		Argv:     []string{"echo", "admitted"},
+		Cwd:      home,
+		Stdout:   &stdout,
+		Stderr:   &stderr,
+	})
+	if code != 0 || strings.TrimSpace(stdout.String()) != "admitted" {
+		t.Fatalf("fallback Exec after dead lease = (code=%d, stdout=%q, stderr=%q)", code, stdout.String(), stderr.String())
+	}
+}
+
+func TestRunnerAcquireDetachedFlagSetsDetachedAndPreservesSameSessionInheritance(t *testing.T) {
+	home := t.TempDir()
+	cfg := baseCfg(home)
+	cfg.Session = "sess-detached-runner"
+	startRunnerTestDaemon(t, home, cfg, platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal})
+
+	var stdout, stderr bytes.Buffer
+	code := runner.Acquire(cfg, runner.AcquireOptions{
+		Label:    "bg-stack",
+		Class:    "stack",
+		TTL:      time.Hour,
+		Wait:     5 * time.Second,
+		Detached: true,
+		Stdout:   &stdout,
+		Stderr:   &stderr,
+	})
+	if code != 0 {
+		t.Fatalf("Acquire(--detached) exited %d: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "detached; TTL-only") {
+		t.Fatalf("stdout = %q, want detached lifecycle note", stdout.String())
+	}
+
+	c, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer c.Close()
+
+	st, err := c.Status()
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if len(st.Leases) != 1 || !st.Leases[0].Detached || st.Leases[0].OwnerPID != 0 || st.Leases[0].SessionID != "sess-detached-runner" {
+		t.Fatalf("unexpected detached lease status: %+v", st.Leases)
+	}
+
+	// Same-session exec still inherits the detached lease.
+	stdout.Reset()
+	stderr.Reset()
+	code = runner.Exec(cfg, runner.ExecOptions{
+		Label:  "verify-under-detached",
+		Class:  "build",
+		Wait:   2 * time.Second,
+		Argv:   []string{"echo", "inherited-ok"},
+		Cwd:    home,
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+	if code != 0 || !strings.Contains(stderr.String(), `runs under acquire "bg-stack"`) {
+		t.Fatalf("Exec under detached lease = (code=%d, stderr=%q)", code, stderr.String())
 	}
 }

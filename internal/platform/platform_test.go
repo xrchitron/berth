@@ -95,6 +95,318 @@ func TestDetectSessionPrefersBerthSessionEnv(t *testing.T) {
 	if got := DetectSession(); got != "claude:9001|test-session" {
 		t.Fatalf("DetectSession() = %q, want claude:9001|test-session", got)
 	}
+	info := DetectSessionInfo()
+	if info.ID != "claude:9001|test-session" {
+		t.Fatalf("DetectSessionInfo().ID = %q, want claude:9001|test-session", info.ID)
+	}
+}
+
+func TestFindSessionInfoTiersAndShellFiltering(t *testing.T) {
+	lookupFrom := func(tree map[int]ProcessInfo) func(int) (ProcessInfo, bool) {
+		return func(pid int) (ProcessInfo, bool) {
+			p, ok := tree[pid]
+			return p, ok
+		}
+	}
+
+	t.Run("Tier 1 agent beats outer interactive shell", func(t *testing.T) {
+		tree := map[int]ProcessInfo{
+			600: {PPID: 500, TTY: "ttys003", Comm: "berth", Args: "berth acquire --label dev"},
+			500: {PPID: 400, TTY: "ttys003", Comm: "zsh", Args: "zsh -c berth acquire --label dev"},
+			400: {PPID: 300, TTY: "ttys000", Comm: "/usr/local/bin/claude", Args: "claude", StartTime: "Fri Dec 18 10:00:00 2026"},
+			300: {PPID: 200, TTY: "ttys000", Comm: "-zsh", Args: "-zsh", StartTime: "Fri Dec 18 09:00:00 2026"},
+			200: {PPID: 1, TTY: "??", Comm: "/usr/bin/login", Args: "/usr/bin/login"},
+		}
+		got := FindSessionInfo(600, lookupFrom(tree))
+		if got.ID != "claude:400|Fri Dec 18 10:00:00 2026" || got.OwnerPID != 400 || got.OwnerPIDStart != "Fri Dec 18 10:00:00 2026" {
+			t.Fatalf("got %+v, want claude pid 400", got)
+		}
+	})
+
+	t.Run("Tier 1 agy skips zsh -c even when zsh -c has a real TTY", func(t *testing.T) {
+		tree := map[int]ProcessInfo{
+			700: {PPID: 600, TTY: "ttys003", Comm: "berth", Args: "berth acquire --label dev"},
+			600: {PPID: 500, TTY: "ttys003", Comm: "zsh", Args: "zsh -c berth acquire --label dev", StartTime: "Fri Dec 18 10:02:00 2026"},
+			500: {PPID: 400, TTY: "??", Comm: "/opt/bin/agy", Args: "/opt/bin/agy acp", StartTime: "Fri Dec 18 10:01:00 2026"},
+			400: {PPID: 1, TTY: "??", Comm: "provider-exec", Args: "provider-exec"},
+		}
+		got := FindSessionInfo(700, lookupFrom(tree))
+		if got.ID != "agy:500|Fri Dec 18 10:01:00 2026" || got.OwnerPID != 500 || got.OwnerPIDStart != "Fri Dec 18 10:01:00 2026" {
+			t.Fatalf("got %+v, want agy pid 500", got)
+		}
+	})
+
+	t.Run("Tier 2 interactive login shell and tmux pane shell", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			tree    map[int]ProcessInfo
+			wantPID int
+		}{
+			{
+				name: "terminal tab with -/bin/zsh -l",
+				tree: map[int]ProcessInfo{
+					500: {PPID: 400, TTY: "ttys005", Comm: "berth", Args: "berth acquire --label dev"},
+					400: {PPID: 300, TTY: "ttys005", Comm: "-/bin/zsh", Args: "-/bin/zsh -l", StartTime: "t-shell"},
+					300: {PPID: 200, TTY: "ttys005", Comm: "/usr/bin/login", Args: "/usr/bin/login -flpq dev"},
+					200: {PPID: 1, TTY: "??", Comm: "terminal-host", Args: "terminal-host"},
+				},
+				wantPID: 400,
+			},
+			{
+				name: "wrapper script walks past script subshell to parent interactive -zsh",
+				tree: map[int]ProcessInfo{
+					600: {PPID: 500, TTY: "ttys000", Comm: "berth", Args: "berth acquire --label dev"},
+					500: {PPID: 400, TTY: "ttys000", Comm: "/bin/bash", Args: "/bin/bash ./scripts/up.sh", StartTime: "t-script"},
+					400: {PPID: 300, TTY: "ttys000", Comm: "-zsh", Args: "-zsh", StartTime: "t-shell"},
+					300: {PPID: 1, TTY: "??", Comm: "tmux", Args: "tmux"},
+				},
+				wantPID: 400,
+			},
+			{
+				name: "bash with --rcfile and -i counts as interactive",
+				tree: map[int]ProcessInfo{
+					500: {PPID: 400, TTY: "pts/2", Comm: "berth", Args: "berth acquire --label dev"},
+					400: {PPID: 1, TTY: "pts/2", Comm: "/bin/bash", Args: "/bin/bash --rcfile /etc/profile -i", StartTime: "t-shell"},
+				},
+				wantPID: 400,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := FindSessionInfo(500, lookupFrom(tc.tree))
+				if tc.name == "wrapper script walks past script subshell to parent interactive -zsh" {
+					got = FindSessionInfo(600, lookupFrom(tc.tree))
+				}
+				if got.ID != "shell:400|t-shell" || got.OwnerPID != tc.wantPID || got.OwnerPIDStart != "t-shell" {
+					t.Fatalf("got %+v, want shell:%d|t-shell", got, tc.wantPID)
+				}
+			})
+		}
+	})
+
+	t.Run("ephemeral subshells with real TTY are never misidentified as interactive", func(t *testing.T) {
+		ephemeralShells := []ProcessInfo{
+			{PPID: 1, TTY: "ttys003", Comm: "zsh", Args: "zsh -c berth acquire --label dev", StartTime: "t0"},
+			{PPID: 1, TTY: "ttys003", Comm: "/bin/zsh", Args: "/bin/zsh -lc berth acquire --label dev", StartTime: "t0"},
+			{PPID: 1, TTY: "ttys003", Comm: "/bin/bash", Args: "/bin/bash -ic berth acquire --label dev", StartTime: "t0"},
+			{PPID: 1, TTY: "ttys003", Comm: "/opt/homebrew/bin/fish", Args: "/opt/homebrew/bin/fish --command berth acquire", StartTime: "t0"},
+			{PPID: 1, TTY: "ttys003", Comm: "/bin/sh", Args: "/bin/sh -s", StartTime: "t0"},
+			{PPID: 1, TTY: "ttys003", Comm: "/bin/bash", Args: "/bin/bash -- ./scripts/up.sh", StartTime: "t0"},
+			{PPID: 1, TTY: "??", Comm: "-/bin/zsh", Args: "-/bin/zsh -l", StartTime: "t0"},
+		}
+		for _, sh := range ephemeralShells {
+			tree := map[int]ProcessInfo{
+				500: {PPID: 400, TTY: sh.TTY, Comm: "berth", Args: "berth acquire --label dev"},
+				400: sh,
+			}
+			got := FindSessionInfo(500, lookupFrom(tree))
+			if got.OwnerPID != 0 || got.ID != "" {
+				t.Fatalf("ephemeral shell %+v misidentified as %+v", sh, got)
+			}
+		}
+	})
+
+	t.Run("launchd or headless CI yields OwnerPID 0", func(t *testing.T) {
+		tree := map[int]ProcessInfo{
+			500: {PPID: 400, TTY: "??", Comm: "berth", Args: "berth acquire --label bg"},
+			400: {PPID: 1, TTY: "??", Comm: "/bin/sh", Args: "/bin/sh -c berth acquire --label bg", StartTime: "t0"},
+		}
+		got := FindSessionInfo(500, lookupFrom(tree))
+		if got.OwnerPID != 0 || got.ID != "" || got.OwnerPIDStart != "" {
+			t.Fatalf("expected zero SessionInfo for launchd/headless tree, got %+v", got)
+		}
+	})
+}
+
+func TestParsePPIDTTYCommHandlesSpacesInPath(t *testing.T) {
+	ppid, tty, comm, ok := parsePPIDTTYComm("  15089 ??       /Applications/Example App.app/Contents/MacOS/Example App\n")
+	if !ok || ppid != 15089 || tty != "??" || comm != "/Applications/Example App.app/Contents/MacOS/Example App" {
+		t.Fatalf("parsePPIDTTYComm() = (%d, %q, %q, %v)", ppid, tty, comm, ok)
+	}
+}
+
+func TestIsProcessPIDAliveAndIsProcessAlive(t *testing.T) {
+	self := os.Getpid()
+	if !IsProcessPIDAlive(self) {
+		t.Fatalf("expected current process %d to be alive", self)
+	}
+	st, err := PidStartTime(self)
+	if err != nil || st == "" {
+		t.Fatalf("PidStartTime(%d) = (%q, %v)", self, st, err)
+	}
+	if !IsProcessAlive(self, st) {
+		t.Fatalf("expected IsProcessAlive(%d, %q) = true", self, st)
+	}
+	if IsProcessAlive(self, "Mon Jan  1 00:00:00 1970") {
+		t.Fatalf("expected mismatched lstart to return false")
+	}
+	if IsProcessPIDAlive(0) || IsProcessPIDAlive(-1) || IsProcessPIDAlive(99999999) {
+		t.Fatalf("expected invalid/non-existent PIDs to return false")
+	}
+	if IsProcessAlive(99999999, "ignored") {
+		t.Fatalf("expected dead PID to short-circuit false")
+	}
+}
+
+func TestPidStartTimeConsistentAcrossTimezonesAndLocales(t *testing.T) {
+	self := os.Getpid()
+
+	t.Setenv("TZ", "UTC")
+	t.Setenv("LC_ALL", "C")
+	t.Setenv("LANG", "C")
+	stUTC, err := PidStartTime(self)
+	if err != nil || stUTC == "" {
+		t.Fatalf("PidStartTime(%d) under TZ=UTC = (%q, %v)", self, stUTC, err)
+	}
+
+	t.Setenv("TZ", "Asia/Tokyo")
+	t.Setenv("LC_ALL", "ja_JP.UTF-8")
+	t.Setenv("LC_TIME", "ja_JP.UTF-8")
+	t.Setenv("LANG", "ja_JP.UTF-8")
+	stTokyo, err := PidStartTime(self)
+	if err != nil || stTokyo == "" {
+		t.Fatalf("PidStartTime(%d) under TZ=Asia/Tokyo = (%q, %v)", self, stTokyo, err)
+	}
+	if stTokyo != stUTC {
+		t.Fatalf("PidStartTime mismatch across TZ: TZ=UTC %q != TZ=Asia/Tokyo %q", stUTC, stTokyo)
+	}
+	if !IsProcessAlive(self, stUTC) {
+		t.Fatalf("expected IsProcessAlive(%d, %q) = true while caller has TZ=Asia/Tokyo", self, stUTC)
+	}
+
+	t.Setenv("TZ", "America/New_York")
+	t.Setenv("LC_ALL", "fr_FR.UTF-8")
+	stNY, err := PidStartTime(self)
+	if err != nil || stNY != stUTC {
+		t.Fatalf("PidStartTime(%d) under TZ=America/New_York = (%q, %v), want %q", self, stNY, err, stUTC)
+	}
+}
+
+func TestCleanPSEnvAndParsePSStateAndLstart(t *testing.T) {
+	env := cleanPSEnv([]string{
+		"PATH=/usr/bin:/bin",
+		"TZ=Asia/Tokyo",
+		"LANG=zh_TW.UTF-8",
+		"LC_ALL=ja_JP.UTF-8",
+		"LC_TIME=de_DE.UTF-8",
+		"BERTH_SESSION=test-1",
+	})
+	var tzVals, lcAllVals, langVals []string
+	for _, kv := range env {
+		switch {
+		case len(kv) >= 3 && kv[:3] == "TZ=":
+			tzVals = append(tzVals, kv)
+		case len(kv) >= 7 && kv[:7] == "LC_ALL=":
+			lcAllVals = append(lcAllVals, kv)
+		case len(kv) >= 5 && kv[:5] == "LANG=":
+			langVals = append(langVals, kv)
+		case len(kv) >= 8 && kv[:8] == "LC_TIME=":
+			t.Fatalf("expected LC_TIME to be stripped, got %q in %v", kv, env)
+		}
+	}
+	if len(tzVals) != 1 || tzVals[0] != "TZ=UTC" {
+		t.Fatalf("expected single TZ=UTC, got %v (full env=%v)", tzVals, env)
+	}
+	if len(lcAllVals) != 1 || lcAllVals[0] != "LC_ALL=C" {
+		t.Fatalf("expected single LC_ALL=C, got %v (full env=%v)", lcAllVals, env)
+	}
+	if len(langVals) != 0 {
+		t.Fatalf("expected LANG to be stripped, got %v", langVals)
+	}
+
+	if got, err := parsePSStateAndLstart("Ss+  Fri Dec 18 03:13:11 2026    \n", 42); err != nil || got != "Fri Dec 18 03:13:11 2026" {
+		t.Fatalf("parsePSStateAndLstart(Ss+) = (%q, %v)", got, err)
+	}
+	if got, err := parsePSStateAndLstart("R    Mon Jan  5 00:04:09 2026\n", 42); err != nil || got != "Mon Jan  5 00:04:09 2026" {
+		t.Fatalf("parsePSStateAndLstart(single-digit day) = (%q, %v)", got, err)
+	}
+	for _, zombieOut := range []string{
+		"Z    Fri Dec 18 03:13:11 2026\n",
+		"Z+   Fri Dec 18 03:13:11 2026\n",
+	} {
+		if got, err := parsePSStateAndLstart(zombieOut, 42); err == nil {
+			t.Fatalf("expected zombie ps output %q to fail, got %q", zombieOut, got)
+		}
+	}
+	for _, badOut := range []string{"", "   \n", "Ss+\n"} {
+		if got, err := parsePSStateAndLstart(badOut, 42); err == nil {
+			t.Fatalf("expected malformed ps output %q to fail, got %q", badOut, got)
+		}
+	}
+}
+
+func TestParseLinuxProcStatStartTimeAndReadLinuxPidStartTime(t *testing.T) {
+	// /proc/<pid>/stat fields after ')':
+	// 0:state(3) 1:ppid(4) ... 18:itrealvalue(21) 19:starttime(22) 20:vsize(23) 21:rss(24)
+	buildStat := func(pid int, comm, state, startTicks string) string {
+		return itoa(pid) + " (" + comm + ") " + state + " 1 100 100 0 -1 4194304 10 0 0 0 5 2 0 0 20 0 1 0 " + startTicks + " 1048576 256\n"
+	}
+
+	if ticks, ok := parseLinuxProcStatStartTime(buildStat(4242, "claude", "S", "987654321")); !ok || ticks != 987654321 {
+		t.Fatalf("normal stat = (%d, %v), want (987654321, true)", ticks, ok)
+	}
+	if ticks, ok := parseLinuxProcStatStartTime(buildStat(4242, "Web Content (1) )\nworker", "R", "123456789")); !ok || ticks != 123456789 {
+		t.Fatalf("comm with spaces/parens/newline = (%d, %v), want (123456789, true)", ticks, ok)
+	}
+	if ticks, ok := parseLinuxProcStatStartTime(buildStat(4242, "defunct-sh", "Z", "987654321")); ok {
+		t.Fatalf("expected zombie state Z to return ok=false, got ticks=%d", ticks)
+	}
+	for _, malformed := range []string{
+		"",
+		"4242 claude S 1 2 3",
+		"4242 (claude) S 1 2 3 4 5",
+		buildStat(4242, "claude", "S", "not-a-uint"),
+	} {
+		if ticks, ok := parseLinuxProcStatStartTime(malformed); ok {
+			t.Fatalf("expected malformed stat %q to fail, got ticks=%d", malformed, ticks)
+		}
+	}
+
+	procRoot := t.TempDir()
+	bootPath := filepath.Join(procRoot, "sys", "kernel", "random", "boot_id")
+	if err := os.MkdirAll(filepath.Dir(bootPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bootPath, []byte("6f5e4d3c-2b1a-4000-8000-010203040506\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(procRoot, "501"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(procRoot, "501", "stat"), []byte(buildStat(501, "agy (main)", "S", "554433")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got1, err := readLinuxPidStartTime(procRoot, 501)
+	if err != nil || got1 != "6f5e4d3c-2b1a-4000-8000-010203040506:554433" {
+		t.Fatalf("readLinuxPidStartTime(boot 1) = (%q, %v)", got1, err)
+	}
+
+	// Simulate host reboot with identical PID and starttime ticks: boot_id prevents collision.
+	if err := os.WriteFile(bootPath, []byte("aaaaaaaa-bbbb-4000-8000-cccccccccccc\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got2, err := readLinuxPidStartTime(procRoot, 501)
+	if err != nil || got2 == got1 {
+		t.Fatalf("expected distinct identifier after reboot, got (%q, %v) vs %q", got2, err, got1)
+	}
+
+	// Fallback when boot_id is absent.
+	if err := os.Remove(bootPath); err != nil {
+		t.Fatal(err)
+	}
+	gotNoBoot, err := readLinuxPidStartTime(procRoot, 501)
+	if err != nil || gotNoBoot != "554433" {
+		t.Fatalf("readLinuxPidStartTime(no boot_id) = (%q, %v), want 554433", gotNoBoot, err)
+	}
+
+	// Zombie PID in /proc/<pid>/stat returns error.
+	if err := os.WriteFile(filepath.Join(procRoot, "501", "stat"), []byte(buildStat(501, "agy (main)", "Z", "554433")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if gotZ, err := readLinuxPidStartTime(procRoot, 501); err == nil {
+		t.Fatalf("expected zombie PID to return error, got %q", gotZ)
+	}
 }
 
 func TestReadLinuxMemoryMetricsFromProcAndCgroupFixtures(t *testing.T) {

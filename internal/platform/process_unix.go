@@ -4,6 +4,7 @@ package platform
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -68,66 +69,183 @@ func ListProcessTree(rootPID int) []int {
 	return tree
 }
 
-// PidStartTime returns a locale-independent process start timestamp (LC_ALL=C ps -o lstart=).
+// PidStartTime returns a locale- and timezone-independent process start identifier:
+//   - On Linux: zero-fork "<boot_id>:<starttime_ticks>" from /proc/<pid>/stat (field 22),
+//     excluding zombie ('Z') processes and avoiding procps `ps -o lstart=` ±1s uptime jitter.
+//   - On macOS: `LC_ALL=C TZ=UTC ps -o state=,lstart= -p <pid>`, stripping any pre-existing
+//     locale/TZ variables from the environment and treating zombie ('Z') processes as dead.
 func PidStartTime(pid int) (string, error) {
 	if pid <= 0 {
 		return "", fmt.Errorf("invalid pid %d", pid)
 	}
+	if runtime.GOOS == "linux" {
+		return readLinuxPidStartTime("/proc", pid)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "ps", "-o", "lstart=", "-p", strconv.Itoa(pid))
-	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	cmd := exec.CommandContext(ctx, "ps", "-o", "state=,lstart=", "-p", strconv.Itoa(pid))
+	cmd.Env = cleanPSEnv(os.Environ())
 	out, err := cmd.Output()
 	if err != nil {
 		return "", err
 	}
-	s := strings.TrimSpace(string(out))
+	return parsePSStateAndLstart(string(out), pid)
+}
+
+func cleanPSEnv(base []string) []string {
+	env := make([]string, 0, len(base)+2)
+	for _, kv := range base {
+		if strings.HasPrefix(kv, "TZ=") ||
+			strings.HasPrefix(kv, "LANG=") ||
+			strings.HasPrefix(kv, "LC_") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env, "LC_ALL=C", "TZ=UTC")
+}
+
+func parsePSStateAndLstart(out string, pid int) (string, error) {
+	s := strings.TrimSpace(out)
 	if s == "" {
 		return "", fmt.Errorf("process %d not found", pid)
 	}
-	return s, nil
+	idx := strings.IndexAny(s, " \t")
+	if idx <= 0 {
+		return "", fmt.Errorf("unexpected ps output for pid %d", pid)
+	}
+	state := s[:idx]
+	if strings.HasPrefix(state, "Z") {
+		return "", fmt.Errorf("process %d is a zombie", pid)
+	}
+	lstart := strings.TrimSpace(s[idx:])
+	if lstart == "" {
+		return "", fmt.Errorf("process %d missing lstart", pid)
+	}
+	return lstart, nil
+}
+
+// IsProcessPIDAlive performs an O(1) zero-fork existence check via kill(pid, 0).
+// Returns false when pid is invalid, does not exist (ESRCH), or (on Linux) is a zombie;
+// EPERM indicates the process exists under another user.
+func IsProcessPIDAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	err := unix.Kill(pid, 0)
+	if err != nil {
+		return errors.Is(err, unix.EPERM)
+	}
+	if runtime.GOOS == "linux" {
+		if raw, rErr := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat")); rErr == nil {
+			if _, ok := parseLinuxProcStatStartTime(string(raw)); !ok {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // IsProcessAlive verifies that pid is alive and (if expectedStart is non-empty) matches its start time
 // to prevent false positives after PID reuse or host reboot.
 func IsProcessAlive(pid int, expectedStart string) bool {
-	if pid <= 0 {
+	if !IsProcessPIDAlive(pid) {
 		return false
 	}
 	if expectedStart != "" {
 		actual, err := PidStartTime(pid)
 		return err == nil && actual == expectedStart
 	}
-	return unix.Kill(pid, 0) == nil
+	return true
 }
 
-func lookupProcessInfo(pid int) (ppid int, comm string, startTime string, ok bool) {
+func lookupProcessDetails(pid int) (ProcessInfo, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "ps", "-o", "ppid=,comm=", "-p", strconv.Itoa(pid))
-	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	cmd := exec.CommandContext(ctx, "ps", "-ww", "-o", "ppid=,tty=,comm=", "-p", strconv.Itoa(pid))
+	cmd.Env = cleanPSEnv(os.Environ())
 	out, err := cmd.Output()
 	if err != nil {
+		return ProcessInfo{}, false
+	}
+	ppid, tty, comm, ok := parsePPIDTTYComm(string(out))
+	if !ok {
+		return ProcessInfo{}, false
+	}
+
+	info := ProcessInfo{
+		PPID: ppid,
+		TTY:  tty,
+		Comm: comm,
+	}
+
+	isAgent := knownAgentNames[normalizeCommBase(comm)]
+	if isAgent {
+		st, err := PidStartTime(pid)
+		if err != nil {
+			return ProcessInfo{}, false
+		}
+		info.StartTime = st
+		return info, true
+	}
+
+	// Only inspect argv and lstart when the process looks like a shell on a real TTY,
+	// avoiding unnecessary ps forks on non-shell ancestors.
+	if isKnownShellComm(comm) && hasControllingTTY(tty) {
+		if args, ok := lookupProcessArgs(pid); ok {
+			info.Args = args
+			if isInteractiveShell(info) {
+				st, err := PidStartTime(pid)
+				if err != nil {
+					return ProcessInfo{}, false
+				}
+				info.StartTime = st
+			}
+		}
+	}
+	return info, true
+}
+
+func lookupProcessArgs(pid int) (string, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ps", "-ww", "-o", "args=", "-p", strconv.Itoa(pid))
+	cmd.Env = cleanPSEnv(os.Environ())
+	out, err := cmd.Output()
+	if err != nil {
+		return "", false
+	}
+	s := strings.TrimSpace(string(out))
+	if s == "" {
+		return "", false
+	}
+	return s, true
+}
+
+func parsePPIDTTYComm(line string) (ppid int, tty string, comm string, ok bool) {
+	s := strings.TrimSpace(line)
+	if s == "" {
 		return 0, "", "", false
 	}
-	line := strings.TrimSpace(string(out))
-	if line == "" {
+	i := strings.IndexAny(s, " \t")
+	if i < 0 {
 		return 0, "", "", false
 	}
-	fields := strings.Fields(line)
-	if len(fields) < 2 {
-		return 0, "", "", false
-	}
-	p, err := strconv.Atoi(fields[0])
+	p, err := strconv.Atoi(s[:i])
 	if err != nil {
 		return 0, "", "", false
 	}
-	c := strings.TrimSpace(strings.TrimPrefix(line, fields[0]))
-	st, err := PidStartTime(pid)
-	if err != nil {
+	s = strings.TrimLeft(s[i:], " \t")
+	j := strings.IndexAny(s, " \t")
+	if j < 0 {
 		return 0, "", "", false
 	}
-	return p, c, st, true
+	tty = s[:j]
+	comm = strings.TrimSpace(s[j:])
+	if comm == "" {
+		return 0, "", "", false
+	}
+	return p, tty, comm, true
 }
 
 // MaxNiceValue returns the highest allowed POSIX nice value on this OS (19 on Linux, 20 on macOS).
