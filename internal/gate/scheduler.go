@@ -304,7 +304,7 @@ func (s *Scheduler) TryAdmitOrEnqueue(req Request, metrics platform.MemoryMetric
 			lease.Detached = true
 			lease.PID = 0
 			lease.PIDStart = ""
-		} else if req.PID > 0 {
+		} else {
 			lease.Detached = false
 			lease.PID = req.PID
 			lease.PIDStart = req.PIDStart
@@ -409,7 +409,7 @@ func (s *Scheduler) UpsertShadowLease(req Request, now time.Time) Holder {
 				h.Detached = true
 				h.PID = 0
 				h.PIDStart = ""
-			} else if req.PID > 0 {
+			} else {
 				h.Detached = false
 				h.PID = req.PID
 				h.PIDStart = req.PIDStart

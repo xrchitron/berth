@@ -557,6 +557,7 @@ func (s *Server) handleAdmit(writer *connWriter, msg ClientMsg) (waiterToken uin
 	}
 	if deadExecs || deadLeases {
 		s.cleanupOrphanedMetaLocked()
+		s.evaluateQueueLocked(now)
 	}
 
 	req := gate.Request{
@@ -842,11 +843,15 @@ func (s *Server) handleResetStats(writer *connWriter) {
 func (s *Server) handleObserveQuery(writer *connWriter, msg ClientMsg) {
 	now := time.Now().UTC()
 	s.mu.Lock()
-	_, deadLeases := s.scheduler.PruneDeadHolders(func(pid int, _ string) bool {
+	deadExecs, deadLeases := s.scheduler.PruneDeadHolders(func(pid int, _ string) bool {
 		return platform.IsProcessPIDAlive(pid)
 	})
 	if deadLeases {
 		_ = s.store.SaveLeases(s.scheduler.ExportLeases(now))
+	}
+	if deadExecs || deadLeases {
+		s.cleanupOrphanedMetaLocked()
+		s.evaluateQueueLocked(now)
 	}
 	est := s.store.Estimate(store.EstimateRequest{
 		Key:          msg.Key,
@@ -907,9 +912,13 @@ func (s *Server) handleShadowAcquire(writer *connWriter, msg ClientMsg) {
 		ttl = time.Duration(config.DefaultTTLSec) * time.Second
 	}
 	s.mu.Lock()
-	s.scheduler.PruneDeadHolders(func(pid int, _ string) bool {
+	deadExecs, deadLeases := s.scheduler.PruneDeadHolders(func(pid int, _ string) bool {
 		return platform.IsProcessPIDAlive(pid)
 	})
+	if deadExecs || deadLeases {
+		s.cleanupOrphanedMetaLocked()
+		s.evaluateQueueLocked(now)
+	}
 	est := s.store.Estimate(store.EstimateRequest{
 		Label:      msg.Label,
 		Class:      msg.Class,

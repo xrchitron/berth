@@ -46,12 +46,12 @@ type ProcessInfo struct {
 }
 
 // DetectSession returns BERTH_SESSION if set, otherwise the auto-detected session ID
-// ("<agent>:<pid>|<lstart>" or "shell:<pid>|<lstart>").
+// ("<agent>:<pid>|<start>" or "shell:<pid>|<start>").
 func DetectSession() string {
 	return DetectSessionInfo().ID
 }
 
-// DetectSessionInfo resolves the caller's logical session ID and owning ancestor PID+lstart.
+// DetectSessionInfo resolves the caller's logical session ID and owning ancestor PID+start.
 // When BERTH_SESSION is explicitly set, ID preserves BERTH_SESSION while OwnerPID/OwnerPIDStart
 // still reflect the live owning ancestor (if any) unless the caller opts into --detached.
 func DetectSessionInfo() SessionInfo {

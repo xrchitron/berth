@@ -389,17 +389,17 @@ func TestHeadroomAwareSettleBypassAcross16GBAnd64GBHosts(t *testing.T) {
 	const mib = uint64(1024 * 1024)
 
 	cases := []struct {
-		name           string
-		totalMB        int
-		budgetGB       float64
-		minFreePct     int
-		freePct        int
-		pressure       platform.PressureLevel
-		holderEstMB    int
-		holderCurMB    int
-		incomingEstMB  int
-		wantAdmitted   bool
-		wantReasonSub  string
+		name          string
+		totalMB       int
+		budgetGB      float64
+		minFreePct    int
+		freePct       int
+		pressure      platform.PressureLevel
+		holderEstMB   int
+		holderCurMB   int
+		incomingEstMB int
+		wantAdmitted  bool
+		wantReasonSub string
 	}{
 		{
 			name:          "16 GB Mac at 46% free still enforces 30s settle",
@@ -1024,5 +1024,98 @@ func TestSameLabelRenewalUpdatesOwnerAndDetachedState(t *testing.T) {
 	}, metrics, t0.Add(2*time.Minute))
 	if !d3.Granted || !d3.Renewed || d3.Holder.Detached || d3.Holder.PID != 222 || d3.Holder.PIDStart != "t2" {
 		t.Fatalf("renew to new live owner = %+v", d3)
+	}
+
+	// 4. Renew from a headless/background environment with no matching session ancestor
+	// (PID == 0 && !Detached) -> clears stale PID 222 so old owner exit cannot kill the renewed lease.
+	d4 := s.TryAdmitOrEnqueue(gate.Request{
+		Token:      4,
+		Mode:       gate.ModeAcquire,
+		Label:      "dev-stack",
+		EstimateMB: 1536,
+		PID:        0,
+		PIDStart:   "",
+		Detached:   false,
+		TTL:        2 * time.Hour,
+	}, metrics, t0.Add(3*time.Minute))
+	if !d4.Granted || !d4.Renewed || d4.Holder.Detached || d4.Holder.PID != 0 || d4.Holder.PIDStart != "" {
+		t.Fatalf("renew from unmatched background env = %+v", d4)
+	}
+	if deadExecs, deadLeases := s.PruneDeadHolders(func(int, string) bool { return false }); deadExecs || deadLeases {
+		t.Fatalf("expected TTL-only renewed lease to survive old owner exit, got (%v, %v)", deadExecs, deadLeases)
+	}
+	if exported := s.ExportLeases(t0.Add(3 * time.Minute)); len(exported) != 1 || exported[0].OwnerPID != 0 || exported[0].OwnerPIDStart != "" || exported[0].Detached {
+		t.Fatalf("unexpected exported lease after background renewal: %+v", exported)
+	}
+
+	// 5. Renew as --detached and then renew again without --detached from unmatched env -> clears Detached=false.
+	s.TryAdmitOrEnqueue(gate.Request{
+		Token:      5,
+		Mode:       gate.ModeAcquire,
+		Label:      "dev-stack",
+		EstimateMB: 1536,
+		Detached:   true,
+		TTL:        2 * time.Hour,
+	}, metrics, t0.Add(4*time.Minute))
+	d6 := s.TryAdmitOrEnqueue(gate.Request{
+		Token:      6,
+		Mode:       gate.ModeAcquire,
+		Label:      "dev-stack",
+		EstimateMB: 1536,
+		PID:        0,
+		PIDStart:   "",
+		Detached:   false,
+		TTL:        2 * time.Hour,
+	}, metrics, t0.Add(5*time.Minute))
+	if !d6.Granted || !d6.Renewed || d6.Holder.Detached || d6.Holder.PID != 0 || d6.Holder.PIDStart != "" {
+		t.Fatalf("renew from detached to unmatched non-detached = %+v", d6)
+	}
+
+	// 6. UpsertShadowLease mirrors the exact same owner/detached transitions on renewal.
+	sh1 := s.UpsertShadowLease(gate.Request{
+		Mode:       gate.ModeAcquire,
+		Label:      "shadow-stack",
+		EstimateMB: 1024,
+		SessionID:  "claude:333|t3",
+		PID:        333,
+		PIDStart:   "t3",
+		TTL:        time.Hour,
+	}, t0)
+	if sh1.PID != 333 || sh1.PIDStart != "t3" || sh1.Detached {
+		t.Fatalf("initial shadow lease = %+v", sh1)
+	}
+	sh2 := s.UpsertShadowLease(gate.Request{
+		Mode:       gate.ModeAcquire,
+		Label:      "shadow-stack",
+		EstimateMB: 1024,
+		PID:        0,
+		PIDStart:   "",
+		Detached:   false,
+		TTL:        2 * time.Hour,
+	}, t0.Add(time.Minute))
+	if sh2.PID != 0 || sh2.PIDStart != "" || sh2.Detached {
+		t.Fatalf("shadow renewal from unmatched env = %+v", sh2)
+	}
+	sh3 := s.UpsertShadowLease(gate.Request{
+		Mode:       gate.ModeAcquire,
+		Label:      "shadow-stack",
+		EstimateMB: 1024,
+		Detached:   true,
+		TTL:        2 * time.Hour,
+	}, t0.Add(2*time.Minute))
+	if !sh3.Detached || sh3.PID != 0 || sh3.PIDStart != "" {
+		t.Fatalf("shadow renewal with --detached = %+v", sh3)
+	}
+	sh4 := s.UpsertShadowLease(gate.Request{
+		Mode:       gate.ModeAcquire,
+		Label:      "shadow-stack",
+		EstimateMB: 1024,
+		PID:        0,
+		PIDStart:   "",
+		Detached:   false,
+		TTL:        2 * time.Hour,
+	}, t0.Add(3*time.Minute))
+	if sh4.Detached || sh4.PID != 0 || sh4.PIDStart != "" {
+		t.Fatalf("shadow renewal clearing --detached = %+v", sh4)
 	}
 }

@@ -248,6 +248,167 @@ func TestIsProcessPIDAliveAndIsProcessAlive(t *testing.T) {
 	}
 }
 
+func TestPidStartTimeConsistentAcrossTimezonesAndLocales(t *testing.T) {
+	self := os.Getpid()
+
+	t.Setenv("TZ", "UTC")
+	t.Setenv("LC_ALL", "C")
+	t.Setenv("LANG", "C")
+	stUTC, err := PidStartTime(self)
+	if err != nil || stUTC == "" {
+		t.Fatalf("PidStartTime(%d) under TZ=UTC = (%q, %v)", self, stUTC, err)
+	}
+
+	t.Setenv("TZ", "Asia/Tokyo")
+	t.Setenv("LC_ALL", "ja_JP.UTF-8")
+	t.Setenv("LC_TIME", "ja_JP.UTF-8")
+	t.Setenv("LANG", "ja_JP.UTF-8")
+	stTokyo, err := PidStartTime(self)
+	if err != nil || stTokyo == "" {
+		t.Fatalf("PidStartTime(%d) under TZ=Asia/Tokyo = (%q, %v)", self, stTokyo, err)
+	}
+	if stTokyo != stUTC {
+		t.Fatalf("PidStartTime mismatch across TZ: TZ=UTC %q != TZ=Asia/Tokyo %q", stUTC, stTokyo)
+	}
+	if !IsProcessAlive(self, stUTC) {
+		t.Fatalf("expected IsProcessAlive(%d, %q) = true while caller has TZ=Asia/Tokyo", self, stUTC)
+	}
+
+	t.Setenv("TZ", "America/New_York")
+	t.Setenv("LC_ALL", "fr_FR.UTF-8")
+	stNY, err := PidStartTime(self)
+	if err != nil || stNY != stUTC {
+		t.Fatalf("PidStartTime(%d) under TZ=America/New_York = (%q, %v), want %q", self, stNY, err, stUTC)
+	}
+}
+
+func TestCleanPSEnvAndParsePSStateAndLstart(t *testing.T) {
+	env := cleanPSEnv([]string{
+		"PATH=/usr/bin:/bin",
+		"TZ=Asia/Tokyo",
+		"LANG=zh_TW.UTF-8",
+		"LC_ALL=ja_JP.UTF-8",
+		"LC_TIME=de_DE.UTF-8",
+		"BERTH_SESSION=test-1",
+	})
+	var tzVals, lcAllVals, langVals []string
+	for _, kv := range env {
+		switch {
+		case len(kv) >= 3 && kv[:3] == "TZ=":
+			tzVals = append(tzVals, kv)
+		case len(kv) >= 7 && kv[:7] == "LC_ALL=":
+			lcAllVals = append(lcAllVals, kv)
+		case len(kv) >= 5 && kv[:5] == "LANG=":
+			langVals = append(langVals, kv)
+		case len(kv) >= 8 && kv[:8] == "LC_TIME=":
+			t.Fatalf("expected LC_TIME to be stripped, got %q in %v", kv, env)
+		}
+	}
+	if len(tzVals) != 1 || tzVals[0] != "TZ=UTC" {
+		t.Fatalf("expected single TZ=UTC, got %v (full env=%v)", tzVals, env)
+	}
+	if len(lcAllVals) != 1 || lcAllVals[0] != "LC_ALL=C" {
+		t.Fatalf("expected single LC_ALL=C, got %v (full env=%v)", lcAllVals, env)
+	}
+	if len(langVals) != 0 {
+		t.Fatalf("expected LANG to be stripped, got %v", langVals)
+	}
+
+	if got, err := parsePSStateAndLstart("Ss+  Fri Dec 18 03:13:11 2026    \n", 42); err != nil || got != "Fri Dec 18 03:13:11 2026" {
+		t.Fatalf("parsePSStateAndLstart(Ss+) = (%q, %v)", got, err)
+	}
+	if got, err := parsePSStateAndLstart("R    Mon Jan  5 00:04:09 2026\n", 42); err != nil || got != "Mon Jan  5 00:04:09 2026" {
+		t.Fatalf("parsePSStateAndLstart(single-digit day) = (%q, %v)", got, err)
+	}
+	for _, zombieOut := range []string{
+		"Z    Fri Dec 18 03:13:11 2026\n",
+		"Z+   Fri Dec 18 03:13:11 2026\n",
+	} {
+		if got, err := parsePSStateAndLstart(zombieOut, 42); err == nil {
+			t.Fatalf("expected zombie ps output %q to fail, got %q", zombieOut, got)
+		}
+	}
+	for _, badOut := range []string{"", "   \n", "Ss+\n"} {
+		if got, err := parsePSStateAndLstart(badOut, 42); err == nil {
+			t.Fatalf("expected malformed ps output %q to fail, got %q", badOut, got)
+		}
+	}
+}
+
+func TestParseLinuxProcStatStartTimeAndReadLinuxPidStartTime(t *testing.T) {
+	// /proc/<pid>/stat fields after ')':
+	// 0:state(3) 1:ppid(4) ... 18:itrealvalue(21) 19:starttime(22) 20:vsize(23) 21:rss(24)
+	buildStat := func(pid int, comm, state, startTicks string) string {
+		return itoa(pid) + " (" + comm + ") " + state + " 1 100 100 0 -1 4194304 10 0 0 0 5 2 0 0 20 0 1 0 " + startTicks + " 1048576 256\n"
+	}
+
+	if ticks, ok := parseLinuxProcStatStartTime(buildStat(4242, "claude", "S", "987654321")); !ok || ticks != 987654321 {
+		t.Fatalf("normal stat = (%d, %v), want (987654321, true)", ticks, ok)
+	}
+	if ticks, ok := parseLinuxProcStatStartTime(buildStat(4242, "Web Content (1) )\nworker", "R", "123456789")); !ok || ticks != 123456789 {
+		t.Fatalf("comm with spaces/parens/newline = (%d, %v), want (123456789, true)", ticks, ok)
+	}
+	if ticks, ok := parseLinuxProcStatStartTime(buildStat(4242, "defunct-sh", "Z", "987654321")); ok {
+		t.Fatalf("expected zombie state Z to return ok=false, got ticks=%d", ticks)
+	}
+	for _, malformed := range []string{
+		"",
+		"4242 claude S 1 2 3",
+		"4242 (claude) S 1 2 3 4 5",
+		buildStat(4242, "claude", "S", "not-a-uint"),
+	} {
+		if ticks, ok := parseLinuxProcStatStartTime(malformed); ok {
+			t.Fatalf("expected malformed stat %q to fail, got ticks=%d", malformed, ticks)
+		}
+	}
+
+	procRoot := t.TempDir()
+	bootPath := filepath.Join(procRoot, "sys", "kernel", "random", "boot_id")
+	if err := os.MkdirAll(filepath.Dir(bootPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bootPath, []byte("6f5e4d3c-2b1a-4000-8000-010203040506\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(procRoot, "501"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(procRoot, "501", "stat"), []byte(buildStat(501, "agy (main)", "S", "554433")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got1, err := readLinuxPidStartTime(procRoot, 501)
+	if err != nil || got1 != "6f5e4d3c-2b1a-4000-8000-010203040506:554433" {
+		t.Fatalf("readLinuxPidStartTime(boot 1) = (%q, %v)", got1, err)
+	}
+
+	// Simulate host reboot with identical PID and starttime ticks: boot_id prevents collision.
+	if err := os.WriteFile(bootPath, []byte("aaaaaaaa-bbbb-4000-8000-cccccccccccc\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got2, err := readLinuxPidStartTime(procRoot, 501)
+	if err != nil || got2 == got1 {
+		t.Fatalf("expected distinct identifier after reboot, got (%q, %v) vs %q", got2, err, got1)
+	}
+
+	// Fallback when boot_id is absent.
+	if err := os.Remove(bootPath); err != nil {
+		t.Fatal(err)
+	}
+	gotNoBoot, err := readLinuxPidStartTime(procRoot, 501)
+	if err != nil || gotNoBoot != "554433" {
+		t.Fatalf("readLinuxPidStartTime(no boot_id) = (%q, %v), want 554433", gotNoBoot, err)
+	}
+
+	// Zombie PID in /proc/<pid>/stat returns error.
+	if err := os.WriteFile(filepath.Join(procRoot, "501", "stat"), []byte(buildStat(501, "agy (main)", "Z", "554433")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if gotZ, err := readLinuxPidStartTime(procRoot, 501); err == nil {
+		t.Fatalf("expected zombie PID to return error, got %q", gotZ)
+	}
+}
+
 func TestReadLinuxMemoryMetricsFromProcAndCgroupFixtures(t *testing.T) {
 	root := t.TempDir()
 	procRoot := filepath.Join(root, "proc")

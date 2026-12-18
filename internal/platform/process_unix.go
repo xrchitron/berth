@@ -69,35 +69,81 @@ func ListProcessTree(rootPID int) []int {
 	return tree
 }
 
-// PidStartTime returns a locale-independent process start timestamp (LC_ALL=C ps -o lstart=).
+// PidStartTime returns a locale- and timezone-independent process start identifier:
+//   - On Linux: zero-fork "<boot_id>:<starttime_ticks>" from /proc/<pid>/stat (field 22),
+//     excluding zombie ('Z') processes and avoiding procps `ps -o lstart=` ±1s uptime jitter.
+//   - On macOS: `LC_ALL=C TZ=UTC ps -o state=,lstart= -p <pid>`, stripping any pre-existing
+//     locale/TZ variables from the environment and treating zombie ('Z') processes as dead.
 func PidStartTime(pid int) (string, error) {
 	if pid <= 0 {
 		return "", fmt.Errorf("invalid pid %d", pid)
 	}
+	if runtime.GOOS == "linux" {
+		return readLinuxPidStartTime("/proc", pid)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "ps", "-o", "lstart=", "-p", strconv.Itoa(pid))
-	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	cmd := exec.CommandContext(ctx, "ps", "-o", "state=,lstart=", "-p", strconv.Itoa(pid))
+	cmd.Env = cleanPSEnv(os.Environ())
 	out, err := cmd.Output()
 	if err != nil {
 		return "", err
 	}
-	s := strings.TrimSpace(string(out))
+	return parsePSStateAndLstart(string(out), pid)
+}
+
+func cleanPSEnv(base []string) []string {
+	env := make([]string, 0, len(base)+2)
+	for _, kv := range base {
+		if strings.HasPrefix(kv, "TZ=") ||
+			strings.HasPrefix(kv, "LANG=") ||
+			strings.HasPrefix(kv, "LC_") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env, "LC_ALL=C", "TZ=UTC")
+}
+
+func parsePSStateAndLstart(out string, pid int) (string, error) {
+	s := strings.TrimSpace(out)
 	if s == "" {
 		return "", fmt.Errorf("process %d not found", pid)
 	}
-	return s, nil
+	idx := strings.IndexAny(s, " \t")
+	if idx <= 0 {
+		return "", fmt.Errorf("unexpected ps output for pid %d", pid)
+	}
+	state := s[:idx]
+	if strings.HasPrefix(state, "Z") {
+		return "", fmt.Errorf("process %d is a zombie", pid)
+	}
+	lstart := strings.TrimSpace(s[idx:])
+	if lstart == "" {
+		return "", fmt.Errorf("process %d missing lstart", pid)
+	}
+	return lstart, nil
 }
 
 // IsProcessPIDAlive performs an O(1) zero-fork existence check via kill(pid, 0).
-// Returns false when pid is invalid or does not exist (ESRCH); EPERM indicates the
-// process exists under another user.
+// Returns false when pid is invalid, does not exist (ESRCH), or (on Linux) is a zombie;
+// EPERM indicates the process exists under another user.
 func IsProcessPIDAlive(pid int) bool {
 	if pid <= 0 {
 		return false
 	}
 	err := unix.Kill(pid, 0)
-	return err == nil || errors.Is(err, unix.EPERM)
+	if err != nil {
+		return errors.Is(err, unix.EPERM)
+	}
+	if runtime.GOOS == "linux" {
+		if raw, rErr := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat")); rErr == nil {
+			if _, ok := parseLinuxProcStatStartTime(string(raw)); !ok {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // IsProcessAlive verifies that pid is alive and (if expectedStart is non-empty) matches its start time
@@ -117,7 +163,7 @@ func lookupProcessDetails(pid int) (ProcessInfo, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "ps", "-ww", "-o", "ppid=,tty=,comm=", "-p", strconv.Itoa(pid))
-	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	cmd.Env = cleanPSEnv(os.Environ())
 	out, err := cmd.Output()
 	if err != nil {
 		return ProcessInfo{}, false
@@ -164,7 +210,7 @@ func lookupProcessArgs(pid int) (string, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "ps", "-ww", "-o", "args=", "-p", strconv.Itoa(pid))
-	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	cmd.Env = cleanPSEnv(os.Environ())
 	out, err := cmd.Output()
 	if err != nil {
 		return "", false
