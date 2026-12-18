@@ -3,7 +3,7 @@ import { chmod, mkdir, rename, unlink, writeFile } from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 
-export const PLUGIN_VERSION = '0.1.0'
+export const PLUGIN_VERSION = '0.1.1'
 export const DEFAULT_RELEASE_BASE_URL = 'https://github.com/xrchitron/berth/releases/download'
 
 export type SupportedPlatform = 'darwin' | 'linux'

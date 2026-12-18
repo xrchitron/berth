@@ -3,7 +3,7 @@
   "execution": "trusted-worker",
   "id": "berth",
   "name": "Berth",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Memory-aware command scheduler, stack leases, and live queue panel for parallel coding agents.",
   "author": {
     "name": "Chester Chen",

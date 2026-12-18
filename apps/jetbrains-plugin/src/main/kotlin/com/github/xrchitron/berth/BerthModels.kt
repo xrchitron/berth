@@ -5,7 +5,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-const val PLUGIN_VERSION = "0.1.0"
+const val PLUGIN_VERSION = "0.1.1"
 const val DEFAULT_RELEASE_BASE_URL = "https://github.com/xrchitron/berth/releases/download"
 
 data class MemoryMetrics(
