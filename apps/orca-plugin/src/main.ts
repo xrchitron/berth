@@ -801,6 +801,55 @@ export function createBerthWorker(
     })
   )
 
+  async function runQueueAction(action: 'bump' | 'force', rawId: unknown): Promise<ActionResult> {
+    const id = typeof rawId === 'number' && Number.isInteger(rawId) && rawId > 0 ? rawId : null
+    if (id === null) {
+      return { ok: false, message: 'Valid queued job id is required.', state }
+    }
+    const binaryPath = state.binary.path ?? findBerthBinary(deps)
+    if (!binaryPath) {
+      return { ok: false, message: 'berth binary not found.', state }
+    }
+    try {
+      const res = await runCli(binaryPath, ['queue', action, '--id', String(id), '--json'], {
+        timeoutMs: ACTION_TIMEOUT_MS
+      })
+      const nextState = await refresh(false)
+      if (res.exitCode !== 0) {
+        return {
+          ok: false,
+          message: res.stderr.trim() || `Failed to ${action} queued job #${id}.`,
+          state: nextState
+        }
+      }
+      const parsed = parseJsonSafe<{ message?: string }>(res.stdout)
+      const fallback = action === 'bump' ? `Bumped queued job [id:${id}].` : `Force-started queued job [id:${id}].`
+      return {
+        ok: true,
+        message: parsed?.message?.trim() || fallback,
+        state: nextState
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        message: errorMessage(err),
+        state: await refresh(false)
+      }
+    }
+  }
+
+  disposables.push(
+    orca.panels.handle('berth.bumpWaiter', async (input): Promise<ActionResult> => {
+      return runQueueAction('bump', input?.id)
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('berth.forceWaiter', async (input): Promise<ActionResult> => {
+      return runQueueAction('force', input?.id)
+    })
+  )
+
   disposables.push(
     orca.panels.handle('berth.resetStats', async (): Promise<ActionResult> => {
       const binaryPath = state.binary.path ?? findBerthBinary(deps)

@@ -23,6 +23,7 @@ export interface RunningItemView {
   startedAtMs: number
   etaLabel: string | null
   inheritedFrom: string | null
+  forced: boolean
 }
 
 export interface LeaseItemView {
@@ -33,13 +34,17 @@ export interface LeaseItemView {
   expiresInLabel: string
   heldLabel: string
   shadow: boolean
+  forced: boolean
 }
 
 export interface WaiterItemView {
+  id: number | null
   position: number
   label: string
   priority: 'interactive' | 'background'
   priorityTone: Tone
+  promoted: boolean
+  canBump: boolean
   estimateGB: string
   reason: string
   queuedAtMs: number
@@ -163,7 +168,8 @@ function mapRunning(r: HolderView, nowMs: number): RunningItemView {
     estimateSource: sourceBadgeLabel(r.estimateSource),
     startedAtMs,
     etaLabel,
-    inheritedFrom: r.inheritedFrom || null
+    inheritedFrom: r.inheritedFrom || null,
+    forced: Boolean(r.forced)
   }
 }
 
@@ -175,16 +181,22 @@ function mapLease(l: LeaseView): LeaseItemView {
     sessionId: l.sessionId || null,
     expiresInLabel: formatDurationShort(l.expiresInSec),
     heldLabel: formatDurationShort(l.heldSec),
-    shadow: Boolean(l.shadow)
+    shadow: Boolean(l.shadow),
+    forced: Boolean(l.forced)
   }
 }
 
 function mapWaiter(w: WaiterSnapshot, nowMs: number): WaiterItemView {
+  const id = typeof w.id === 'number' && Number.isInteger(w.id) && w.id > 0 ? w.id : null
+  const promoted = Boolean(w.promoted)
   return {
+    id,
     position: w.position,
     label: w.label,
     priority: w.priority,
     priorityTone: w.priority === 'interactive' ? 'accent' : 'neutral',
+    promoted,
+    canBump: id !== null && !(w.position === 1 && promoted),
     estimateGB: formatGB(w.estimateMB),
     reason: w.reason,
     queuedAtMs: parseTimestampMs(w.queuedAt, nowMs),

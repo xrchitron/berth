@@ -14,6 +14,7 @@ type ClientMsg struct {
 	ID            uint64             `json:"id,omitempty"`
 	Mode          gate.Mode          `json:"mode,omitempty"`
 	Label         string             `json:"label,omitempty"`
+	Target        string             `json:"target,omitempty"`
 	Key           string             `json:"key,omitempty"`
 	NormalizedCmd string             `json:"normalizedCmd,omitempty"`
 	Class         string             `json:"class,omitempty"`
@@ -42,12 +43,15 @@ type ServerMsg struct {
 	Type           string          `json:"type"`
 	Version        string          `json:"version,omitempty"`
 	ID             uint64          `json:"id,omitempty"`
+	Label          string          `json:"label,omitempty"`
 	Position       int             `json:"position,omitempty"`
 	Reason         string          `json:"reason,omitempty"`
 	RetryAfterSec  int             `json:"retryAfterSec,omitempty"`
 	EstimateMB     int             `json:"estimateMB,omitempty"`
 	EstimateSource string          `json:"estimateSource,omitempty"`
 	ETASec         int             `json:"etaSec,omitempty"`
+	Granted        bool            `json:"granted,omitempty"`
+	Forced         bool            `json:"forced,omitempty"`
 	Inherited      bool            `json:"inherited,omitempty"`
 	InheritedFrom  string          `json:"inheritedFrom,omitempty"`
 	Renewed        bool            `json:"renewed,omitempty"`
@@ -75,6 +79,7 @@ type HolderView struct {
 	ElapsedSec     int           `json:"elapsedSec"`
 	AvgDurationMs  int64         `json:"avgDurationMs,omitempty"`
 	InheritedFrom  string        `json:"inheritedFrom,omitempty"`
+	Forced         bool          `json:"forced,omitempty"`
 }
 
 // LeaseView describes an active acquire stack lease in status JSON.
@@ -91,6 +96,7 @@ type LeaseView struct {
 	HeldSec      int       `json:"heldSec"`
 	ExpiresInSec int       `json:"expiresInSec"`
 	Shadow       bool      `json:"shadow,omitempty"`
+	Forced       bool      `json:"forced,omitempty"`
 }
 
 // StatusResponse is the JSON schema returned by `berth status --json` and consumed by the Orca plugin.

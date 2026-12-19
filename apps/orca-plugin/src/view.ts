@@ -52,6 +52,7 @@ export interface RunningItemView {
   startedAtMs: number
   etaLabel: string | null
   inheritedFrom: string | null
+  forced: boolean
 }
 
 export interface LeaseItemView {
@@ -64,16 +65,21 @@ export interface LeaseItemView {
   expiresInLabel: string
   heldLabel: string
   shadow: boolean
+  forced: boolean
 }
 
 export interface WaiterItemView {
   key: string
+  id: number | null
   position: number
   label: string
   priority: 'interactive' | 'background'
   priorityTone: Tone
+  promoted: boolean
+  canBump: boolean
   estimateGB: string
   reason: string
+  forceWarning: string
   queuedAtMs: number
   etaLabel: string | null
 }
@@ -197,7 +203,8 @@ function mapRunning(r: HolderView, index: number, nowMs: number): RunningItemVie
     estimateSource: sourceBadgeLabel(r.estimateSource),
     startedAtMs,
     etaLabel,
-    inheritedFrom: r.inheritedFrom ? sanitizeLabel(r.inheritedFrom, 80) : null
+    inheritedFrom: r.inheritedFrom ? sanitizeLabel(r.inheritedFrom, 80) : null,
+    forced: Boolean(r.forced)
   }
 }
 
@@ -211,19 +218,40 @@ function mapLease(l: LeaseView, index: number): LeaseItemView {
     sessionId: l.sessionId ? sanitizeLabel(l.sessionId, 80) : null,
     expiresInLabel: formatDurationShort(l.expiresInSec),
     heldLabel: formatDurationShort(l.heldSec),
-    shadow: Boolean(l.shadow)
+    shadow: Boolean(l.shadow),
+    forced: Boolean(l.forced)
   }
 }
 
-function mapWaiter(w: WaiterSnapshot, index: number, nowMs: number): WaiterItemView {
+function mapWaiter(
+  w: WaiterSnapshot,
+  index: number,
+  nowMs: number,
+  heldMB: number,
+  budgetMB: number,
+  pressure: PressureLevel | undefined
+): WaiterItemView {
+  const id = typeof w.id === 'number' && Number.isInteger(w.id) && w.id > 0 ? w.id : null
+  const promoted = Boolean(w.promoted)
+  const projectedGB = formatGB(heldMB + Math.max(0, w.estimateMB))
+  const budgetGB = formatGB(budgetMB)
+  const pressureText = pressure ?? 'unknown'
+  const rawWarning =
+    budgetMB > 0 && heldMB + Math.max(0, w.estimateMB) > budgetMB
+      ? `Will oversubscribe (${projectedGB}/${budgetGB} GB) · pressure ${pressureText}`
+      : `Bypass gates (${formatGB(heldMB)}/${budgetGB} GB held) · pressure ${pressureText}`
   return {
-    key: safeItemKey('wait', index, `${w.position}-${w.label}`),
+    key: safeItemKey('wait', index, id ?? `${w.position}-${w.label}`),
+    id,
     position: w.position,
-    label: sanitizeLabel(w.label) || 'command',
+    label: sanitizeLabel(w.label, 280) || 'command',
     priority: w.priority,
     priorityTone: w.priority === 'interactive' ? 'accent' : 'neutral',
+    promoted,
+    canBump: id !== null && !(w.position === 1 && promoted),
     estimateGB: formatGB(w.estimateMB),
     reason: sanitizeLabel(w.reason, 240),
+    forceWarning: sanitizeLabel(rawWarning, 160),
     queuedAtMs: parseTimestampMs(w.queuedAt, nowMs),
     etaLabel: w.etaSec && w.etaSec > 0 ? `~${formatDurationShort(w.etaSec)}` : null
   }
@@ -533,7 +561,7 @@ export function buildPanelViewModel(
     policyLabel: sanitizeLabel(st ? `${st.policy} · ${st.mode}` : state.stats?.policy || 'learned', 120),
     running: (st?.running ?? []).map((r, idx) => mapRunning(r, idx, nowMs)),
     leases: (st?.leases ?? []).map((l, idx) => mapLease(l, idx)),
-    waiting: (st?.waiting ?? []).map((w, idx) => mapWaiter(w, idx, nowMs)),
+    waiting: (st?.waiting ?? []).map((w, idx) => mapWaiter(w, idx, nowMs, heldMB, budgetMB, st?.memory.pressure)),
     learnedItems: buildLearnedItems(learned, sort),
     learnedCount: learned.length,
     telemetryMode: telemetry.mode,

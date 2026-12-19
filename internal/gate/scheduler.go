@@ -3,6 +3,7 @@ package gate
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -46,6 +47,7 @@ type Holder struct {
 	ExpiresAt      time.Time `json:"expiresAt,omitempty"`
 	InheritedFrom  string    `json:"inheritedFrom,omitempty"`
 	Shadow         bool      `json:"shadow,omitempty"`
+	Forced         bool      `json:"forced,omitempty"`
 	AvgDurationMs  int64     `json:"avgDurationMs,omitempty"`
 }
 
@@ -89,6 +91,7 @@ type Request struct {
 	TTL            time.Duration
 	AvgDurationMs  int64
 	QueuedAt       time.Time
+	PromoteSeq     uint64
 }
 
 // Decision is the result of evaluating a Request against the scheduler state.
@@ -98,6 +101,7 @@ type Decision struct {
 	Holder     Holder
 	Inherited  bool
 	Renewed    bool
+	Forced     bool
 	Position   int
 	Reason     string
 	RetryAfter time.Duration
@@ -106,9 +110,13 @@ type Decision struct {
 
 // WaiterSnapshot describes one queued request for status display.
 type WaiterSnapshot struct {
+	ID             uint64    `json:"id,omitempty"`
+	Mode           Mode      `json:"mode,omitempty"`
+	PID            int       `json:"pid,omitempty"`
 	Position       int       `json:"position"`
 	Label          string    `json:"label"`
 	Priority       Priority  `json:"priority"`
+	Promoted       bool      `json:"promoted,omitempty"`
 	Source         string    `json:"source,omitempty"`
 	EstimateMB     int       `json:"estimateMB"`
 	EstimateSource string    `json:"estimateSource,omitempty"`
@@ -120,10 +128,11 @@ type WaiterSnapshot struct {
 // Scheduler is a pure, deterministic state machine implementing Berth's admission rules.
 // Concurrency protection is owned by the caller (e.g. daemon mutex).
 type Scheduler struct {
-	cfg     config.Config
-	nextID  uint64
-	holders []*Holder
-	queue   []Request
+	cfg            config.Config
+	nextID         uint64
+	nextPromoteSeq uint64
+	holders        []*Holder
+	queue          []Request
 }
 
 // NewScheduler creates a new Scheduler with the given configuration.
@@ -177,6 +186,7 @@ func (s *Scheduler) RestoreLeases(leases []store.Lease, now time.Time) {
 			Since:          l.Since,
 			ExpiresAt:      l.ExpiresAt,
 			Shadow:         l.Shadow,
+			Forced:         l.Forced,
 		})
 	}
 }
@@ -219,6 +229,7 @@ func (s *Scheduler) ExportLeases(now time.Time) []store.Lease {
 			Since:         h.Since,
 			ExpiresAt:     h.ExpiresAt,
 			Shadow:        h.Shadow,
+			Forced:        h.Forced,
 		})
 	}
 	return out
@@ -384,7 +395,7 @@ func (s *Scheduler) SimulateAdmit(req Request, metrics platform.MemoryMetrics, n
 	}
 	if len(s.queue) > 0 {
 		head := s.queue[0]
-		if priorityRank(req.Priority) <= priorityRank(head.Priority) {
+		if head.PromoteSeq > 0 || priorityRank(req.Priority) <= priorityRank(head.Priority) {
 			return false, fmt.Sprintf("queued behind \"%s\"", head.Label)
 		}
 	}
@@ -512,6 +523,171 @@ func (s *Scheduler) RemoveWaiter(token uint64) bool {
 	return false
 }
 
+// ResolveWaiter atomically resolves a queued waiter by explicit ID, explicit label, or
+// positional target (positive integer matching a queued token, otherwise label match).
+// Label matching tries exact match first, then unique case-sensitive prefix, then unique
+// case-insensitive prefix; ambiguous matches return an error listing all candidates.
+func (s *Scheduler) ResolveWaiter(id uint64, label, target string) (Request, error) {
+	if id > 0 {
+		for _, w := range s.queue {
+			if w.Token == id {
+				return w, nil
+			}
+		}
+		return Request{}, fmt.Errorf("no queued job with id %d%s", id, s.formatQueuedHint())
+	}
+
+	if label != "" {
+		return s.resolveWaiterByLabel(label)
+	}
+
+	trimmed := strings.TrimSpace(target)
+	if trimmed == "" {
+		return Request{}, fmt.Errorf("target job id or label is required")
+	}
+
+	if parsed, err := strconv.ParseUint(trimmed, 10, 64); err == nil && parsed > 0 {
+		for _, w := range s.queue {
+			if w.Token == parsed {
+				return w, nil
+			}
+		}
+		// Fall through to label resolution in case a job's label is numeric or starts with digits.
+		if req, lerr := s.resolveWaiterByLabel(trimmed); lerr == nil {
+			return req, nil
+		} else if strings.HasPrefix(lerr.Error(), "ambiguous ") {
+			return Request{}, lerr
+		}
+		return Request{}, fmt.Errorf("no queued job with id %d%s", parsed, s.formatQueuedHint())
+	}
+
+	return s.resolveWaiterByLabel(trimmed)
+}
+
+func (s *Scheduler) resolveWaiterByLabel(query string) (Request, error) {
+	if len(s.queue) == 0 {
+		return Request{}, fmt.Errorf("no queued job matching %q (queue is empty)", query)
+	}
+
+	type candidate struct {
+		pos int
+		req Request
+	}
+
+	collect := func(pred func(Request) bool) []candidate {
+		var out []candidate
+		for i, w := range s.queue {
+			if pred(w) {
+				out = append(out, candidate{pos: i + 1, req: w})
+			}
+		}
+		return out
+	}
+
+	formatAmbiguous := func(matches []candidate) error {
+		parts := make([]string, len(matches))
+		for i, m := range matches {
+			parts[i] = fmt.Sprintf("[id:%d] #%d %q", m.req.Token, m.pos, m.req.Label)
+		}
+		return fmt.Errorf("ambiguous queued job %q matches %d jobs: %s (specify --id <N>)",
+			query, len(matches), strings.Join(parts, ", "))
+	}
+
+	// 1. Exact label match.
+	if matches := collect(func(w Request) bool { return w.Label == query }); len(matches) == 1 {
+		return matches[0].req, nil
+	} else if len(matches) > 1 {
+		return Request{}, formatAmbiguous(matches)
+	}
+
+	// 2. Case-sensitive prefix match.
+	if matches := collect(func(w Request) bool { return strings.HasPrefix(w.Label, query) }); len(matches) == 1 {
+		return matches[0].req, nil
+	} else if len(matches) > 1 {
+		return Request{}, formatAmbiguous(matches)
+	}
+
+	// 3. Case-insensitive prefix match.
+	lowerQuery := strings.ToLower(query)
+	if matches := collect(func(w Request) bool { return strings.HasPrefix(strings.ToLower(w.Label), lowerQuery) }); len(matches) == 1 {
+		return matches[0].req, nil
+	} else if len(matches) > 1 {
+		return Request{}, formatAmbiguous(matches)
+	}
+
+	return Request{}, fmt.Errorf("no queued job matching %q%s", query, s.formatQueuedHint())
+}
+
+func (s *Scheduler) formatQueuedHint() string {
+	if len(s.queue) == 0 {
+		return " (queue is empty)"
+	}
+	parts := make([]string, len(s.queue))
+	for i, w := range s.queue {
+		parts[i] = fmt.Sprintf("[id:%d] #%d %q", w.Token, i+1, w.Label)
+	}
+	return fmt.Sprintf(" (queued: %s)", strings.Join(parts, ", "))
+}
+
+// PromoteWaiter moves the queued request identified by token to the front of the queue (LIFO
+// among promoted requests) without changing its Priority or bypassing admission gates.
+// Promoting a waiter that is already promoted at #1 is idempotent.
+func (s *Scheduler) PromoteWaiter(token uint64) (pos int, label string, ok bool) {
+	idx := -1
+	for i, w := range s.queue {
+		if w.Token == token {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return 0, "", false
+	}
+	label = s.queue[idx].Label
+	if idx == 0 && s.queue[0].PromoteSeq > 0 {
+		return 1, label, true
+	}
+	s.nextPromoteSeq++
+	s.queue[idx].PromoteSeq = s.nextPromoteSeq
+	s.sortQueue()
+	for i, w := range s.queue {
+		if w.Token == token {
+			return i + 1, label, true
+		}
+	}
+	return 1, label, true
+}
+
+// ForceAdmitWaiter removes the queued request identified by token from any position in the queue
+// and admits it immediately as an active holder, bypassing all admission gates while preserving
+// its Priority and normal EffectiveMB() accounting.
+func (s *Scheduler) ForceAdmitWaiter(token uint64, now time.Time) (Decision, bool) {
+	s.PruneExpired(now)
+	idx := -1
+	for i, w := range s.queue {
+		if w.Token == token {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return Decision{}, false
+	}
+	w := s.queue[idx]
+	s.queue = append(s.queue[:idx], s.queue[idx+1:]...)
+
+	h := s.addHolder(w, now, "")
+	s.holders[len(s.holders)-1].Forced = true
+	h.Forced = true
+
+	return Decision{
+		Token:   w.Token,
+		Granted: true,
+		Holder:  h,
+		Forced:  true,
+	}, true
+}
+
 // HeldMB returns the total effective MB held by non-shadow holders,
 // including live measured CurrentMB of inherited exec runs.
 func (s *Scheduler) HeldMB() int {
@@ -555,9 +731,13 @@ func (s *Scheduler) Waiters(metrics platform.MemoryMetrics, now time.Time) []Wai
 			reason = fmt.Sprintf("queued behind #1 \"%s\" (%s)", s.queue[0].Label, headReason)
 		}
 		out[i] = WaiterSnapshot{
+			ID:             w.Token,
+			Mode:           w.Mode,
+			PID:            w.PID,
 			Position:       i + 1,
 			Label:          w.Label,
 			Priority:       w.Priority,
+			Promoted:       w.PromoteSeq > 0,
 			Source:         w.Source,
 			EstimateMB:     w.EstimateMB,
 			EstimateSource: w.EstimateSource,
@@ -672,7 +852,14 @@ func (s *Scheduler) addHolder(req Request, now time.Time, inheritedFrom string) 
 
 func (s *Scheduler) enqueue(req Request) {
 	s.queue = append(s.queue, req)
+	s.sortQueue()
+}
+
+func (s *Scheduler) sortQueue() {
 	sort.SliceStable(s.queue, func(i, j int) bool {
+		if s.queue[i].PromoteSeq != s.queue[j].PromoteSeq {
+			return s.queue[i].PromoteSeq > s.queue[j].PromoteSeq
+		}
 		ri, rj := priorityRank(s.queue[i].Priority), priorityRank(s.queue[j].Priority)
 		if ri != rj {
 			return ri > rj

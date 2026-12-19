@@ -186,6 +186,20 @@ describe('Berth worker lifecycle, polling & actions', () => {
             }
           }
           if (args[0] === 'release' || args[0] === 'observe') return { exitCode: 0, stdout: '', stderr: '' }
+          if (args[0] === 'queue' && args[1] === 'bump') {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({ ok: true, action: 'bump', id: 18, position: 1, message: 'bumped "acme-api: integration suite" [id:18] to #1' }),
+              stderr: ''
+            }
+          }
+          if (args[0] === 'queue' && args[1] === 'force') {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({ ok: true, action: 'force', id: 22, granted: true, forced: true, message: 'force-started "acme-api: integration suite" (holder id:22)' }),
+              stderr: ''
+            }
+          }
           return { exitCode: 1, stdout: '', stderr: 'unexpected' }
         }
       }),
@@ -225,6 +239,19 @@ describe('Berth worker lifecycle, polling & actions', () => {
     const resetRes = await worker.request('berth.resetStats')
     assert.equal(resetRes.ok, true)
     assert.ok(calls.some((c) => c[0] === 'stats' && c[1] === '--reset'))
+
+    const bumpRes = await worker.request('berth.bumpWaiter', { id: 18 })
+    assert.equal(bumpRes.ok, true)
+    assert.match(bumpRes.message, /bumped/)
+    assert.ok(calls.some((c) => c[0] === 'queue' && c[1] === 'bump' && c[2] === '--id' && c[3] === '18' && c[4] === '--json'))
+
+    const forceRes = await worker.request('berth.forceWaiter', { id: 18 })
+    assert.equal(forceRes.ok, true)
+    assert.match(forceRes.message, /force-started/)
+    assert.ok(calls.some((c) => c[0] === 'queue' && c[1] === 'force' && c[2] === '--id' && c[3] === '18' && c[4] === '--json'))
+
+    const invalidBump = await worker.request('berth.bumpWaiter', { id: 0 })
+    assert.equal(invalidBump.ok, false)
 
     const removeRes = await worker.request('berth.removeHooks')
     assert.equal(removeRes.ok, true)

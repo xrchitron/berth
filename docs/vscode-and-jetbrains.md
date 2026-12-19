@@ -10,7 +10,7 @@ Berth ships native IDE integrations alongside the Orca plugin so developers runn
 - **Zero runtime npm dependencies** — compiled TypeScript using only Node built-ins and the `vscode` API (`engines.vscode: ^1.85.0`).
 - **Live Status Bar** — right-aligned indicator (`$(pulse) Berth · 46% free`, `$(pulse) Berth 2.1/4.3 GB · 1 run`, `$(warning) Berth · 2 waiting`, `$(error) Berth · critical`) with theme-aware warning/error backgrounds; clicking opens the Berth sidebar.
 - **Native Sidebar Webview** — styled with `--vscode-*` CSS variables (Dark, Light, and High-Contrast themes) and a strict nonce Content-Security-Policy (`default-src 'none'`), with four tabs:
-  1. **Queue & Leases** — shared budget & host RAM bars, pressure badge, running jobs, active stack leases with **Release**, and waiting queue.
+  1. **Queue & Leases** — shared budget & host RAM bars, pressure badge, running jobs, active stack leases with **Release**, and waiting queue with **Bump** and modal-confirmed **Force Run**.
   2. **Learned P90** — sortable command footprint table with modal-confirmed **Reset**.
   3. **Telemetry & Shadow** — P90 coverage, wait/error metrics, critical excursions, and recent run comparisons.
   4. **Setup & Doctor** — SHA-256 verified **Install / Update Berth**, **Setup Hooks** / **Remove Hooks** (Claude Code, Codex, Antigravity), **Open `berth top` in Terminal**, and Doctor checks.
@@ -19,6 +19,8 @@ Berth ships native IDE integrations alongside the Orca plugin so developers runn
   - `Berth: Open Interactive TUI in Terminal` (`berth.openTui`)
   - `Berth: Refresh Status` (`berth.refresh`)
   - `Berth: Release Stack Lease...` (`berth.releaseLease`)
+  - `Berth: Bump Queued Job to Front...` (`berth.bumpWaiter`)
+  - `Berth: Force-Start Queued Job...` (`berth.forceWaiter`)
   - `Berth: Install / Update Berth Binary` (`berth.installBinary`)
   - `Berth: Setup Agent Hooks (Claude, Codex, Antigravity)` (`berth.setupHooks`)
   - `Berth: Remove Agent Hooks` (`berth.removeHooks`)
@@ -66,7 +68,7 @@ Supports **IntelliJ IDEA, GoLand, WebStorm, PyCharm, Android Studio, CLion, and 
 ### Features
 - **Zero JCEF memory overhead** — native Swing UI (`JBTabbedPane`, `JBTable`, `JBScrollPane`, `JBLabel`, `JProgressBar`) matching JetBrains New UI (Dark & Light) natively.
 - **Bottom-Right Status Bar Widget** — displays live memory/queue status (`Berth · 46% free`, `Berth 2.1/4.3 GB · 1 run`, `Berth · +2 waiting`, `Berth · critical`); clicking toggles the right-side **Berth** tool window.
-- **4-Tab Tool Window** — Queue & Leases (with **Release Selected Lease** confirmation), Learned P90 (sortable `JBTable` + **Reset Samples** confirmation), Telemetry & Shadow, and Setup & Doctor (**Install / Update Berth**, **Setup Hooks**, **Remove Hooks**, **Open `berth top` in Terminal**).
+- **4-Tab Tool Window** — Queue & Leases (with **Release Selected Lease** confirmation and Waiting Queue **Bump** / **Force Run** confirmation), Learned P90 (sortable `JBTable` + **Reset Samples** confirmation), Telemetry & Shadow, and Setup & Doctor (**Install / Update Berth**, **Setup Hooks**, **Remove Hooks**, **Open `berth top` in Terminal**).
 - **Settings** — `Settings → Tools → Berth` (`binaryPath`, `BERTH_HOME`, `pollIntervalMs`).
 - **Tools Menu** — `Tools → Berth` actions (`Open Dashboard`, `Open TUI in Terminal`, `Refresh Status`, `Setup Agent Hooks`, `Remove Agent Hooks`, `Install / Update Berth Binary`).
 - **Pure-JVM SHA-256 Installer** — uses `java.net.http.HttpClient` + `MessageDigest("SHA-256")` to fetch `checksums.txt` and `berth_<ver>_<os>_<arch>` from GitHub Releases and install atomically to `<BERTH_HOME>/bin/berth`.

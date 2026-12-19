@@ -24,7 +24,7 @@ When multiple coding agents (Claude Code, Codex, Antigravity) run test suites, c
 
 ![Berth Orca Plugin Panel](docs/images/panel-dark.png)
 
-- **Queue**: Shared budget, host RAM, and live CPU load gauges, kernel pressure badge, running jobs (live vs estimated GB), active stack leases with **Release**, and waiting queue with exact wait reasons.
+- **Queue**: Shared budget, host RAM, and live CPU load gauges, kernel pressure badge, running jobs (live vs estimated GB), active stack leases with **Release**, and waiting queue with exact wait reasons plus **Bump** and confirmed **Force Run** controls.
 - **Weights**: Sortable P90 learned-weights table (`repo · command`, estimate, sample count, last peak, source) with two-step sample reset.
 - **Telemetry**: Mode indicator, P90 coverage (`actual <= predicted × 1.10`), average error, critical pressure excursions, and collapsible recent run comparisons.
 - **Setup**: Binary status + SHA-256-verified **Install / Update Berth** button, Claude Code / Codex / Antigravity / Orca hook status + **Setup Hooks** / **Remove Hooks**, and `berth doctor` diagnostics.
@@ -50,7 +50,7 @@ berth top
 berth top --once --no-color   # single snapshot frame without raw mode
 ```
 
-Inside `berth top`, press `1`–`4` or `Tab` to switch between **Queue & Leases**, **Learned P90**, **Telemetry & Shadow**, and **Setup & Doctor**; `j`/`k` to select rows; `x` to release a lease; `X` to reset learned samples; `i`/`u` to install or remove agent hooks; and `q` to exit.
+Inside `berth top`, press `1`–`4` or `Tab` to switch between **Queue & Leases**, **Learned P90**, **Telemetry & Shadow**, and **Setup & Doctor**; `j`/`k` to select rows across stack leases and the waiting queue; `x` to release a lease; `b` to bump a waiting job to `#1`; `f` to force-start a waiting job (with `[y/N]` confirmation); `X` to reset learned samples; `i`/`u` to install or remove agent hooks; and `q` to exit.
 
 ### `tmux` / TPM (`berth.tmux`)
 
@@ -110,6 +110,10 @@ berth status
 berth status --json
 berth status --short   # compact status-bar text (skips slow scans, never spawns daemon)
 berth status --tmux    # tmux-formatted status segment
+
+# Manual human queue overrides (agents must not call these to bypass queueing)
+berth queue bump  <id|label> [--id <N> | --label <text>] [--json]   # alias: promote (moves to #1; keeps gates)
+berth queue force <id|label> [--id <N> | --label <text>] [--json]   # alias: run (starts now; keeps exit-77 OOM guards)
 
 # Launch interactive 4-tab terminal dashboard
 berth top

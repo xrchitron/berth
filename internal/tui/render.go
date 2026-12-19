@@ -319,8 +319,12 @@ func (m *Model) renderQueueTab(p palette, w, maxLines int) []string {
 			if r.InheritedFrom != "" {
 				memStr = fmt.Sprintf("under %s", r.InheritedFrom)
 			}
+			forcedTag := ""
+			if r.Forced {
+				forcedTag = " [forced]"
+			}
 			elapsed := gate.FormatDurationShort(time.Duration(maxInt(0, r.ElapsedSec)) * time.Second)
-			right := fmt.Sprintf("%-6s  %14s  %5s", truncatePlain(src, 6), memStr, elapsed)
+			right := fmt.Sprintf("%-6s  %14s%s  %5s", truncatePlain(src, 6), memStr, forcedTag, elapsed)
 			labelMax := w - visibleLen(right) - 4
 			if labelMax < 12 {
 				labelMax = 12
@@ -333,6 +337,7 @@ func (m *Model) renderQueueTab(p palette, w, maxLines int) []string {
 	lines = append(lines, "")
 
 	// Active Stack Leases
+	selLeaseIdx := m.selectedLeaseIndex()
 	leaseHeader := fmt.Sprintf("STACK LEASES (%d)", len(st.Leases))
 	if len(st.Leases) > 0 {
 		leaseHeader += p.dim("  j/k select · x release")
@@ -343,7 +348,7 @@ func (m *Model) renderQueueTab(p palette, w, maxLines int) []string {
 	} else {
 		for i, l := range st.Leases {
 			cursor := "  "
-			if i == m.SelectedLease {
+			if i == selLeaseIdx {
 				cursor = "▸ "
 			}
 			exp := gate.FormatDurationShort(time.Duration(maxInt(0, l.ExpiresInSec)) * time.Second)
@@ -353,7 +358,10 @@ func (m *Model) renderQueueTab(p palette, w, maxLines int) []string {
 			}
 			tag := ""
 			if l.Shadow {
-				tag = " [shadow]"
+				tag += " [shadow]"
+			}
+			if l.Forced {
+				tag += " [forced]"
 			}
 			right := fmt.Sprintf("%s GB%s  exp %s%s", config.FormatGB(l.WeightMB), sess, exp, tag)
 			labelMax := w - visibleLen(right) - 4
@@ -361,7 +369,7 @@ func (m *Model) renderQueueTab(p palette, w, maxLines int) []string {
 				labelMax = 12
 			}
 			row := joinLeftRight(cursor+truncatePlain(l.Label, labelMax), right, w)
-			if i == m.SelectedLease {
+			if i == selLeaseIdx {
 				lines = append(lines, p.selectedRow(row))
 			} else {
 				lines = append(lines, row)
@@ -372,7 +380,12 @@ func (m *Model) renderQueueTab(p palette, w, maxLines int) []string {
 	lines = append(lines, "")
 
 	// Waiting Queue
-	lines = append(lines, p.bold(fmt.Sprintf("WAITING (%d)", len(st.Waiting))))
+	selWaitIdx := m.selectedWaiterIndex()
+	waitHeader := fmt.Sprintf("WAITING (%d)", len(st.Waiting))
+	if len(st.Waiting) > 0 {
+		waitHeader += p.dim("  j/k select · b bump · f force")
+	}
+	lines = append(lines, p.bold(waitHeader))
 	if len(st.Waiting) == 0 {
 		lines = append(lines, p.dim("  none"))
 	} else {
@@ -380,7 +393,12 @@ func (m *Model) renderQueueTab(p palette, w, maxLines int) []string {
 		if now.IsZero() {
 			now = time.Now()
 		}
-		for _, wt := range st.Waiting {
+		for i, wt := range st.Waiting {
+			selected := i == selWaitIdx
+			cursor := "  "
+			if selected {
+				cursor = "▸ "
+			}
 			prio := string(wt.Priority)
 			if w < 88 {
 				if wt.Priority == gate.PriorityInteractive {
@@ -389,18 +407,35 @@ func (m *Model) renderQueueTab(p palette, w, maxLines int) []string {
 					prio = "BG"
 				}
 			}
+			if wt.Promoted {
+				prio += ",promoted"
+			}
 			waitDur := "0s"
 			if !wt.QueuedAt.IsZero() && now.After(wt.QueuedAt) {
 				waitDur = gate.FormatDurationShort(now.Sub(wt.QueuedAt))
 			}
-			prefix := fmt.Sprintf("  #%d [%s] ", wt.Position, prio)
+			idPart := ""
+			if wt.ID > 0 && w >= 88 {
+				idPart = fmt.Sprintf("id:%d ", wt.ID)
+			}
+			prefix := fmt.Sprintf("%s#%d [%s%s] ", cursor, wt.Position, idPart, prio)
 			meta := fmt.Sprintf("%sG · wait %s · %s", config.FormatGB(wt.EstimateMB), waitDur, wt.Reason)
 			if w < 80 {
-				lines = append(lines, prefix+truncatePlain(wt.Label, maxInt(14, w-len(prefix))))
+				row1 := prefix + truncatePlain(wt.Label, maxInt(14, w-visibleLen(prefix)))
+				if selected {
+					lines = append(lines, p.selectedRow(row1))
+				} else {
+					lines = append(lines, row1)
+				}
 				lines = append(lines, "      "+p.yellow(truncatePlain(meta, maxInt(16, w-6))))
 			} else {
 				left := prefix + truncatePlain(wt.Label, maxInt(14, w/3))
-				lines = append(lines, joinLeftRight(left, p.yellow(truncatePlain(meta, maxInt(20, w-visibleLen(left)-2))), w))
+				if selected {
+					row := joinLeftRight(left, truncatePlain(meta, maxInt(20, w-visibleLen(left)-2)), w)
+					lines = append(lines, p.selectedRow(row))
+				} else {
+					lines = append(lines, joinLeftRight(left, p.yellow(truncatePlain(meta, maxInt(20, w-visibleLen(left)-2))), w))
+				}
 			}
 		}
 	}
@@ -664,7 +699,7 @@ func (m *Model) renderFooter(p palette, w int) []string {
 	}
 
 	if m.ShowHelp {
-		help := "Keys: 1-4/Tab/h/l tabs · j/k/↑/↓ select · x release lease · X reset P90 · i/u setup · r/Space refresh · ? help · q/Esc quit"
+		help := "Keys: 1-4/Tab/h/l tabs · j/k/↑/↓ select · x release · b bump · f force · X reset P90 · i/u setup · r refresh · ? help · q quit"
 		return []string{rule, p.cyan(truncatePlain(help, w))}
 	}
 
@@ -686,7 +721,7 @@ func (m *Model) renderFooter(p palette, w int) []string {
 	hint := "1-4/Tab tabs · r refresh · ? help · q quit"
 	switch m.Tab {
 	case TabQueue:
-		hint = "1-4/Tab tabs · j/k nav · x release · r refresh · ? help · q quit"
+		hint = "1-4/Tab tabs · j/k nav · x release · b bump · f force · r refresh · ? help · q quit"
 	case TabLearned:
 		hint = "1-4/Tab tabs · j/k nav · X reset P90 · r refresh · ? help · q quit"
 	case TabDoctor:

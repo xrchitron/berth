@@ -287,4 +287,32 @@ class BerthCliClient(
 
     fun runResetStats(binaryPath: String, configuredBerthHome: String = ""): ExecResult =
         execFn(binaryPath, listOf("stats", "--reset", "--json"), buildExecEnv(configuredBerthHome), ACTION_TIMEOUT_MS)
+
+    fun runQueueBump(
+        binaryPath: String,
+        waiterId: Long,
+        configuredBerthHome: String = ""
+    ): Pair<QueueActionResponse?, ExecResult> {
+        val res = execFn(
+            binaryPath,
+            listOf("queue", "bump", "--id", waiterId.toString(), "--json"),
+            buildExecEnv(configuredBerthHome),
+            ACTION_TIMEOUT_MS
+        )
+        return Pair(BerthJsonParser.parseQueueActionResponse(res.stdout), res)
+    }
+
+    fun runQueueForce(
+        binaryPath: String,
+        waiterId: Long,
+        configuredBerthHome: String = ""
+    ): Pair<QueueActionResponse?, ExecResult> {
+        val res = execFn(
+            binaryPath,
+            listOf("queue", "force", "--id", waiterId.toString(), "--json"),
+            buildExecEnv(configuredBerthHome),
+            ACTION_TIMEOUT_MS
+        )
+        return Pair(BerthJsonParser.parseQueueActionResponse(res.stdout), res)
+    }
 }

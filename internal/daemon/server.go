@@ -82,6 +82,7 @@ type activeHolderMeta struct {
 	key             string
 	normCmd         string
 	inherited       bool
+	forced          bool
 	pressureAtStart platform.PressureLevel
 	stopSent        bool
 }
@@ -473,6 +474,10 @@ func (s *Server) handleConn(conn net.Conn) {
 			}
 		case "release":
 			s.handleRelease(writer, msg)
+		case "queue_bump":
+			s.handleQueueBump(writer, msg)
+		case "queue_force":
+			s.handleQueueForce(writer, msg)
 		case "status":
 			s.handleStatus(writer)
 		case "stats":
@@ -682,6 +687,7 @@ func (s *Server) handleDone(writer *connWriter, msg ClientMsg) bool {
 			ExitCode:          msg.ExitCode,
 			Outcome:           msg.Outcome,
 			Inherited:         meta.inherited,
+			Forced:            meta.forced,
 			PressureAtStart:   string(meta.pressureAtStart),
 			PressureAtEnd:     string(pressureEnd),
 		})
@@ -710,6 +716,103 @@ func (s *Server) handleRelease(writer *connWriter, msg ClientMsg) {
 		Version:   s.version,
 		Released:  released,
 		Remaining: remaining,
+	})
+}
+
+func (s *Server) handleQueueBump(writer *connWriter, msg ClientMsg) {
+	if m, err := s.readMetrics(); err == nil {
+		s.mu.Lock()
+		s.cachedMetrics = m
+		s.mu.Unlock()
+	}
+
+	now := time.Now().UTC()
+	s.mu.Lock()
+	req, err := s.scheduler.ResolveWaiter(msg.ID, msg.Label, msg.Target)
+	if err != nil {
+		s.mu.Unlock()
+		_ = writer.Send(ServerMsg{Type: "error", Version: s.version, Message: err.Error()})
+		return
+	}
+	pos, label, ok := s.scheduler.PromoteWaiter(req.Token)
+	if !ok {
+		s.mu.Unlock()
+		_ = writer.Send(ServerMsg{Type: "error", Version: s.version, Message: fmt.Sprintf("queued job [id:%d] %q is no longer waiting", req.Token, req.Label)})
+		return
+	}
+	committed := s.evaluateQueueLocked(now)
+	s.notifyWaitersLocked(now)
+
+	resp := ServerMsg{
+		Type:     "queue_resp",
+		Version:  s.version,
+		ID:       req.Token,
+		Label:    label,
+		Position: pos,
+		Message:  fmt.Sprintf("bumped %q [id:%d] to #%d", label, req.Token, pos),
+	}
+	for _, dec := range committed {
+		if dec.Token == req.Token {
+			resp.ID = dec.Holder.ID
+			resp.Position = 0
+			resp.Granted = true
+			resp.Message = fmt.Sprintf("bumped %q and admitted immediately (holder id:%d)", label, dec.Holder.ID)
+			break
+		}
+	}
+	if !resp.Granted {
+		if curPos, _, _ := s.scheduler.WaiterStatus(req.Token, s.cachedMetrics, now); curPos > 0 {
+			resp.Position = curPos
+			resp.Message = fmt.Sprintf("bumped %q [id:%d] to #%d", label, req.Token, curPos)
+		}
+	}
+	s.mu.Unlock()
+
+	_ = writer.Send(resp)
+}
+
+func (s *Server) handleQueueForce(writer *connWriter, msg ClientMsg) {
+	if m, err := s.readMetrics(); err == nil {
+		s.mu.Lock()
+		s.cachedMetrics = m
+		s.mu.Unlock()
+	}
+
+	now := time.Now().UTC()
+	s.mu.Lock()
+	req, err := s.scheduler.ResolveWaiter(msg.ID, msg.Label, msg.Target)
+	if err != nil {
+		s.mu.Unlock()
+		_ = writer.Send(ServerMsg{Type: "error", Version: s.version, Message: err.Error()})
+		return
+	}
+	dec, ok := s.scheduler.ForceAdmitWaiter(req.Token, now)
+	if !ok {
+		s.mu.Unlock()
+		_ = writer.Send(ServerMsg{Type: "error", Version: s.version, Message: fmt.Sprintf("queued job [id:%d] %q is no longer waiting", req.Token, req.Label)})
+		return
+	}
+	committed, savedLeases := s.commitGrantLocked(dec, now)
+	if !committed {
+		s.notifyWaitersLocked(now)
+		s.mu.Unlock()
+		_ = writer.Send(ServerMsg{Type: "error", Version: s.version, Message: fmt.Sprintf("queued job [id:%d] %q disconnected before force-start", req.Token, req.Label)})
+		return
+	}
+	if savedLeases {
+		_ = s.store.SaveLeases(s.scheduler.ExportLeases(now))
+	}
+	s.notifyWaitersLocked(now)
+	s.mu.Unlock()
+
+	_ = writer.Send(ServerMsg{
+		Type:    "queue_resp",
+		Version: s.version,
+		ID:      dec.Holder.ID,
+		Label:   dec.Holder.Label,
+		Granted: true,
+		Forced:  true,
+		Message: fmt.Sprintf("force-started %q (holder id:%d)", dec.Holder.Label, dec.Holder.ID),
 	})
 }
 
@@ -763,6 +866,7 @@ func (s *Server) handleStatus(writer *connWriter) {
 				HeldSec:      int(now.Sub(h.Since).Seconds()),
 				ExpiresInSec: expIn,
 				Shadow:       h.Shadow,
+				Forced:       h.Forced,
 			})
 		} else {
 			running = append(running, HolderView{
@@ -779,6 +883,7 @@ func (s *Server) handleStatus(writer *connWriter) {
 				ElapsedSec:     int(now.Sub(h.Since).Seconds()),
 				AvgDurationMs:  h.AvgDurationMs,
 				InheritedFrom:  h.InheritedFrom,
+				Forced:         h.Forced,
 			})
 		}
 	}
@@ -991,60 +1096,75 @@ func (s *Server) handleRetire(writer *connWriter) bool {
 	return true
 }
 
-func (s *Server) evaluateQueueLocked(now time.Time) {
+func (s *Server) commitGrantLocked(dec gate.Decision, now time.Time) (committed bool, savedLeases bool) {
+	w, ok := s.waiters[dec.Token]
+	if !ok {
+		// Waiter disconnected right as it was admitted; release immediately.
+		s.scheduler.ReleaseHolder(dec.Holder.ID)
+		return false, false
+	}
+	delete(s.waiters, dec.Token)
+
+	if w.req.Mode == gate.ModeAcquire {
+		savedLeases = true
+	} else {
+		s.holdersMeta[dec.Holder.ID] = &activeHolderMeta{
+			writer:          w.writer,
+			est:             w.est,
+			class:           w.class,
+			policy:          w.policy,
+			label:           w.req.Label,
+			key:             w.req.Key,
+			normCmd:         w.normCmd,
+			forced:          dec.Forced,
+			pressureAtStart: s.cachedMetrics.Pressure,
+		}
+	}
+
+	var expPtr *time.Time
+	if !dec.Holder.ExpiresAt.IsZero() {
+		exp := dec.Holder.ExpiresAt
+		expPtr = &exp
+	}
+	msg := ServerMsg{
+		Type:           "grant",
+		Version:        s.version,
+		ID:             dec.Holder.ID,
+		EstimateMB:     dec.Holder.EstimateMB,
+		EstimateSource: w.est.Source,
+		Inherited:      dec.Inherited,
+		InheritedFrom:  dec.Holder.InheritedFrom,
+		Renewed:        dec.Renewed,
+		Forced:         dec.Forced,
+		ExpiresAt:      expPtr,
+	}
+	// Send asynchronously so a slow client cannot stall the scheduler lock.
+	go func(cw *connWriter, m ServerMsg) {
+		_ = cw.Send(m)
+	}(w.writer, msg)
+	return true, savedLeases
+}
+
+func (s *Server) evaluateQueueLocked(now time.Time) []gate.Decision {
 	granted := s.scheduler.EvaluateQueue(s.cachedMetrics, now)
 	if len(granted) == 0 {
-		return
+		return nil
 	}
+	var committed []gate.Decision
 	savedLeases := false
 	for _, dec := range granted {
-		w, ok := s.waiters[dec.Token]
-		if !ok {
-			// Waiter disconnected right as it was admitted; release immediately.
-			s.scheduler.ReleaseHolder(dec.Holder.ID)
-			continue
+		ok, isLease := s.commitGrantLocked(dec, now)
+		if ok {
+			committed = append(committed, dec)
 		}
-		delete(s.waiters, dec.Token)
-
-		if w.req.Mode == gate.ModeAcquire {
+		if isLease {
 			savedLeases = true
-		} else {
-			s.holdersMeta[dec.Holder.ID] = &activeHolderMeta{
-				writer:          w.writer,
-				est:             w.est,
-				class:           w.class,
-				policy:          w.policy,
-				label:           w.req.Label,
-				key:             w.req.Key,
-				normCmd:         w.normCmd,
-				pressureAtStart: s.cachedMetrics.Pressure,
-			}
 		}
-
-		var expPtr *time.Time
-		if !dec.Holder.ExpiresAt.IsZero() {
-			exp := dec.Holder.ExpiresAt
-			expPtr = &exp
-		}
-		msg := ServerMsg{
-			Type:           "grant",
-			Version:        s.version,
-			ID:             dec.Holder.ID,
-			EstimateMB:     dec.Holder.EstimateMB,
-			EstimateSource: w.est.Source,
-			Inherited:      dec.Inherited,
-			InheritedFrom:  dec.Holder.InheritedFrom,
-			Renewed:        dec.Renewed,
-			ExpiresAt:      expPtr,
-		}
-		// Send asynchronously so a slow client cannot stall the scheduler lock.
-		go func(cw *connWriter, m ServerMsg) {
-			_ = cw.Send(m)
-		}(w.writer, msg)
 	}
 	if savedLeases {
 		_ = s.store.SaveLeases(s.scheduler.ExportLeases(now))
 	}
+	return committed
 }
 
 func (s *Server) notifyWaitersLocked(now time.Time) {

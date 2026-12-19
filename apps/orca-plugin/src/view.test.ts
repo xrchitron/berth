@@ -256,4 +256,30 @@ describe('buildPanelViewModel', () => {
     assert.ok(items[0].command.length <= 300)
     assert.ok(!items[0].command.includes('\n'))
   })
+
+  test('maps waiter id, promoted, canBump, forced flags, and bounded forceWarning', () => {
+    const busy = makeBusyQueueState()
+    const custom = {
+      ...busy,
+      status: {
+        ...busy.status!,
+        running: [{ ...busy.status!.running[0], forced: true }],
+        leases: [{ ...busy.status!.leases[0], forced: true }],
+        waiting: [
+          { ...busy.status!.waiting[0], id: 17, position: 1, promoted: true },
+          { ...busy.status!.waiting[1], id: undefined, position: 2, promoted: false }
+        ]
+      }
+    }
+    const vm = buildPanelViewModel(custom)
+    assert.equal(vm.running[0].forced, true)
+    assert.equal(vm.leases[0].forced, true)
+    assert.equal(vm.waiting[0].id, 17)
+    assert.equal(vm.waiting[0].promoted, true)
+    assert.equal(vm.waiting[0].canBump, false)
+    assert.match(vm.waiting[0].forceWarning, /oversubscribe/)
+    assert.ok(vm.waiting[0].forceWarning.length <= 160)
+    assert.equal(vm.waiting[1].id, null)
+    assert.equal(vm.waiting[1].canBump, false)
+  })
 })

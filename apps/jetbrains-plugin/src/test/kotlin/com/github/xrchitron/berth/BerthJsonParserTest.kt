@@ -45,7 +45,8 @@ class BerthJsonParserTest {
                   "estimateSource": "learned-p90",
                   "pid": 9001,
                   "since": "2026-01-01T00:00:00Z",
-                  "elapsedSec": 45
+                  "elapsedSec": 45,
+                  "forced": true
                 }
               ],
               "leases": [
@@ -58,14 +59,19 @@ class BerthJsonParserTest {
                   "expiresAt": "2026-01-01T00:30:00Z",
                   "heldSec": 60,
                   "expiresInSec": 1740,
-                  "shadow": false
+                  "shadow": false,
+                  "forced": true
                 }
               ],
               "waiting": [
                 {
+                  "id": 19,
+                  "mode": "exec",
+                  "pid": 9100,
                   "position": 1,
                   "label": "npm test",
                   "priority": "interactive",
+                  "promoted": true,
                   "estimateMB": 1536,
                   "queuedAt": "2026-01-01T00:00:10Z",
                   "reason": "budget full",
@@ -87,10 +93,51 @@ class BerthJsonParserTest {
         assertEquals(17179869184L, status.memory.totalBytes)
         assertEquals(1, status.running.size)
         assertEquals("repo \"core\" \u00b7 go test", status.running[0].label)
+        assertEquals(true, status.running[0].forced)
         assertEquals(1, status.leases.size)
         assertEquals("dev-stack", status.leases[0].label)
+        assertEquals(true, status.leases[0].forced)
         assertEquals(1, status.waiting.size)
+        assertEquals(19L, status.waiting[0].id)
+        assertEquals("exec", status.waiting[0].mode)
+        assertEquals(9100, status.waiting[0].pid)
+        assertEquals(true, status.waiting[0].promoted)
         assertEquals("budget full", status.waiting[0].reason)
+    }
+
+    @Test
+    fun `parses queue bump and force JSON responses and invokes CLI flags`() {
+        val raw = """{"action":"force","ok":true,"id":42,"label":"api: int","granted":true,"forced":true,"message":"force-started \"api: int\" (holder id:42)"}"""
+        val parsed = BerthJsonParser.parseQueueActionResponse(raw)
+        assertNotNull(parsed)
+        parsed!!
+        assertEquals("force", parsed.action)
+        assertEquals(true, parsed.ok)
+        assertEquals(42L, parsed.id)
+        assertEquals(true, parsed.granted)
+        assertEquals(true, parsed.forced)
+
+        val recorded = ArrayList<List<String>>()
+        val client = BerthCliClient(
+            env = mapOf("BERTH_HOME" to "/tmp/berth-jb-test"),
+            osName = "Mac OS X",
+            osArch = "aarch64",
+            userHome = "/Users/dev",
+            isExecutableFn = { true },
+            execFn = { _, args, _, _ ->
+                recorded.add(args)
+                ExecResult(stdout = raw, stderr = "", exitCode = 0)
+            }
+        )
+        val (bumpResp, bumpRes) = client.runQueueBump("/usr/local/bin/berth", 19L)
+        assertEquals(0, bumpRes.exitCode)
+        assertNotNull(bumpResp)
+        assertEquals(listOf("queue", "bump", "--id", "19", "--json"), recorded[0])
+
+        val (forceResp, forceRes) = client.runQueueForce("/usr/local/bin/berth", 19L)
+        assertEquals(0, forceRes.exitCode)
+        assertEquals(true, forceResp?.forced)
+        assertEquals(listOf("queue", "force", "--id", "19", "--json"), recorded[1])
     }
 
     @Test

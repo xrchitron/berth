@@ -81,6 +81,16 @@
         "category": "Berth"
       },
       {
+        "command": "berth.bumpWaiter",
+        "title": "Bump Queued Job to Front...",
+        "category": "Berth"
+      },
+      {
+        "command": "berth.forceWaiter",
+        "title": "Force-Start Queued Job...",
+        "category": "Berth"
+      },
+      {
         "command": "berth.installBinary",
         "title": "Install / Update Berth Binary",
         "category": "Berth"

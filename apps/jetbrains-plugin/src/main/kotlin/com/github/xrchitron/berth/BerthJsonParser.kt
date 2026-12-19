@@ -166,6 +166,20 @@ object BerthJsonParser {
         )
     }
 
+    fun parseQueueActionResponse(raw: String): QueueActionResponse? {
+        val obj = parse(raw) as? JsonValue.Obj ?: return null
+        return QueueActionResponse(
+            action = obj.str("action"),
+            ok = obj.bool("ok"),
+            id = obj.long("id"),
+            label = obj.str("label"),
+            position = obj.int("position"),
+            granted = obj.bool("granted"),
+            forced = obj.bool("forced"),
+            message = obj.str("message")
+        )
+    }
+
     private fun decodeHolder(obj: JsonValue.Obj?): HolderView? {
         if (obj == null) return null
         return HolderView(
@@ -181,7 +195,8 @@ object BerthJsonParser {
             since = obj.str("since"),
             elapsedSec = obj.int("elapsedSec"),
             avgDurationMs = obj.long("avgDurationMs"),
-            inheritedFrom = obj.str("inheritedFrom")
+            inheritedFrom = obj.str("inheritedFrom"),
+            forced = obj.bool("forced")
         )
     }
 
@@ -197,7 +212,8 @@ object BerthJsonParser {
             expiresAt = obj.str("expiresAt"),
             heldSec = obj.int("heldSec"),
             expiresInSec = obj.int("expiresInSec"),
-            shadow = obj.bool("shadow")
+            shadow = obj.bool("shadow"),
+            forced = obj.bool("forced")
         )
     }
 
@@ -212,7 +228,11 @@ object BerthJsonParser {
             estimateSource = obj.str("estimateSource"),
             queuedAt = obj.str("queuedAt"),
             reason = obj.str("reason"),
-            etaSec = obj.int("etaSec")
+            etaSec = obj.int("etaSec"),
+            id = obj.long("id"),
+            mode = obj.str("mode"),
+            pid = obj.int("pid"),
+            promoted = obj.bool("promoted")
         )
     }
 
@@ -267,6 +287,7 @@ object BerthJsonParser {
             exitCode = obj.int("exitCode"),
             outcome = obj.str("outcome"),
             inherited = obj.bool("inherited"),
+            forced = obj.bool("forced"),
             pressureAtStart = obj.str("pressureAtStart"),
             pressureAtEnd = obj.str("pressureAtEnd")
         )

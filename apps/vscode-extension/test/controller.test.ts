@@ -20,6 +20,7 @@ interface RecordedHost {
   tuiCalls: Array<{ binaryPath: string; berthHome: string }>
   sidebarFocused: number
   confirmAnswer: boolean
+  confirmMessages: string[]
   pickIndex: number | null
 }
 
@@ -33,6 +34,7 @@ function createMockHost(configOverrides: Partial<BerthConfig> = {}): RecordedHos
     tuiCalls: [],
     sidebarFocused: 0,
     confirmAnswer: true,
+    confirmMessages: [],
     pickIndex: 0,
     adapter: {
       getConfig: () => ({
@@ -62,8 +64,15 @@ function createMockHost(configOverrides: Partial<BerthConfig> = {}): RecordedHos
       showError: (msg) => {
         rec.errors.push(msg)
       },
-      confirmModal: async () => rec.confirmAnswer,
+      confirmModal: async (message) => {
+        rec.confirmMessages.push(message)
+        return rec.confirmAnswer
+      },
       pickLease: async (items: readonly QuickPickItemLike[]) => {
+        if (rec.pickIndex === null) return undefined
+        return items[rec.pickIndex]
+      },
+      pickWaiter: async (items: readonly QuickPickItemLike[]) => {
         if (rec.pickIndex === null) return undefined
         return items[rec.pickIndex]
       }
@@ -204,6 +213,108 @@ describe('BerthController with mock VS Code host', () => {
         calls.some((c) => c[0] === 'stats' && c.includes('--reset')),
         true
       )
+    } finally {
+      controller.dispose()
+    }
+  })
+
+  it('bumps and force-starts queued jobs via webview messages and QuickPick with budget/pressure confirmation', async () => {
+    const calls: string[][] = []
+    const host = createMockHost({ binaryPath: '/fake/bin/berth', berthHome: '/tmp/fake-berth' })
+    const controller = new BerthController(host.adapter, {
+      platform: 'darwin',
+      arch: 'arm64',
+      env: {},
+      homedir: () => '/Users/demo',
+      now: () => 1700000000000,
+      isExecutable: (p) => p === '/fake/bin/berth',
+      disablePolling: true,
+      exec: async (_bin, args) => {
+        calls.push([...args])
+        if (args[0] === 'version') return { exitCode: 0, stdout: JSON.stringify({ version: EXTENSION_VERSION }), stderr: '' }
+        if (args[0] === 'status') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              daemonVersion: EXTENSION_VERSION,
+              mode: 'daemon',
+              policy: 'learned',
+              budgetMB: 4403,
+              heldMB: 3584,
+              remainingMB: 819,
+              minFreePct: 25,
+              settleSec: 30,
+              memory: {
+                freePct: 22,
+                pressure: 'warn',
+                totalBytes: 17179869184,
+                freeSource: 'memory_pressure',
+                pressureSource: 'sysctl'
+              },
+              running: [],
+              leases: [],
+              waiting: [
+                {
+                  id: 31,
+                  mode: 'exec',
+                  pid: 5100,
+                  position: 1,
+                  label: 'api: unit tests',
+                  priority: 'background',
+                  promoted: false,
+                  estimateMB: 2560,
+                  queuedAt: '2026-01-01T00:00:00Z',
+                  reason: 'budget: 3.5 of 4.3 GB held'
+                }
+              ]
+            }),
+            stderr: ''
+          }
+        }
+        if (args[0] === 'stats') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              policy: 'learned',
+              minSamples: 3,
+              p90SafetyMargin: 1.1,
+              learned: [],
+              telemetry: { totalRuns: 0, learnedRuns: 0, staticRuns: 0, coveragePct: 0, avgErrorMB: 0, totalWaitMs: 0, criticalExcursions: 0, recent: [] },
+              shadow: { totalRuns: 0, coveragePct: 0, wouldWaitCount: 0, recent: [] }
+            }),
+            stderr: ''
+          }
+        }
+        if (args[0] === 'doctor') {
+          return { exitCode: 0, stdout: JSON.stringify({ ok: true, version: EXTENSION_VERSION, os: 'darwin', arch: 'arm64', berthHome: '/tmp/fake-berth', checks: [] }), stderr: '' }
+        }
+        if (args[0] === 'queue' && args[1] === 'bump') {
+          return { exitCode: 0, stdout: JSON.stringify({ ok: true, action: 'bump', id: 31, position: 1, message: 'bumped "api: unit tests" [id:31] to #1' }), stderr: '' }
+        }
+        if (args[0] === 'queue' && args[1] === 'force') {
+          return { exitCode: 0, stdout: JSON.stringify({ ok: true, action: 'force', id: 40, granted: true, forced: true, message: 'force-started "api: unit tests" (holder id:40)' }), stderr: '' }
+        }
+        return { exitCode: 0, stdout: '{}', stderr: '' }
+      }
+    })
+
+    try {
+      await controller.refresh(true)
+      await controller.handleWebviewMessage({ type: 'bumpWaiter', id: 31 })
+      assert.ok(calls.some((c) => c[0] === 'queue' && c[1] === 'bump' && c[2] === '--id' && c[3] === '31' && c[4] === '--json'))
+
+      // Force cancelled -> confirmModal includes held/budget and pressure, CLI not invoked
+      host.confirmAnswer = false
+      await controller.handleWebviewMessage({ type: 'forceWaiter', id: 31 })
+      assert.equal(calls.some((c) => c[0] === 'queue' && c[1] === 'force'), false)
+      assert.match(host.confirmMessages.at(-1) ?? '', /3\.5 \/ 4\.3 GB held/)
+      assert.match(host.confirmMessages.at(-1) ?? '', /pressure: warn/)
+
+      // Force confirmed via interactive QuickPick command
+      host.confirmAnswer = true
+      const forceRes = await controller.forceWaiterInteractive()
+      assert.ok(forceRes?.ok)
+      assert.ok(calls.some((c) => c[0] === 'queue' && c[1] === 'force' && c[2] === '--id' && c[3] === '31' && c[4] === '--json'))
     } finally {
       controller.dispose()
     }

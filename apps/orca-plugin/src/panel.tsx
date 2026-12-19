@@ -43,6 +43,7 @@ const loadingAtom = atom<boolean>(true)
 const busyActionAtom = atom<string | null>(null)
 const noticeAtom = atom<NoticeBanner | null>(null)
 const confirmResetAtom = atom<boolean>(false)
+const confirmForceIdAtom = atom<number | null>(null)
 const activeTabAtom = atom<PanelTabId>('activeTab', 'live', { persist: 'plugin' })
 
 async function fetchInitial(signal: AbortSignal): Promise<void> {
@@ -69,6 +70,7 @@ export function setup(ctx: PanelContext): void {
   set(busyActionAtom, null)
   set(noticeAtom, null)
   set(confirmResetAtom, false)
+  set(confirmForceIdAtom, null)
 
   ctx.subscriptions.push(
     plugin.on('berth.state', (next) => {
@@ -123,6 +125,7 @@ async function handleRefresh(): Promise<void> {
 }
 
 function renderLiveTab(state: BerthViewState, vm: PanelViewModel, busy: string | null) {
+  const confirmForceId = read(confirmForceIdAtom)
   if (state.binary.status === 'unsupported') {
     return (
       <Callout tone="warning" title="Unsupported operating system" icon="warning">
@@ -235,6 +238,7 @@ function renderLiveTab(state: BerthViewState, vm: PanelViewModel, busy: string |
               >
                 <Row gap="xs" align="center" wrap>
                   <Badge tone="accent">{job.source}</Badge>
+                  {job.forced ? <Badge tone="warning">forced</Badge> : null}
                   {job.inheritedFrom ? (
                     <Badge tone="success">inherited: {job.inheritedFrom}</Badge>
                   ) : null}
@@ -266,6 +270,7 @@ function renderLiveTab(state: BerthViewState, vm: PanelViewModel, busy: string |
                 <Row gap="xs" align="center" justify="between" wrap>
                   <Row gap="xs" align="center">
                     {lease.shadow ? <Badge tone="neutral">shadow</Badge> : <Badge tone="success">active</Badge>}
+                    {lease.forced ? <Badge tone="warning">forced</Badge> : null}
                     <Text size="xs" muted>
                       held {lease.heldLabel}
                     </Text>
@@ -300,23 +305,81 @@ function renderLiveTab(state: BerthViewState, vm: PanelViewModel, busy: string |
           </Text>
         ) : (
           <List label="Waiting queue">
-            {vm.waiting.map((w) => (
-              <ListItem
-                key={w.key}
-                title={`#${w.position} ${w.label}`}
-                icon="pause"
-                description={w.reason}
-              >
-                <Row gap="xs" align="center" wrap>
-                  <Badge tone={w.priorityTone}>{w.priority}</Badge>
-                  <Badge tone="neutral">{w.estimateGB} GB</Badge>
-                  <Text size="xs" muted>
-                    queued <RelativeTime at={w.queuedAtMs} format="short" />
-                    {w.etaLabel ? ` · ETA ${w.etaLabel}` : ''}
-                  </Text>
-                </Row>
-              </ListItem>
-            ))}
+            {vm.waiting.map((w) => {
+              const isConfirmingForce = w.id !== null && confirmForceId === w.id
+              return (
+                <ListItem
+                  key={w.key}
+                  title={`#${w.position} ${w.label}`}
+                  icon="pause"
+                  description={w.reason}
+                >
+                  <Stack gap="xs">
+                    <Row gap="xs" align="center" justify="between" wrap>
+                      <Row gap="xs" align="center" wrap>
+                        <Badge tone={w.priorityTone}>{w.priority}</Badge>
+                        {w.promoted ? <Badge tone="accent">promoted</Badge> : null}
+                        <Badge tone="neutral">{w.estimateGB} GB</Badge>
+                        <Text size="xs" muted>
+                          queued <RelativeTime at={w.queuedAtMs} format="short" />
+                          {w.etaLabel ? ` · ETA ${w.etaLabel}` : ''}
+                        </Text>
+                      </Row>
+                      {w.id !== null && !isConfirmingForce ? (
+                        <Row gap="xs" align="center">
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            disabled={busy !== null || !w.canBump}
+                            onPress={() => {
+                              const id = w.id!
+                              set(confirmForceIdAtom, null)
+                              void runAction(`bump:${id}`, () => plugin.request('berth.bumpWaiter', { id }))
+                            }}
+                          >
+                            Bump
+                          </Button>
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            tone="danger"
+                            disabled={busy !== null}
+                            onPress={() => set(confirmForceIdAtom, w.id)}
+                          >
+                            Force Run
+                          </Button>
+                        </Row>
+                      ) : null}
+                    </Row>
+                    {isConfirmingForce && w.id !== null ? (
+                      <Row gap="xs" align="center" justify="between" wrap>
+                        <Text size="xs" muted>
+                          {w.forceWarning}
+                        </Text>
+                        <Row gap="xs" align="center">
+                          <Button
+                            size="xs"
+                            variant="solid"
+                            tone="danger"
+                            disabled={busy !== null}
+                            onPress={() => {
+                              const id = w.id!
+                              set(confirmForceIdAtom, null)
+                              void runAction(`force:${id}`, () => plugin.request('berth.forceWaiter', { id }))
+                            }}
+                          >
+                            Confirm Force
+                          </Button>
+                          <Button size="xs" variant="ghost" onPress={() => set(confirmForceIdAtom, null)}>
+                            Cancel
+                          </Button>
+                        </Row>
+                      </Row>
+                    ) : null}
+                  </Stack>
+                </ListItem>
+              )
+            })}
           </List>
         )}
       </Card>

@@ -33,7 +33,8 @@ data class HolderView(
     val since: String = "",
     val elapsedSec: Int = 0,
     val avgDurationMs: Long = 0,
-    val inheritedFrom: String = ""
+    val inheritedFrom: String = "",
+    val forced: Boolean = false
 )
 
 data class LeaseView(
@@ -46,7 +47,8 @@ data class LeaseView(
     val expiresAt: String = "",
     val heldSec: Int = 0,
     val expiresInSec: Int = 0,
-    val shadow: Boolean = false
+    val shadow: Boolean = false,
+    val forced: Boolean = false
 )
 
 data class WaiterSnapshot(
@@ -58,7 +60,11 @@ data class WaiterSnapshot(
     val estimateSource: String = "",
     val queuedAt: String = "",
     val reason: String = "",
-    val etaSec: Int = 0
+    val etaSec: Int = 0,
+    val id: Long = 0L,
+    val mode: String = "",
+    val pid: Int = 0,
+    val promoted: Boolean = false
 )
 
 data class RunningProcess(
@@ -124,6 +130,7 @@ data class TelemetryEntry(
     val exitCode: Int = 0,
     val outcome: String = "",
     val inherited: Boolean = false,
+    val forced: Boolean = false,
     val pressureAtStart: String = "",
     val pressureAtEnd: String = ""
 )
@@ -263,6 +270,17 @@ data class ActionResult(
     val message: String,
     val state: BerthViewState,
     val setup: SetupResponse? = null
+)
+
+data class QueueActionResponse(
+    val action: String,
+    val ok: Boolean,
+    val id: Long = 0L,
+    val label: String = "",
+    val position: Int = 0,
+    val granted: Boolean = false,
+    val forced: Boolean = false,
+    val message: String = ""
 )
 
 data class InstallResult(

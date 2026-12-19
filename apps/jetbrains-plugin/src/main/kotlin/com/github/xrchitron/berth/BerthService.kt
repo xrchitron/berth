@@ -242,6 +242,61 @@ class BerthService : Disposable {
         }
     }
 
+    fun bumpWaiterAsync(
+        project: Project?,
+        waiterId: Long,
+        onDone: ((ActionResult) -> Unit)? = null
+    ) {
+        runQueueOverrideAsync(project, "bump", waiterId, onDone)
+    }
+
+    fun forceWaiterAsync(
+        project: Project?,
+        waiterId: Long,
+        onDone: ((ActionResult) -> Unit)? = null
+    ) {
+        runQueueOverrideAsync(project, "force", waiterId, onDone)
+    }
+
+    private fun runQueueOverrideAsync(
+        project: Project?,
+        action: String,
+        waiterId: Long,
+        onDone: ((ActionResult) -> Unit)?
+    ) {
+        runActionAsync(project, onDone) {
+            if (waiterId <= 0L) {
+                return@runActionAsync ActionResult(false, "Valid queued job id is required.", stateRef.get())
+            }
+            val settings = BerthSettingsState.getInstance()
+            val binaryPath = stateRef.get().binary.path
+                ?: cli.findBerthBinary(settings.binaryPath, settings.berthHome)
+                ?: return@runActionAsync ActionResult(false, "berth binary not found.", stateRef.get())
+
+            val (parsed, res) = if (action == "bump") {
+                cli.runQueueBump(binaryPath, waiterId, settings.berthHome)
+            } else {
+                cli.runQueueForce(binaryPath, waiterId, settings.berthHome)
+            }
+            val nextState = refreshBlocking(forceDoctor = false)
+            if (res.exitCode != 0) {
+                ActionResult(
+                    ok = false,
+                    message = res.stderr.trim().ifEmpty { "Failed to $action queued job [id:$waiterId]." },
+                    state = nextState
+                )
+            } else {
+                val fallback = if (action == "bump") {
+                    "Bumped queued job [id:$waiterId]."
+                } else {
+                    "Force-started queued job [id:$waiterId]."
+                }
+                val msg = parsed?.message?.takeIf { it.isNotBlank() } ?: fallback
+                ActionResult(ok = true, message = msg, state = nextState)
+            }
+        }
+    }
+
     fun resetStatsAsync(project: Project?, onDone: ((ActionResult) -> Unit)? = null) {
         runActionAsync(project, onDone) {
             val settings = BerthSettingsState.getInstance()

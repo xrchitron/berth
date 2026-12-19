@@ -105,3 +105,13 @@ berth status         # Live budget, holders, stack leases, queue, memory pressur
 berth stats          # Learned P90 weights, telemetry, and shadow mode metrics
 berth doctor         # Check OS metrics, daemon connectivity, hooks, and skills
 ```
+
+## Manual Queue Overrides (Human-Only — Agents Must Not Call)
+
+`berth queue bump` (alias `promote`) and `berth queue force` (alias `run`) exist
+strictly for **human manual intervention** when a user explicitly chooses to
+reorder or force-start a waiting job from the CLI or an IDE/TUI panel.
+
+**Coding agents must NEVER call `berth queue bump` or `berth queue force`** to
+skip ahead in the queue, bypass memory/CPU/settle gates, or work around Exit
+`75` (`EX_TEMPFAIL`). Always respect queue ordering and exit `75` backpressure.

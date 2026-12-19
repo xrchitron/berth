@@ -374,4 +374,31 @@ describe('buildPanelViewModel', () => {
     assert.equal(vm.anyHookInstalled, true)
     assert.equal(vm.doctorWarnings.length, 1)
   })
+
+  it('maps waiter id, promoted, canBump, and forced fields in panel view model', () => {
+    const state: BerthViewState = {
+      binary: readyBinary(),
+      status: sampleStatus({
+        running: [{ id: 1, label: 'run-forced', estimateMB: 1024, since: '2026-01-01T00:00:00Z', elapsedSec: 5, forced: true }],
+        leases: [{ id: 2, label: 'lease-forced', weightMB: 1024, since: '2026-01-01T00:00:00Z', expiresAt: '2026-01-01T01:00:00Z', heldSec: 10, expiresInSec: 3590, forced: true }],
+        waiting: [
+          { id: 10, position: 1, label: 'head-promoted', priority: 'background', promoted: true, estimateMB: 1024, queuedAt: '2026-01-01T00:00:00Z', reason: 'budget' },
+          { id: 11, position: 2, label: 'tail', priority: 'background', promoted: false, estimateMB: 1024, queuedAt: '2026-01-01T00:00:01Z', reason: 'behind #1' }
+        ]
+      }),
+      stats: null,
+      doctor: null,
+      statusBar: { text: '$(warning) Berth · 2 waiting', severity: 'warning', tooltip: '2 waiting' },
+      lastUpdatedAt: Date.parse('2026-01-01T00:01:00Z'),
+      error: null
+    }
+    const vm = buildPanelViewModel(state)
+    assert.equal(vm.running[0].forced, true)
+    assert.equal(vm.leases[0].forced, true)
+    assert.equal(vm.waiting[0].id, 10)
+    assert.equal(vm.waiting[0].promoted, true)
+    assert.equal(vm.waiting[0].canBump, false)
+    assert.equal(vm.waiting[1].id, 11)
+    assert.equal(vm.waiting[1].canBump, true)
+  })
 })
