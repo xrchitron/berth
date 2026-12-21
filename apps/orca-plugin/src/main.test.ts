@@ -9,6 +9,7 @@ import {
   findBerthBinary,
   findOrcaCli,
   PANEL_STATE_MAX_BYTES,
+  sanitizeStrictJson,
   STATS_LEARNED_LIMIT,
   STATS_REFRESH_INTERVAL_MS,
   type BerthWorkerController,
@@ -1194,5 +1195,228 @@ describe('panel state compaction, poll decoupling & view freshness', () => {
     currentTime += STATS_REFRESH_INTERVAL_MS
     await controller!.refresh(false)
     assert.equal(statsArgsCalls.length, 3, '60s cadence should retry stats')
+  })
+
+  test('all RPC handlers and panel posts emit strict Orca JsonValue objects with zero undefined own properties', async () => {
+    function assertStrictJsonValue(val: unknown, keyPath = 'root'): void {
+      if (val === null || typeof val === 'string' || typeof val === 'boolean') {
+        return
+      }
+      if (typeof val === 'number') {
+        assert.ok(Number.isFinite(val), `Non-finite number at ${keyPath}: ${String(val)}`)
+        return
+      }
+      if (Array.isArray(val)) {
+        val.forEach((item, idx) => assertStrictJsonValue(item, `${keyPath}[${idx}]`))
+        return
+      }
+      assert.equal(typeof val, 'object', `Non-JSON primitive/function at ${keyPath}: ${typeof val}`)
+      const proto = Object.getPrototypeOf(val)
+      assert.ok(proto === Object.prototype || proto === null, `Non-plain object at ${keyPath}`)
+      for (const k of Object.keys(val as Record<string, unknown>)) {
+        const child = (val as Record<string, unknown>)[k]
+        assert.notEqual(
+          child,
+          undefined,
+          `Own property "${k}" at ${keyPath}.${k} is undefined (rejected by Orca strict JsonValue validator)`
+        )
+        assertStrictJsonValue(child, `${keyPath}.${k}`)
+      }
+    }
+
+    // Unit-check sanitizeStrictJson & compactViewStateForPanel with missing doctor.checks[].path and NaN/undefined.
+    const rawBusy = makeBusyQueueState()
+    const compacted = compactViewStateForPanel({
+      ...rawBusy,
+      stats: {
+        ...rawBusy.stats!,
+        p90SafetyMargin: Number.NaN
+      }
+    })
+    assertStrictJsonValue(compacted, 'compacted')
+    const metricsCheck = compacted.doctor!.checks.find((c) => c.id === 'metrics')!
+    assert.equal('path' in metricsCheck, false, 'omitted DoctorCheck.path must not exist as { path: undefined }')
+    assert.deepEqual(sanitizeStrictJson({ a: 1, b: undefined, c: [1, undefined, Number.POSITIVE_INFINITY] }), {
+      a: 1,
+      c: [1, null, 0]
+    })
+
+    // Integration-check idle, single-flight coalesced, post-in-flight queued, error, and action RPCs.
+    const host = mockHost({
+      capabilities: ['settings:own'],
+      settings: { enableOrcaHook: true, pollIntervalMs: 5000 }
+    })
+
+    let failStatus = false
+    let gateStatus: (() => void) | null = null
+    let currentTime = 1_700_000_000_000
+
+    worker = await mountWorker(
+      makeWorkerModule({
+        env: { BERTH_HOME: '/tmp/berth-strict-json' },
+        platform: 'darwin',
+        arch: 'arm64',
+        homedir: () => '/Users/dev',
+        now: () => currentTime,
+        isExecutable: (p) => p === '/tmp/berth-strict-json/bin/berth',
+        exec: async (_bin, args): Promise<ExecResult> => {
+          if (args[0] === 'version') {
+            return { exitCode: 0, stdout: JSON.stringify({ version: PLUGIN_VERSION }), stderr: '' }
+          }
+          if (args[0] === 'status') {
+            if (gateStatus) {
+              await new Promise<void>((resolve) => {
+                const prev = gateStatus
+                gateStatus = () => {
+                  prev?.()
+                  resolve()
+                }
+              })
+            }
+            if (failStatus) {
+              return { exitCode: 1, stdout: '', stderr: 'daemon unavailable' }
+            }
+            const statusNoCpus = { ...rawBusy.status!, cpus: undefined, maxCpuPct: undefined }
+            return { exitCode: 0, stdout: JSON.stringify(statusNoCpus), stderr: '' }
+          }
+          if (args[0] === 'stats') {
+            return { exitCode: 0, stdout: JSON.stringify(rawBusy.stats), stderr: '' }
+          }
+          if (args[0] === 'doctor') {
+            return { exitCode: 0, stdout: JSON.stringify(rawBusy.doctor), stderr: '' }
+          }
+          if (args[0] === 'setup') {
+            return { exitCode: 1, stdout: '', stderr: 'setup error' }
+          }
+          if (args[0] === 'queue') {
+            return {
+              exitCode: 1,
+              stdout: JSON.stringify({
+                ok: false,
+                alreadyFinished: true,
+                terminalState: 'completed',
+                outcome: 'ok',
+                message: 'job already finished (ok, exit 0)'
+              }),
+              stderr: ''
+            }
+          }
+          if (args[0] === 'release') {
+            return { exitCode: 0, stdout: '', stderr: '' }
+          }
+          return { exitCode: 1, stdout: '', stderr: 'unexpected' }
+        }
+      }),
+      { host }
+    )
+
+    // 1. Initial berth.view.get & idle berth.refresh (with doctor checks lacking path)
+    assertStrictJsonValue(await worker.request('berth.view.get'), 'view.get')
+    assertStrictJsonValue(await worker.request('berth.refresh', { includeDoctor: true }), 'refresh.idle')
+    assertStrictJsonValue(await worker.request('berth.refresh', { includeDoctor: false }), 'refresh.noDoctor')
+
+    // 2. Single-flight coalesced + post-in-flight queued berth.refresh
+    currentTime += 6000
+    let releaseGate!: () => void
+    gateStatus = () => {}
+    const gatePromise = new Promise<void>((resolve) => {
+      releaseGate = resolve
+    })
+    gateStatus = () => {
+      gateStatus = null
+      releaseGate()
+    }
+    let unblockCli!: () => void
+    const cliBlock = new Promise<void>((res) => {
+      unblockCli = res
+    })
+    await worker.deactivate()
+    controller?.dispose()
+
+    let blockStatusOnce = true
+    worker = await mountWorker(
+      makeWorkerModule({
+        env: { BERTH_HOME: '/tmp/berth-strict-json' },
+        platform: 'darwin',
+        arch: 'arm64',
+        homedir: () => '/Users/dev',
+        now: () => currentTime,
+        isExecutable: (p) => p === '/tmp/berth-strict-json/bin/berth',
+        exec: async (_bin, args): Promise<ExecResult> => {
+          if (args[0] === 'version') {
+            return { exitCode: 0, stdout: JSON.stringify({ version: PLUGIN_VERSION }), stderr: '' }
+          }
+          if (args[0] === 'status') {
+            if (blockStatusOnce) {
+              blockStatusOnce = false
+              await cliBlock
+            }
+            if (failStatus) {
+              return { exitCode: 1, stdout: '', stderr: 'daemon unavailable' }
+            }
+            return { exitCode: 0, stdout: JSON.stringify(rawBusy.status), stderr: '' }
+          }
+          if (args[0] === 'stats') {
+            return { exitCode: 0, stdout: JSON.stringify(rawBusy.stats), stderr: '' }
+          }
+          if (args[0] === 'doctor') {
+            return { exitCode: 0, stdout: JSON.stringify(rawBusy.doctor), stderr: '' }
+          }
+          if (args[0] === 'setup') {
+            return { exitCode: 1, stdout: '', stderr: 'setup failed (non-json stdout)' }
+          }
+          if (args[0] === 'queue') {
+            return {
+              exitCode: 1,
+              stdout: JSON.stringify({
+                ok: false,
+                alreadyFinished: true,
+                terminalState: 'completed',
+                outcome: 'ok',
+                message: 'job already finished (ok, exit 0)'
+              }),
+              stderr: ''
+            }
+          }
+          if (args[0] === 'release') {
+            return { exitCode: 0, stdout: '', stderr: '' }
+          }
+          return { exitCode: 1, stdout: '', stderr: 'unexpected' }
+        }
+      }),
+      { host }
+    )
+
+    const pCoalescedA = worker.request('berth.view.get')
+    const pCoalescedB = worker.request('berth.view.get')
+    const pQueuedRefresh1 = worker.request('berth.refresh', { includeDoctor: false })
+    const pQueuedRefresh2 = worker.request('berth.refresh', { includeDoctor: true })
+    unblockCli()
+    const [resA, resB, resQ1, resQ2] = await Promise.all([
+      pCoalescedA,
+      pCoalescedB,
+      pQueuedRefresh1,
+      pQueuedRefresh2
+    ])
+    assertStrictJsonValue(resA, 'view.get.coalescedA')
+    assertStrictJsonValue(resB, 'view.get.coalescedB')
+    assertStrictJsonValue(resQ1, 'refresh.queued1')
+    assertStrictJsonValue(resQ2, 'refresh.queued2')
+    void gatePromise
+
+    // 3. Error path on berth.refresh and action RPCs (including setup: null when stdout is empty)
+    failStatus = true
+    assertStrictJsonValue(await worker.request('berth.refresh', { includeDoctor: true }), 'refresh.error')
+    assertStrictJsonValue(await worker.request('berth.setupHooks'), 'setupHooks.nonJson')
+    assertStrictJsonValue(await worker.request('berth.removeHooks'), 'removeHooks.nonJson')
+    assertStrictJsonValue(await worker.request('berth.bumpWaiter', { id: 17 }), 'bumpWaiter')
+    assertStrictJsonValue(await worker.request('berth.forceWaiter', { id: 17 }), 'forceWaiter')
+    assertStrictJsonValue(await worker.request('berth.releaseLease', { label: 'local-compose-stack' }), 'releaseLease')
+    assertStrictJsonValue(await worker.request('berth.resetStats'), 'resetStats')
+    assertStrictJsonValue(await worker.request('berth.selectTab', { tab: 'weights' }), 'selectTab')
+
+    for (let i = 0; i < worker.posts.length; i++) {
+      assertStrictJsonValue(worker.posts[i].payload, `posts[${i}].payload`)
+    }
   })
 })
