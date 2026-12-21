@@ -659,8 +659,27 @@ function hasCompletedJobs(
   return false
 }
 
+const UNSUPPORTED_LIMIT_PATTERN =
+  /(?:flag provided but not defined|unknown (?:flag|option)|unexpected argument|unrecognized option)[^\n]*limit/i
+const INVALID_LIMIT_VALUE_PATTERN = /invalid --limit|--limit requires/i
+
+function isExplicitStatsLimitError(res: ExecResult): boolean {
+  return UNSUPPORTED_LIMIT_PATTERN.test(`${res.stderr}\n${res.stdout}`)
+}
+
+function isUnsupportedStatsLimitError(res: ExecResult): boolean {
+  if (res.exitCode === 0) return false
+  if (isExplicitStatsLimitError(res)) return true
+  return res.exitCode === 2 && !INVALID_LIMIT_VALUE_PATTERN.test(`${res.stderr}\n${res.stdout}`)
+}
+
+export interface RefreshOptions {
+  forceStats?: boolean
+  mustRunAfterInFlight?: boolean
+}
+
 export interface BerthWorkerController {
-  refresh: (includeDoctor?: boolean, options?: { forceStats?: boolean }) => Promise<BerthViewState>
+  refresh: (includeDoctor?: boolean, options?: RefreshOptions) => Promise<BerthViewState>
   getState: () => BerthViewState
   dispose: () => void
 }
@@ -677,11 +696,26 @@ export function createBerthWorker(
   let disposed = false
   let lastDoctorAt = 0
   let lastStatsAt = 0
+  let lastStatsAttemptAt = 0
   let prevRunningIds = new Set<number>()
   let prevWaitingIds = new Set<number>()
-  let inFlightRefresh: Promise<BerthViewState> | null = null
-  let inFlightForceDoctor = false
-  let inFlightForceStats = false
+  let statsLimitUnsupportedForBinary: {
+    path: string
+    binaryVersion: string | null
+    daemonVersion: string | null
+  } | null = null
+  let activeRefresh: {
+    promise: Promise<BerthViewState>
+    forceDoctor: boolean
+    forceStats: boolean
+  } | null = null
+  let queuedRefresh: {
+    forceDoctor: boolean
+    forceStats: boolean
+    promise: Promise<BerthViewState>
+    resolve: (state: BerthViewState) => void
+    reject: (err: unknown) => void
+  } | null = null
   let cachedPluginKey: string | null = null
 
   const homeDir = deps.homedir()
@@ -830,37 +864,112 @@ export function createBerthWorker(
     }
   }
 
-  async function fetchStats(binaryPath: string): Promise<StatsResponse | null> {
+  function parseStatsPayload(raw: string): StatsResponse | null {
+    const parsed = parseJsonSafe<StatsResponse>(raw)
+    if (!parsed) {
+      return null
+    }
+    const learned = Array.isArray(parsed.learned) ? parsed.learned : []
+    const learnedTotalCount =
+      typeof parsed.learnedTotalCount === 'number' && Number.isFinite(parsed.learnedTotalCount)
+        ? Math.max(Math.trunc(parsed.learnedTotalCount), learned.length)
+        : learned.length
+    return {
+      ...parsed,
+      learnedTotalCount,
+      learned,
+      telemetry: {
+        ...parsed.telemetry,
+        recent: Array.isArray(parsed.telemetry?.recent) ? parsed.telemetry.recent : []
+      },
+      shadow: {
+        ...parsed.shadow,
+        recent: Array.isArray(parsed.shadow?.recent) ? parsed.shadow.recent : []
+      }
+    }
+  }
+
+  function isStatsLimitUnsupported(
+    binaryPath: string,
+    binaryVersion: string | null,
+    daemonVersion: string | null
+  ): boolean {
+    if (!statsLimitUnsupportedForBinary) return false
+    if (statsLimitUnsupportedForBinary.path !== binaryPath) return false
+    if (statsLimitUnsupportedForBinary.binaryVersion !== binaryVersion) return false
+    if (
+      statsLimitUnsupportedForBinary.daemonVersion !== null &&
+      daemonVersion !== null &&
+      statsLimitUnsupportedForBinary.daemonVersion !== daemonVersion
+    ) {
+      return false
+    }
+    return true
+  }
+
+  async function fetchStats(
+    binaryPath: string,
+    binaryVersion: string | null,
+    daemonVersion: string | null
+  ): Promise<StatsResponse | null> {
+    lastStatsAttemptAt = deps.now()
     try {
+      const skipLimit = isStatsLimitUnsupported(binaryPath, binaryVersion, daemonVersion)
+      if (!skipLimit && statsLimitUnsupportedForBinary) {
+        statsLimitUnsupportedForBinary = null
+      }
+
+      if (skipLimit) {
+        const legacyResult = await runCli(binaryPath, ['stats', '--json'], { timeoutMs: CLI_TIMEOUT_MS })
+        if (legacyResult.exitCode !== 0) {
+          return null
+        }
+        const normalized = parseStatsPayload(legacyResult.stdout)
+        if (!normalized) {
+          return null
+        }
+        lastStatsAt = deps.now()
+        lastStatsAttemptAt = lastStatsAt
+        return normalized
+      }
+
       const statsResult = await runCli(binaryPath, ['stats', '--json', '--limit', String(STATS_LEARNED_LIMIT)], {
         timeoutMs: CLI_TIMEOUT_MS
       })
-      if (statsResult.exitCode !== 0) {
-        return null
-      }
-      const parsed = parseJsonSafe<StatsResponse>(statsResult.stdout)
-      if (!parsed) {
-        return null
-      }
-      const learned = Array.isArray(parsed.learned) ? parsed.learned : []
-      const learnedTotalCount =
-        typeof parsed.learnedTotalCount === 'number' && Number.isFinite(parsed.learnedTotalCount)
-          ? Math.max(Math.trunc(parsed.learnedTotalCount), learned.length)
-          : learned.length
-      lastStatsAt = deps.now()
-      return {
-        ...parsed,
-        learnedTotalCount,
-        learned,
-        telemetry: {
-          ...parsed.telemetry,
-          recent: Array.isArray(parsed.telemetry?.recent) ? parsed.telemetry.recent : []
-        },
-        shadow: {
-          ...parsed.shadow,
-          recent: Array.isArray(parsed.shadow?.recent) ? parsed.shadow.recent : []
+      if (statsResult.exitCode === 0) {
+        const normalized = parseStatsPayload(statsResult.stdout)
+        if (!normalized) {
+          return null
         }
+        lastStatsAt = deps.now()
+        lastStatsAttemptAt = lastStatsAt
+        return normalized
       }
+
+      if (isUnsupportedStatsLimitError(statsResult)) {
+        const fallbackResult = await runCli(binaryPath, ['stats', '--json'], {
+          timeoutMs: CLI_TIMEOUT_MS
+        })
+        if (isExplicitStatsLimitError(statsResult) || fallbackResult.exitCode === 0) {
+          statsLimitUnsupportedForBinary = {
+            path: binaryPath,
+            binaryVersion,
+            daemonVersion
+          }
+        }
+        if (fallbackResult.exitCode !== 0) {
+          return null
+        }
+        const normalized = parseStatsPayload(fallbackResult.stdout)
+        if (!normalized) {
+          return null
+        }
+        lastStatsAt = deps.now()
+        lastStatsAttemptAt = lastStatsAt
+        return normalized
+      }
+
+      return null
     } catch {
       return null
     }
@@ -882,18 +991,29 @@ export function createBerthWorker(
         lastUpdatedAt: deps.now(),
         error: null
       })
+      lastDoctorAt = 0
+      lastStatsAt = 0
+      lastStatsAttemptAt = 0
+      statsLimitUnsupportedForBinary = null
       prevRunningIds = new Set<number>()
       prevWaitingIds = new Set<number>()
       state = next
-      await updateStatusBar(next)
-      orca.panels.post('berth.state', next)
+      if (!disposed) {
+        await updateStatusBar(next)
+        if (!disposed) {
+          orca.panels.post('berth.state', next)
+        }
+      }
       return next
     }
 
     const now = deps.now()
     const shouldRunDoctor = forceDoctor || !state.doctor || now - lastDoctorAt >= DOCTOR_REFRESH_INTERVAL_MS
     const needStatsUpfront =
-      forceStats || state.stats === null || now - lastStatsAt >= STATS_REFRESH_INTERVAL_MS
+      forceStats ||
+      lastStatsAttemptAt === 0 ||
+      now - Math.max(lastStatsAt, lastStatsAttemptAt) >= STATS_REFRESH_INTERVAL_MS
+    const knownDaemonVersion = state.status?.daemonVersion ?? state.doctor?.version ?? null
 
     let nextStatus: StatusResponse | null = null
     let nextStats: StatsResponse | null = state.stats
@@ -904,7 +1024,7 @@ export function createBerthWorker(
       runCli(binaryPath, ['status', '--json'], { timeoutMs: CLI_TIMEOUT_MS }).catch((err: unknown) => ({
         error: errorMessage(err)
       })),
-      needStatsUpfront ? fetchStats(binaryPath) : Promise.resolve(null),
+      needStatsUpfront ? fetchStats(binaryPath, binary.version, knownDaemonVersion) : Promise.resolve(null),
       shouldRunDoctor ? runDoctor(binaryPath) : Promise.resolve(state.doctor)
     ])
 
@@ -930,6 +1050,18 @@ export function createBerthWorker(
       }
     }
 
+    const resolvedDaemonVersion = nextStatus?.daemonVersion ?? doctorResult?.version ?? null
+    if (statsLimitUnsupportedForBinary && statsLimitUnsupportedForBinary.path === binaryPath) {
+      if (statsLimitUnsupportedForBinary.daemonVersion === null) {
+        statsLimitUnsupportedForBinary.daemonVersion = resolvedDaemonVersion
+      } else if (
+        resolvedDaemonVersion !== null &&
+        statsLimitUnsupportedForBinary.daemonVersion !== resolvedDaemonVersion
+      ) {
+        statsLimitUnsupportedForBinary = null
+      }
+    }
+
     const jobFinished = hasCompletedJobs(prevRunningIds, prevWaitingIds, nextStatus)
     if (nextStatus) {
       prevRunningIds = new Set(nextStatus.running.map((r) => r.id))
@@ -943,7 +1075,7 @@ export function createBerthWorker(
     if (upfrontStats) {
       nextStats = upfrontStats
     } else if (!needStatsUpfront && jobFinished) {
-      const postFinishStats = await fetchStats(binaryPath)
+      const postFinishStats = await fetchStats(binaryPath, binary.version, resolvedDaemonVersion)
       if (postFinishStats) {
         nextStats = postFinishStats
       }
@@ -963,26 +1095,103 @@ export function createBerthWorker(
       error: refreshError
     })
     state = next
-    await updateStatusBar(next)
-    orca.panels.post('berth.state', next)
+    if (!disposed) {
+      await updateStatusBar(next)
+      if (!disposed) {
+        orca.panels.post('berth.state', next)
+      }
+    }
     return next
   }
 
-  function refresh(forceDoctor = false, options?: { forceStats?: boolean }): Promise<BerthViewState> {
-    const forceStats = options?.forceStats ?? forceDoctor
-    if (inFlightRefresh && (!forceDoctor || inFlightForceDoctor) && (!forceStats || inFlightForceStats)) {
-      return inFlightRefresh
+  function runRefreshPass(
+    forceDoctor: boolean,
+    forceStats: boolean,
+    deferred?: {
+      promise: Promise<BerthViewState>
+      resolve: (state: BerthViewState) => void
+      reject: (err: unknown) => void
     }
-    inFlightForceDoctor = forceDoctor
-    inFlightForceStats = forceStats
-    const promise = performRefresh(forceDoctor, forceStats).finally(() => {
-      if (inFlightRefresh === promise) {
-        inFlightRefresh = null
-        inFlightForceDoctor = false
-        inFlightForceStats = false
+  ): Promise<BerthViewState> {
+    let resolvePass!: (state: BerthViewState) => void
+    let rejectPass!: (err: unknown) => void
+    const promise =
+      deferred?.promise ??
+      new Promise<BerthViewState>((res, rej) => {
+        resolvePass = res
+        rejectPass = rej
+      })
+    const resolve = deferred?.resolve ?? resolvePass
+    const reject = deferred?.reject ?? rejectPass
+
+    activeRefresh = { promise, forceDoctor, forceStats }
+
+    performRefresh(forceDoctor, forceStats).then(
+      (result) => {
+        advanceRefreshQueue()
+        resolve(result)
+      },
+      (err) => {
+        advanceRefreshQueue()
+        reject(err)
       }
+    )
+
+    return promise
+  }
+
+  function advanceRefreshQueue(): void {
+    if (queuedRefresh && !disposed) {
+      const next = queuedRefresh
+      queuedRefresh = null
+      runRefreshPass(next.forceDoctor, next.forceStats, next)
+      return
+    }
+    if (queuedRefresh && disposed) {
+      const next = queuedRefresh
+      queuedRefresh = null
+      activeRefresh = null
+      next.resolve(state)
+      return
+    }
+    activeRefresh = null
+  }
+
+  function refresh(forceDoctor = false, options?: RefreshOptions): Promise<BerthViewState> {
+    const forceStats = options?.forceStats ?? forceDoctor
+    const mustRunAfterInFlight = options?.mustRunAfterInFlight ?? (forceDoctor || forceStats)
+
+    if (!activeRefresh) {
+      return runRefreshPass(forceDoctor, forceStats)
+    }
+
+    const satisfiesFlags =
+      (!forceDoctor || activeRefresh.forceDoctor) &&
+      (!forceStats || activeRefresh.forceStats)
+
+    if (!mustRunAfterInFlight && satisfiesFlags) {
+      return activeRefresh.promise
+    }
+
+    if (queuedRefresh) {
+      queuedRefresh.forceDoctor = queuedRefresh.forceDoctor || forceDoctor
+      queuedRefresh.forceStats = queuedRefresh.forceStats || forceStats
+      return queuedRefresh.promise
+    }
+
+    let resolveQueued!: (state: BerthViewState) => void
+    let rejectQueued!: (err: unknown) => void
+    const promise = new Promise<BerthViewState>((res, rej) => {
+      resolveQueued = res
+      rejectQueued = rej
     })
-    inFlightRefresh = promise
+    queuedRefresh = {
+      forceDoctor,
+      forceStats,
+      promise,
+      resolve: resolveQueued,
+      reject: rejectQueued
+    }
     return promise
   }
 
@@ -1051,10 +1260,10 @@ export function createBerthWorker(
   disposables.push(
     orca.panels.handle('berth.view.get', async () => {
       if (state.lastUpdatedAt === null) {
-        return refresh(true)
+        return refresh(true, { mustRunAfterInFlight: false })
       }
       if (deps.now() - state.lastUpdatedAt >= settings.pollIntervalMs) {
-        return refresh(false)
+        return refresh(false, { mustRunAfterInFlight: false })
       }
       return state
     })
@@ -1062,7 +1271,7 @@ export function createBerthWorker(
 
   disposables.push(
     orca.panels.handle('berth.refresh', async (input) => {
-      return refresh(Boolean(input?.includeDoctor), { forceStats: true })
+      return refresh(Boolean(input?.includeDoctor), { forceStats: true, mustRunAfterInFlight: true })
     })
   )
 
@@ -1076,14 +1285,14 @@ export function createBerthWorker(
           env: deps.env,
           homedir: deps.homedir()
         })
-        const nextState = await refresh(true)
+        const nextState = await refresh(true, { mustRunAfterInFlight: true })
         return {
           ok: true,
           message: `Installed berth v${result.version} to ${result.binaryPath} (SHA-256 verified).`,
           state: nextState
         }
       } catch (err) {
-        const nextState = await refresh(false)
+        const nextState = await refresh(false, { mustRunAfterInFlight: true })
         return {
           ok: false,
           message: errorMessage(err),
@@ -1111,7 +1320,7 @@ export function createBerthWorker(
       try {
         const res = await runCli(binaryPath, args, { timeoutMs: ACTION_TIMEOUT_MS })
         const parsed = parseJsonSafe<SetupResponse>(res.stdout)
-        const nextState = await refresh(true)
+        const nextState = await refresh(true, { mustRunAfterInFlight: true })
         if (res.exitCode !== 0 || (parsed && !parsed.ok)) {
           return {
             ok: false,
@@ -1145,7 +1354,7 @@ export function createBerthWorker(
         return {
           ok: false,
           message: errorMessage(err),
-          state: await refresh(true)
+          state: await refresh(true, { mustRunAfterInFlight: true })
         }
       }
     })
@@ -1169,7 +1378,7 @@ export function createBerthWorker(
       try {
         const res = await runCli(binaryPath, args, { timeoutMs: ACTION_TIMEOUT_MS })
         const parsed = parseJsonSafe<SetupResponse>(res.stdout)
-        const nextState = await refresh(true)
+        const nextState = await refresh(true, { mustRunAfterInFlight: true })
         if (res.exitCode !== 0 || (parsed && !parsed.ok)) {
           return {
             ok: false,
@@ -1188,7 +1397,7 @@ export function createBerthWorker(
         return {
           ok: false,
           message: errorMessage(err),
-          state: await refresh(true)
+          state: await refresh(true, { mustRunAfterInFlight: true })
         }
       }
     })
@@ -1210,7 +1419,7 @@ export function createBerthWorker(
         : ['release', '--label', label]
       try {
         const res = await runCli(binaryPath, releaseArgs, { timeoutMs: ACTION_TIMEOUT_MS })
-        const nextState = await refresh(false)
+        const nextState = await refresh(false, { mustRunAfterInFlight: true })
         if (res.exitCode !== 0) {
           return {
             ok: false,
@@ -1227,7 +1436,7 @@ export function createBerthWorker(
         return {
           ok: false,
           message: errorMessage(err),
-          state: await refresh(false)
+          state: await refresh(false, { mustRunAfterInFlight: true })
         }
       }
     })
@@ -1246,7 +1455,7 @@ export function createBerthWorker(
       const res = await runCli(binaryPath, ['queue', action, '--id', String(id), '--json'], {
         timeoutMs: ACTION_TIMEOUT_MS
       })
-      const nextState = await refresh(false)
+      const nextState = await refresh(false, { mustRunAfterInFlight: true })
       const parsed = parseJsonSafe<{
         message?: string
         alreadyRunning?: boolean
@@ -1290,7 +1499,7 @@ export function createBerthWorker(
       return {
         ok: false,
         message: errorMessage(err),
-        state: await refresh(false)
+        state: await refresh(false, { mustRunAfterInFlight: true })
       }
     }
   }
@@ -1315,7 +1524,7 @@ export function createBerthWorker(
       }
       try {
         const res = await runCli(binaryPath, ['stats', '--reset', '--json'], { timeoutMs: ACTION_TIMEOUT_MS })
-        const nextState = await refresh(false, { forceStats: true })
+        const nextState = await refresh(false, { forceStats: true, mustRunAfterInFlight: true })
         if (res.exitCode !== 0) {
           return {
             ok: false,
@@ -1332,7 +1541,7 @@ export function createBerthWorker(
         return {
           ok: false,
           message: errorMessage(err),
-          state: await refresh(false)
+          state: await refresh(false, { mustRunAfterInFlight: true })
         }
       }
     })
@@ -1418,7 +1627,7 @@ export function createBerthWorker(
   // Command palette refresh command.
   disposables.push(
     orca.commands.register('refresh', async () => {
-      const next = await refresh(true)
+      const next = await refresh(true, { forceStats: true, mustRunAfterInFlight: true })
       return next.statusBar.text
     })
   )
@@ -1438,7 +1647,7 @@ export function createBerthWorker(
   void syncSettings().then(() => {
     if (disposed) return
     restartPollTimer()
-    void refresh(true)
+    void refresh(true, { mustRunAfterInFlight: false })
   })
 
   return {

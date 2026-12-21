@@ -30,6 +30,7 @@ import {
   type LearnedSort,
   type NoticeBanner,
   type PanelTabId,
+  type StatsResponse,
   type StatusBarSnapshot,
   type WebviewToHostMessage
 } from './types'
@@ -39,6 +40,21 @@ export const DEFAULT_POLL_INTERVAL_MS = 5000
 export const MIN_POLL_INTERVAL_MS = 1000
 export const MAX_POLL_INTERVAL_MS = 60000
 export const DOCTOR_REFRESH_INTERVAL_MS = 60000
+export const STATS_LEARNED_LIMIT = 200
+
+const UNSUPPORTED_LIMIT_PATTERN =
+  /(?:flag provided but not defined|unknown (?:flag|option)|unexpected argument|unrecognized option)[^\n]*limit/i
+const INVALID_LIMIT_VALUE_PATTERN = /invalid --limit|--limit requires/i
+
+function isExplicitStatsLimitError(res: { stdout: string; stderr: string }): boolean {
+  return UNSUPPORTED_LIMIT_PATTERN.test(`${res.stderr}\n${res.stdout}`)
+}
+
+function isUnsupportedStatsLimitError(res: { exitCode: number; stdout: string; stderr: string }): boolean {
+  if (res.exitCode === 0) return false
+  if (isExplicitStatsLimitError(res)) return true
+  return res.exitCode === 2 && !INVALID_LIMIT_VALUE_PATTERN.test(`${res.stderr}\n${res.stdout}`)
+}
 
 export interface QuickPickItemLike {
   label: string
@@ -97,6 +113,11 @@ export class BerthController {
   private pollTimer: ReturnType<typeof setInterval> | null = null
   private inFlightRefresh: Promise<BerthViewState> | null = null
   private lastDoctorAt = 0
+  private statsLimitUnsupportedFor: {
+    binaryPath: string
+    binaryVersion: string | null
+    doctorVersion: string | null
+  } | null = null
   private windowFocused = true
   private disposed = false
 
@@ -213,6 +234,76 @@ export class BerthController {
     return promise
   }
 
+  private isStatsLimitUnsupported(
+    binaryPath: string,
+    binaryVersion: string | null,
+    doctorVersion: string | null
+  ): boolean {
+    if (!this.statsLimitUnsupportedFor) return false
+    if (this.statsLimitUnsupportedFor.binaryPath !== binaryPath) return false
+    if (this.statsLimitUnsupportedFor.binaryVersion !== binaryVersion) return false
+    if (
+      this.statsLimitUnsupportedFor.doctorVersion !== null &&
+      doctorVersion !== null &&
+      this.statsLimitUnsupportedFor.doctorVersion !== doctorVersion
+    ) {
+      return false
+    }
+    return true
+  }
+
+  private async fetchStats(
+    binaryPath: string,
+    binaryVersion: string | null,
+    doctorVersion: string | null,
+    env: Record<string, string | undefined>
+  ): Promise<StatsResponse | null> {
+    try {
+      const skipLimit = this.isStatsLimitUnsupported(binaryPath, binaryVersion, doctorVersion)
+      if (!skipLimit && this.statsLimitUnsupportedFor) {
+        this.statsLimitUnsupportedFor = null
+      }
+
+      if (skipLimit) {
+        const res = await this.deps.exec(binaryPath, ['stats', '--json'], { timeoutMs: CLI_TIMEOUT_MS, env })
+        if (res.exitCode !== 0) return null
+        const parsed = parseStatsJson(res.stdout)
+        return parsed && parsed.learned.length > STATS_LEARNED_LIMIT
+          ? { ...parsed, learned: parsed.learned.slice(0, STATS_LEARNED_LIMIT) }
+          : parsed
+      }
+
+      const res = await this.deps.exec(binaryPath, ['stats', '--json', '--limit', String(STATS_LEARNED_LIMIT)], {
+        timeoutMs: CLI_TIMEOUT_MS,
+        env
+      })
+      if (res.exitCode === 0) {
+        return parseStatsJson(res.stdout)
+      }
+      if (isUnsupportedStatsLimitError(res)) {
+        const fallback = await this.deps.exec(binaryPath, ['stats', '--json'], {
+          timeoutMs: CLI_TIMEOUT_MS,
+          env
+        })
+        if (isExplicitStatsLimitError(res) || fallback.exitCode === 0) {
+          this.statsLimitUnsupportedFor = {
+            binaryPath,
+            binaryVersion,
+            doctorVersion
+          }
+        }
+        if (fallback.exitCode !== 0) return null
+        const parsed = parseStatsJson(fallback.stdout)
+        return parsed && parsed.learned.length > STATS_LEARNED_LIMIT
+          ? { ...parsed, learned: parsed.learned.slice(0, STATS_LEARNED_LIMIT) }
+          : parsed
+      }
+      return null
+    } catch {
+      return null
+    }
+  }
+
   private async performRefresh(forceDoctor: boolean): Promise<BerthViewState> {
     const { berthHome, env } = buildExecEnv(this.deps, this.config.berthHome)
     const binaryPath = findBerthBinary(this.deps, this.config.binaryPath, this.config.berthHome)
@@ -222,6 +313,7 @@ export class BerthController {
     }
 
     if (!binaryPath || binary.status === 'missing' || binary.status === 'unsupported') {
+      this.statsLimitUnsupportedFor = null
       const statusBar = deriveStatusBar(binary, null, null)
       this.state = {
         binary,
@@ -240,14 +332,13 @@ export class BerthController {
     const now = this.deps.now()
     const shouldRunDoctor =
       forceDoctor || !this.state.doctor || now - this.lastDoctorAt >= DOCTOR_REFRESH_INTERVAL_MS
+    const knownDoctorVersion = this.state.doctor?.version ?? this.state.status?.daemonVersion ?? null
 
-    const [statusResult, statsResult, doctorResult] = await Promise.all([
+    const [statusResult, fetchedStats, doctorResult] = await Promise.all([
       this.deps
         .exec(binaryPath, ['status', '--json'], { timeoutMs: CLI_TIMEOUT_MS, env })
         .catch((err: unknown) => ({ error: errorMessage(err) })),
-      this.deps
-        .exec(binaryPath, ['stats', '--json', '--limit', '200'], { timeoutMs: CLI_TIMEOUT_MS, env })
-        .catch((err: unknown) => ({ error: errorMessage(err) })),
+      this.fetchStats(binaryPath, binary.version, knownDoctorVersion, env),
       shouldRunDoctor ? fetchDoctor(this.deps, binaryPath, env) : Promise.resolve(this.state.doctor)
     ])
     if (this.disposed) {
@@ -271,11 +362,20 @@ export class BerthController {
       }
     }
 
-    if (!('error' in statsResult) && statsResult.exitCode === 0) {
-      const parsed = parseStatsJson(statsResult.stdout)
-      if (parsed) {
-        nextStats = parsed
+    const resolvedDoctorVersion = doctorResult?.version ?? nextStatus?.daemonVersion ?? null
+    if (this.statsLimitUnsupportedFor && this.statsLimitUnsupportedFor.binaryPath === binaryPath) {
+      if (this.statsLimitUnsupportedFor.doctorVersion === null) {
+        this.statsLimitUnsupportedFor.doctorVersion = resolvedDoctorVersion
+      } else if (
+        resolvedDoctorVersion !== null &&
+        this.statsLimitUnsupportedFor.doctorVersion !== resolvedDoctorVersion
+      ) {
+        this.statsLimitUnsupportedFor = null
       }
+    }
+
+    if (fetchedStats) {
+      nextStats = fetchedStats
     }
 
     if (shouldRunDoctor && doctorResult) {

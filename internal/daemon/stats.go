@@ -54,7 +54,10 @@ func BuildStatsResponseWithLimit(cfg config.Config, st *store.Store, window time
 		if learned[i].SampleCount != learned[j].SampleCount {
 			return learned[i].SampleCount > learned[j].SampleCount
 		}
-		return learned[i].Display < learned[j].Display
+		if learned[i].Display != learned[j].Display {
+			return learned[i].Display < learned[j].Display
+		}
+		return learned[i].Key < learned[j].Key
 	})
 
 	learnedTotalCount := len(learned)

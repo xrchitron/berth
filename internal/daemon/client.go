@@ -235,7 +235,14 @@ func (c *Client) StatsWithLimit(reset bool, window time.Duration, limit int) (*S
 	if resp.Stats == nil {
 		return nil, fmt.Errorf("empty stats response")
 	}
-	return resp.Stats, nil
+	st := resp.Stats
+	if st.LearnedTotalCount == 0 && len(st.Learned) > 0 {
+		st.LearnedTotalCount = len(st.Learned)
+	}
+	if limit > 0 && len(st.Learned) > limit {
+		st.Learned = st.Learned[:limit]
+	}
+	return st, nil
 }
 
 // QueueOverrideError carries structured metadata returned by the daemon when a queue override fails
