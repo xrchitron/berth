@@ -112,6 +112,7 @@ berth status --short   # compact status-bar text (skips slow scans, never spawns
 berth status --tmux    # tmux-formatted status segment
 
 # Manual human queue overrides (agents must not call these to bypass queueing)
+# Idempotent (exit 0) if the target job is already running; exit 1 with reason if already finished/canceled.
 berth queue bump  <id|label> [--id <N> | --label <text>] [--json]   # alias: promote (moves to #1; keeps gates)
 berth queue force <id|label> [--id <N> | --label <text>] [--json]   # alias: run (starts now; keeps exit-77 OOM guards)
 

@@ -822,11 +822,22 @@ export function createBerthWorker(
           state: nextState
         }
       }
-      const parsed = parseJsonSafe<{ message?: string }>(res.stdout)
-      const fallback = action === 'bump' ? `Bumped queued job [id:${id}].` : `Force-started queued job [id:${id}].`
+      const parsed = parseJsonSafe<{ message?: string; alreadyRunning?: boolean; label?: string }>(res.stdout)
+      const fallback = parsed?.alreadyRunning
+        ? parsed.label
+          ? `Job [id:${id}] is already running: "${parsed.label.slice(0, 200)}${parsed.label.length > 200 ? '…' : ''}"`
+          : `Job [id:${id}] is already running.`
+        : action === 'bump'
+          ? `Bumped queued job [id:${id}].`
+          : `Force-started queued job [id:${id}].`
+      const rawMsg = parsed?.message?.trim() ?? ''
+      const message =
+        parsed?.alreadyRunning && rawMsg.length > 400
+          ? fallback
+          : rawMsg || fallback
       return {
         ok: true,
-        message: parsed?.message?.trim() || fallback,
+        message,
         state: nextState
       }
     } catch (err) {

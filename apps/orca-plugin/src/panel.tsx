@@ -46,12 +46,20 @@ const confirmResetAtom = atom<boolean>(false)
 const confirmForceIdAtom = atom<number | null>(null)
 const activeTabAtom = atom<PanelTabId>('activeTab', 'live', { persist: 'plugin' })
 
+function applyViewState(next: BerthViewState | null): void {
+  set(stateAtom, next)
+  const confirmingId = read(confirmForceIdAtom)
+  if (confirmingId !== null && !(next?.status?.waiting ?? []).some((w) => w.id === confirmingId)) {
+    set(confirmForceIdAtom, null)
+  }
+}
+
 async function fetchInitial(signal: AbortSignal): Promise<void> {
   set(loadingAtom, true)
   try {
     const view = await plugin.request('berth.view.get', undefined, { signal })
     if (!signal.aborted) {
-      set(stateAtom, view)
+      applyViewState(view)
       set(loadingAtom, false)
     }
   } catch (err) {
@@ -74,7 +82,7 @@ export function setup(ctx: PanelContext): void {
 
   ctx.subscriptions.push(
     plugin.on('berth.state', (next) => {
-      set(stateAtom, next)
+      applyViewState(next)
       set(loadingAtom, false)
     }),
     plugin.on('berth.tab', (next) => {
@@ -93,7 +101,7 @@ async function runAction(label: string, fn: () => Promise<ActionResult>): Promis
   set(noticeAtom, null)
   try {
     const result = await fn()
-    set(stateAtom, result.state)
+    applyViewState(result.state)
     set(noticeAtom, {
       tone: result.ok ? 'success' : 'danger',
       text: result.message
@@ -113,7 +121,7 @@ async function handleRefresh(): Promise<void> {
   set(busyActionAtom, 'refresh')
   try {
     const next = await plugin.request('berth.refresh', { includeDoctor: true })
-    set(stateAtom, next)
+    applyViewState(next)
   } catch (err) {
     set(noticeAtom, {
       tone: 'danger',

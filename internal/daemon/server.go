@@ -11,6 +11,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,6 +26,7 @@ import (
 const (
 	maxUnixSocketPathLen       = 100
 	fullLivenessVerifyInterval = 30 * time.Second
+	maxTerminalHistory         = 256
 )
 
 // SocketPath returns the Unix domain socket path for homeDir.
@@ -74,6 +77,7 @@ func (w *connWriter) Send(msg ServerMsg) error {
 }
 
 type activeHolderMeta struct {
+	token           uint64
 	writer          *connWriter
 	est             store.EstimateResult
 	class           string
@@ -85,6 +89,15 @@ type activeHolderMeta struct {
 	forced          bool
 	pressureAtStart platform.PressureLevel
 	stopSent        bool
+}
+
+type terminalJobRecord struct {
+	token      uint64
+	holderID   uint64
+	label      string
+	state      string // "completed" or "canceled"
+	outcome    string
+	finishedAt time.Time
 }
 
 type waiterState struct {
@@ -126,9 +139,10 @@ type Server struct {
 	sockRemoved    bool
 	lockClosed     bool
 	cleanupOnce    sync.Once
-	waiters        map[uint64]*waiterState
-	holdersMeta    map[uint64]*activeHolderMeta
-	lastFullPrune  time.Time
+	waiters         map[uint64]*waiterState
+	holdersMeta     map[uint64]*activeHolderMeta
+	terminalHistory []terminalJobRecord
+	lastFullPrune   time.Time
 	criticalSince  time.Time
 	shutdownCancel context.CancelFunc
 }
@@ -339,7 +353,7 @@ func (s *Server) onTick() {
 		_ = s.store.SaveLeases(s.scheduler.ExportLeases(now))
 	}
 	if expiredLeases || deadExecs || deadLeases {
-		s.cleanupOrphanedMetaLocked()
+		s.cleanupOrphanedMetaLocked(now)
 	}
 
 	s.evaluateQueueLocked(now)
@@ -396,11 +410,29 @@ func (s *Server) handleConn(conn net.Conn) {
 		now := time.Now().UTC()
 		s.mu.Lock()
 		if ownedWaiterToken != 0 {
+			if w, ok := s.waiters[ownedWaiterToken]; ok && w.req.Mode == gate.ModeExec {
+				s.recordTerminalLocked(terminalJobRecord{
+					token:      ownedWaiterToken,
+					label:      w.req.Label,
+					state:      "canceled",
+					finishedAt: now,
+				})
+			}
 			s.scheduler.RemoveWaiter(ownedWaiterToken)
 			delete(s.waiters, ownedWaiterToken)
 		}
 		releasedAny := false
 		for _, hid := range ownedExecHolderIDs {
+			if meta := s.holdersMeta[hid]; meta != nil && meta.token > 0 {
+				s.recordTerminalLocked(terminalJobRecord{
+					token:      meta.token,
+					holderID:   hid,
+					label:      meta.label,
+					state:      "completed",
+					outcome:    "disconnected",
+					finishedAt: now,
+				})
+			}
 			if s.scheduler.ReleaseHolder(hid) {
 				releasedAny = true
 			}
@@ -409,6 +441,16 @@ func (s *Server) handleConn(conn net.Conn) {
 		// Also release any holder granted asynchronously to this connection via evaluateQueueLocked.
 		for hid, meta := range s.holdersMeta {
 			if meta.writer == writer {
+				if meta.token > 0 {
+					s.recordTerminalLocked(terminalJobRecord{
+						token:      meta.token,
+						holderID:   hid,
+						label:      meta.label,
+						state:      "completed",
+						outcome:    "disconnected",
+						finishedAt: now,
+					})
+				}
 				if s.scheduler.ReleaseHolder(hid) {
 					releasedAny = true
 				}
@@ -559,7 +601,7 @@ func (s *Server) handleAdmit(writer *connWriter, msg ClientMsg) (waiterToken uin
 		_ = s.store.SaveLeases(s.scheduler.ExportLeases(now))
 	}
 	if deadExecs || deadLeases {
-		s.cleanupOrphanedMetaLocked()
+		s.cleanupOrphanedMetaLocked(now)
 		s.evaluateQueueLocked(now)
 	}
 
@@ -590,6 +632,7 @@ func (s *Server) handleAdmit(writer *connWriter, msg ClientMsg) (waiterToken uin
 			_ = s.store.SaveLeases(s.scheduler.ExportLeases(now))
 		} else {
 			s.holdersMeta[dec.Holder.ID] = &activeHolderMeta{
+				token:           token,
 				writer:          writer,
 				est:             est,
 				class:           msg.Class,
@@ -661,6 +704,24 @@ func (s *Server) handleDone(writer *connWriter, msg ClientMsg) bool {
 	pressureEnd := s.cachedMetrics.Pressure
 
 	if meta != nil {
+		outcome := strings.TrimSpace(msg.Outcome)
+		if outcome == "" {
+			if msg.ExitCode == 0 {
+				outcome = "ok"
+			} else {
+				outcome = fmt.Sprintf("exit %d", msg.ExitCode)
+			}
+		}
+		if meta.token > 0 {
+			s.recordTerminalLocked(terminalJobRecord{
+				token:      meta.token,
+				holderID:   msg.ID,
+				label:      meta.label,
+				state:      "completed",
+				outcome:    outcome,
+				finishedAt: now,
+			})
+		}
 		if msg.PeakMB > 0 && meta.key != "" {
 			if s.store.RecordSample(meta.key, meta.normCmd, store.Sample{
 				Timestamp:  now,
@@ -728,10 +789,12 @@ func (s *Server) handleQueueBump(writer *connWriter, msg ClientMsg) {
 
 	now := time.Now().UTC()
 	s.mu.Lock()
+	s.scheduler.PruneExpired(now)
 	req, err := s.scheduler.ResolveWaiter(msg.ID, msg.Label, msg.Target)
 	if err != nil {
+		resp := s.handleMissingWaiterLocked(msg, err, now)
 		s.mu.Unlock()
-		_ = writer.Send(ServerMsg{Type: "error", Version: s.version, Message: err.Error()})
+		_ = writer.Send(resp)
 		return
 	}
 	pos, label, ok := s.scheduler.PromoteWaiter(req.Token)
@@ -780,10 +843,12 @@ func (s *Server) handleQueueForce(writer *connWriter, msg ClientMsg) {
 
 	now := time.Now().UTC()
 	s.mu.Lock()
+	s.scheduler.PruneExpired(now)
 	req, err := s.scheduler.ResolveWaiter(msg.ID, msg.Label, msg.Target)
 	if err != nil {
+		resp := s.handleMissingWaiterLocked(msg, err, now)
 		s.mu.Unlock()
-		_ = writer.Send(ServerMsg{Type: "error", Version: s.version, Message: err.Error()})
+		_ = writer.Send(resp)
 		return
 	}
 	dec, ok := s.scheduler.ForceAdmitWaiter(req.Token, now)
@@ -831,7 +896,7 @@ func (s *Server) handleStatus(writer *connWriter) {
 		_ = s.store.SaveLeases(s.scheduler.ExportLeases(now))
 	}
 	if expiredLeases || deadExecs || deadLeases {
-		s.cleanupOrphanedMetaLocked()
+		s.cleanupOrphanedMetaLocked(now)
 		s.evaluateQueueLocked(now)
 	}
 	holders := s.scheduler.Holders()
@@ -872,6 +937,7 @@ func (s *Server) handleStatus(writer *connWriter) {
 		} else {
 			running = append(running, HolderView{
 				ID:             h.ID,
+				Token:          h.Token,
 				Label:          h.Label,
 				Key:            h.Key,
 				Source:         h.Source,
@@ -957,7 +1023,7 @@ func (s *Server) handleObserveQuery(writer *connWriter, msg ClientMsg) {
 		_ = s.store.SaveLeases(s.scheduler.ExportLeases(now))
 	}
 	if deadExecs || deadLeases {
-		s.cleanupOrphanedMetaLocked()
+		s.cleanupOrphanedMetaLocked(now)
 		s.evaluateQueueLocked(now)
 	}
 	est := s.store.Estimate(store.EstimateRequest{
@@ -1024,7 +1090,7 @@ func (s *Server) handleShadowAcquire(writer *connWriter, msg ClientMsg) {
 		return platform.IsProcessPIDAlive(pid)
 	})
 	if deadExecs || deadLeases {
-		s.cleanupOrphanedMetaLocked()
+		s.cleanupOrphanedMetaLocked(now)
 		s.evaluateQueueLocked(now)
 	}
 	s.scheduler.UpsertShadowLease(gate.Request{
@@ -1107,6 +1173,7 @@ func (s *Server) commitGrantLocked(dec gate.Decision, now time.Time) (committed 
 		savedLeases = true
 	} else {
 		s.holdersMeta[dec.Holder.ID] = &activeHolderMeta{
+			token:           w.token,
 			writer:          w.writer,
 			est:             w.est,
 			class:           w.class,
@@ -1227,14 +1294,157 @@ func (s *Server) checkCriticalStopLocked(now time.Time) {
 	}
 }
 
-func (s *Server) cleanupOrphanedMetaLocked() {
+func (s *Server) cleanupOrphanedMetaLocked(now time.Time) {
 	live := make(map[uint64]bool)
 	for _, h := range s.scheduler.Holders() {
 		live[h.ID] = true
 	}
-	for id := range s.holdersMeta {
+	for id, meta := range s.holdersMeta {
 		if !live[id] {
+			if meta != nil && meta.token > 0 {
+				s.recordTerminalLocked(terminalJobRecord{
+					token:      meta.token,
+					holderID:   id,
+					label:      meta.label,
+					state:      "completed",
+					outcome:    "exited",
+					finishedAt: now,
+				})
+			}
 			delete(s.holdersMeta, id)
 		}
 	}
+}
+
+func (s *Server) recordTerminalLocked(rec terminalJobRecord) {
+	if rec.token == 0 {
+		return
+	}
+	if len(s.terminalHistory) >= maxTerminalHistory {
+		copy(s.terminalHistory, s.terminalHistory[1:])
+		s.terminalHistory[len(s.terminalHistory)-1] = rec
+		return
+	}
+	s.terminalHistory = append(s.terminalHistory, rec)
+}
+
+func (s *Server) handleMissingWaiterLocked(msg ClientMsg, resolveErr error, now time.Time) ServerMsg {
+	if !errors.Is(resolveErr, gate.ErrWaiterNotFound) {
+		return ServerMsg{Type: "error", Version: s.version, Message: resolveErr.Error()}
+	}
+
+	if h, ok, herr := s.scheduler.ResolveActiveHolder(msg.ID, msg.Label, msg.Target); herr != nil {
+		return ServerMsg{Type: "error", Version: s.version, Message: herr.Error()}
+	} else if ok {
+		respID := h.Token
+		if respID == 0 {
+			respID = h.ID
+		}
+		age := gate.FormatDurationShort(now.Sub(h.Since))
+		var msgText string
+		if h.Token > 0 {
+			msgText = fmt.Sprintf("job %q [id:%d] is already running (started %s ago)", h.Label, h.Token, age)
+		} else {
+			msgText = fmt.Sprintf("job %q is already running (started %s ago)", h.Label, age)
+		}
+		return ServerMsg{
+			Type:           "queue_resp",
+			Version:        s.version,
+			ID:             respID,
+			Label:          h.Label,
+			Granted:        true,
+			Forced:         h.Forced,
+			AlreadyRunning: true,
+			Message:        msgText,
+		}
+	}
+
+	if rec, ok := s.findTerminalJobLocked(msg.ID, msg.Label, msg.Target); ok {
+		return ServerMsg{
+			Type:    "error",
+			Version: s.version,
+			Message: formatTerminalJobError(rec, now),
+		}
+	}
+
+	return ServerMsg{Type: "error", Version: s.version, Message: resolveErr.Error()}
+}
+
+func (s *Server) findTerminalJobLocked(id uint64, label, target string) (terminalJobRecord, bool) {
+	if id > 0 {
+		for i := len(s.terminalHistory) - 1; i >= 0; i-- {
+			if s.terminalHistory[i].token == id {
+				return s.terminalHistory[i], true
+			}
+		}
+		return terminalJobRecord{}, false
+	}
+
+	if label != "" {
+		return s.findTerminalJobByLabelLocked(label)
+	}
+
+	trimmed := strings.TrimSpace(target)
+	if trimmed == "" {
+		return terminalJobRecord{}, false
+	}
+
+	if parsed, err := strconv.ParseUint(trimmed, 10, 64); err == nil && parsed > 0 {
+		for i := len(s.terminalHistory) - 1; i >= 0; i-- {
+			if s.terminalHistory[i].token == parsed {
+				return s.terminalHistory[i], true
+			}
+		}
+		return s.findTerminalJobByLabelLocked(trimmed)
+	}
+
+	return s.findTerminalJobByLabelLocked(trimmed)
+}
+
+func (s *Server) findTerminalJobByLabelLocked(query string) (terminalJobRecord, bool) {
+	// 1. Exact label match (most recent).
+	for i := len(s.terminalHistory) - 1; i >= 0; i-- {
+		if s.terminalHistory[i].label == query {
+			return s.terminalHistory[i], true
+		}
+	}
+
+	matchUniqueLabel := func(pred func(string) bool) (terminalJobRecord, bool) {
+		var newest terminalJobRecord
+		found := false
+		for i := len(s.terminalHistory) - 1; i >= 0; i-- {
+			rec := s.terminalHistory[i]
+			if !pred(rec.label) {
+				continue
+			}
+			if !found {
+				newest = rec
+				found = true
+			} else if rec.label != newest.label {
+				return terminalJobRecord{}, false
+			}
+		}
+		return newest, found
+	}
+
+	// 2. Case-sensitive prefix match (unambiguous label).
+	if rec, ok := matchUniqueLabel(func(lbl string) bool { return strings.HasPrefix(lbl, query) }); ok {
+		return rec, true
+	}
+
+	// 3. Case-insensitive prefix match (unambiguous label).
+	lowerQuery := strings.ToLower(query)
+	return matchUniqueLabel(func(lbl string) bool { return strings.HasPrefix(strings.ToLower(lbl), lowerQuery) })
+}
+
+func formatTerminalJobError(rec terminalJobRecord, now time.Time) string {
+	age := gate.FormatDurationShort(now.Sub(rec.finishedAt))
+	if rec.state == "canceled" {
+		return fmt.Sprintf("job %q [id:%d] was canceled before starting (%s ago)", rec.label, rec.token, age)
+	}
+	outcome := strings.TrimSpace(rec.outcome)
+	if outcome == "" {
+		outcome = "done"
+	}
+	return fmt.Sprintf("job %q [id:%d] already finished (%s, %s ago)", rec.label, rec.token, outcome, age)
 }

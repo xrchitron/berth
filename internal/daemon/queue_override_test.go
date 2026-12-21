@@ -393,3 +393,447 @@ func TestOldDaemonUnknownMessageTypeReturnsFriendlyHint(t *testing.T) {
 		t.Fatalf("expected friendly old-daemon hint, got: %v", err)
 	}
 }
+
+func TestQueueOverridesIdempotentWhenAlreadyRunningAndDivergedTokenIDs(t *testing.T) {
+	home := t.TempDir()
+	cfg := config.Config{
+		BudgetGB:        4.3,
+		MinFreePct:      25,
+		SettleSec:       0,
+		PollSec:         60,
+		Policy:          config.PolicyStatic,
+		MinSamples:      3,
+		P90SafetyMargin: 1.10,
+	}
+
+	// Pre-seed a restored lease with ID=10 (Token=0) so Scheduler.nextID starts at 11 while Server.nextToken starts at 1.
+	stStore, err := store.Open(home, 20, 30)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	now := time.Now().UTC()
+	if err := stStore.SaveLeases([]store.Lease{{
+		ID:        10,
+		Label:     "preexisting-stack",
+		Detached:  true,
+		Since:     now,
+		ExpiresAt: now.Add(time.Hour),
+	}}); err != nil {
+		t.Fatalf("SaveLeases: %v", err)
+	}
+
+	_, cancel, doneCh := startTestServer(t, home, cfg, 30*time.Second, func() (platform.MemoryMetrics, error) {
+		return platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal}, nil
+	})
+	defer func() {
+		cancel()
+		<-doneCh
+	}()
+
+	// Token=1 -> Holder.ID=11 (2.0 GB running).
+	h1, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial h1: %v", err)
+	}
+	defer h1.Close()
+	g1, err := h1.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeExec, Label: "running-2g", ExplicitGB: 2.0, Priority: gate.PriorityBackground, PID: os.Getpid(),
+	})
+	if err != nil || g1.Type != "grant" || g1.ID != 11 {
+		t.Fatalf("admit h1: resp=%+v err=%v", g1, err)
+	}
+
+	// Token=2 -> big job blocked on budget (#1).
+	big, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial big: %v", err)
+	}
+	defer big.Close()
+	if resp, err := big.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeExec, Label: "big-4g", ExplicitGB: 4.0, Priority: gate.PriorityBackground, PID: os.Getpid(),
+	}); err != nil || resp.Type != "wait" {
+		t.Fatalf("admit big: resp=%+v err=%v", resp, err)
+	}
+
+	// Token=3 -> canceled waiter (disconnects before admission to further diverge counters).
+	canceled, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial canceled: %v", err)
+	}
+	if resp, err := canceled.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeExec, Label: "temp-waiter", ExplicitGB: 1.0, Priority: gate.PriorityBackground, PID: os.Getpid(),
+	}); err != nil || resp.Type != "wait" {
+		t.Fatalf("admit canceled: resp=%+v err=%v", resp, err)
+	}
+
+	// Token=4 -> small job HoL-blocked behind big (#3, then #2 after canceled leaves).
+	small, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial small: %v", err)
+	}
+	defer small.Close()
+	if resp, err := small.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeExec, Label: "small-job", ExplicitGB: 0.5, Priority: gate.PriorityBackground, PID: os.Getpid(),
+	}); err != nil || resp.Type != "wait" {
+		t.Fatalf("admit small: resp=%+v err=%v", resp, err)
+	}
+
+	ctrl, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial ctrl: %v", err)
+	}
+	defer ctrl.Close()
+
+	st, err := ctrl.Status()
+	if err != nil || len(st.Waiting) != 3 {
+		t.Fatalf("Status before cancel: st=%+v err=%v", st, err)
+	}
+	canceledID := st.Waiting[1].ID // 3
+	smallID := st.Waiting[2].ID    // 4
+
+	// Disconnect canceled waiter so it enters recent terminal history as canceled.
+	_ = canceled.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st, err = ctrl.Status()
+		if err == nil && len(st.Waiting) == 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if len(st.Waiting) != 2 {
+		t.Fatalf("expected 2 waiters after cancel, got %+v", st.Waiting)
+	}
+
+	// bump-then-force sequence: bump smallID immediately admits it (Holder.ID=12, Token=4).
+	bumpResp, err := ctrl.QueueBump(smallID, "", "")
+	if err != nil || !bumpResp.Granted || bumpResp.AlreadyRunning {
+		t.Fatalf("QueueBump(smallID=%d) = (%+v, %v), want immediate grant (not alreadyRunning)", smallID, bumpResp, err)
+	}
+	grantSmall := readUntilGrant(t, small, 2*time.Second)
+	if grantSmall.ID != 12 {
+		t.Fatalf("expected small Holder.ID=12 (diverged from Token=%d), got %+v", smallID, grantSmall)
+	}
+
+	// Immediately calling QueueForce(smallID) succeeds idempotently with AlreadyRunning=true!
+	forceResp, err := ctrl.QueueForce(smallID, "", "")
+	if err != nil || !forceResp.AlreadyRunning || !forceResp.Granted || forceResp.Forced || forceResp.ID != smallID {
+		t.Fatalf("QueueForce(smallID=%d) after bump = (%+v, %v), want AlreadyRunning=true Forced=false ID=%d", smallID, forceResp, err, smallID)
+	}
+	if !strings.Contains(forceResp.Message, "already running") || !strings.Contains(forceResp.Message, "small-job") {
+		t.Fatalf("unexpected alreadyRunning message: %q", forceResp.Message)
+	}
+
+	// Calling QueueBump(smallID) and QueueForce by label also succeed idempotently.
+	bumpAgain, err := ctrl.QueueBump(smallID, "", "")
+	if err != nil || !bumpAgain.AlreadyRunning || !bumpAgain.Granted || bumpAgain.ID != smallID {
+		t.Fatalf("QueueBump(smallID) while running = (%+v, %v)", bumpAgain, err)
+	}
+	forceByLabel, err := ctrl.QueueForce(0, "", "small-job")
+	if err != nil || !forceByLabel.AlreadyRunning || !forceByLabel.Granted || forceByLabel.ID != smallID {
+		t.Fatalf("QueueForce('small-job') while running = (%+v, %v)", forceByLabel, err)
+	}
+
+	// Holder.ID (12) and restored lease ID (10, Token=0) must NOT falsely match as waiter IDs.
+	if _, err := ctrl.QueueForce(12, "", ""); err == nil || !strings.Contains(err.Error(), "no queued job with id 12") {
+		t.Fatalf("QueueForce(holderID=12) err = %v, want no queued job", err)
+	}
+	if _, err := ctrl.QueueForce(10, "", ""); err == nil || !strings.Contains(err.Error(), "no queued job with id 10") {
+		t.Fatalf("QueueForce(restoredLeaseID=10) err = %v, want no queued job", err)
+	}
+
+	// Canceled waiter returns clear canceled error (not "no queued job").
+	if _, err := ctrl.QueueForce(canceledID, "", ""); err == nil || !strings.Contains(err.Error(), `job "temp-waiter"`) || !strings.Contains(err.Error(), "was canceled before starting") {
+		t.Fatalf("QueueForce(canceledID=%d) err = %v, want canceled message", canceledID, err)
+	}
+
+	// Complete small-job -> QueueForce(smallID) returns clear finished error.
+	if ack, err := small.Send(daemon.ClientMsg{
+		Type: "done", ID: grantSmall.ID, PeakMB: 400, WaitMs: 50, DurationMs: 300, ExitCode: 0, Outcome: "ok",
+	}); err != nil || ack.Type != "ok" {
+		t.Fatalf("done small: resp=%+v err=%v", ack, err)
+	}
+	if _, err := ctrl.QueueForce(smallID, "", ""); err == nil || !strings.Contains(err.Error(), `job "small-job"`) || !strings.Contains(err.Error(), "already finished (ok,") {
+		t.Fatalf("QueueForce(finished smallID=%d) err = %v, want already finished message", smallID, err)
+	}
+	if _, err := ctrl.QueueBump(0, "small-job", ""); err == nil || !strings.Contains(err.Error(), "already finished (ok,") {
+		t.Fatalf("QueueBump(finished label) err = %v, want already finished message", err)
+	}
+
+	// Unknown ID still returns standard no queued job error.
+	if _, err := ctrl.QueueForce(999, "", ""); err == nil || !strings.Contains(err.Error(), "no queued job with id 999") {
+		t.Fatalf("QueueForce(999) err = %v, want no queued job", err)
+	}
+}
+
+func TestQueueOverrideSameLabelActsOnQueuedJobBeforeRunningJob(t *testing.T) {
+	home := t.TempDir()
+	cfg := config.Config{
+		BudgetGB:        4.3,
+		MinFreePct:      25,
+		SettleSec:       0,
+		PollSec:         60,
+		Policy:          config.PolicyStatic,
+		MinSamples:      3,
+		P90SafetyMargin: 1.10,
+	}
+	_, cancel, doneCh := startTestServer(t, home, cfg, 30*time.Second, func() (platform.MemoryMetrics, error) {
+		return platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal}, nil
+	})
+	defer func() {
+		cancel()
+		<-doneCh
+	}()
+
+	// Job A ("build") is Running (4.0 GB).
+	runA, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial runA: %v", err)
+	}
+	defer runA.Close()
+	if resp, err := runA.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeExec, Label: "build", ExplicitGB: 4.0, Priority: gate.PriorityBackground, PID: os.Getpid(),
+	}); err != nil || resp.Type != "grant" {
+		t.Fatalf("admit runA: resp=%+v err=%v", resp, err)
+	}
+
+	// Job B ("build") is Waiting (4.0 GB).
+	waitB, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial waitB: %v", err)
+	}
+	defer waitB.Close()
+	if resp, err := waitB.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeExec, Label: "build", ExplicitGB: 4.0, Priority: gate.PriorityBackground, PID: os.Getpid(),
+	}); err != nil || resp.Type != "wait" {
+		t.Fatalf("admit waitB: resp=%+v err=%v", resp, err)
+	}
+
+	ctrl, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial ctrl: %v", err)
+	}
+	defer ctrl.Close()
+
+	// Bump "build" must act on queued Job B, NOT short-circuit on running Job A.
+	bumpResp, err := ctrl.QueueBump(0, "", "build")
+	if err != nil || bumpResp.AlreadyRunning || bumpResp.Position != 1 {
+		t.Fatalf("QueueBump('build') = (%+v, %v), want bumped queued Job B to #1", bumpResp, err)
+	}
+
+	// Force "build" must force-start queued Job B, NOT short-circuit on running Job A.
+	forceResp, err := ctrl.QueueForce(0, "", "build")
+	if err != nil || forceResp.AlreadyRunning || !forceResp.Forced || !forceResp.Granted {
+		t.Fatalf("QueueForce('build') = (%+v, %v), want force-started queued Job B", forceResp, err)
+	}
+	grantB := readUntilGrant(t, waitB, 2*time.Second)
+	if !grantB.Forced {
+		t.Fatalf("expected waitB to receive forced grant, got %+v", grantB)
+	}
+}
+
+func TestTerminalHistoryIsBoundedAndEvictsOldestEntries(t *testing.T) {
+	home := t.TempDir()
+	cfg := config.Config{
+		BudgetGB:        4.3,
+		MinFreePct:      25,
+		SettleSec:       0,
+		PollSec:         60,
+		Policy:          config.PolicyStatic,
+		MinSamples:      3,
+		P90SafetyMargin: 1.10,
+	}
+	_, cancel, doneCh := startTestServer(t, home, cfg, 30*time.Second, func() (platform.MemoryMetrics, error) {
+		return platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal}, nil
+	})
+	defer func() {
+		cancel()
+		<-doneCh
+	}()
+
+	// Complete 260 quick jobs (tokens 1..260) to exceed the 256-entry bounded history.
+	for i := 1; i <= 260; i++ {
+		c, err := daemon.Dial(home)
+		if err != nil {
+			t.Fatalf("Dial #%d: %v", i, err)
+		}
+		g, err := c.Send(daemon.ClientMsg{
+			Type: "admit", Mode: gate.ModeExec, Label: "quick-job", ExplicitGB: 0.5, Priority: gate.PriorityBackground, PID: os.Getpid(),
+		})
+		if err != nil || g.Type != "grant" {
+			_ = c.Close()
+			t.Fatalf("admit #%d: resp=%+v err=%v", i, g, err)
+		}
+		if ack, err := c.Send(daemon.ClientMsg{
+			Type: "done", ID: g.ID, PeakMB: 100, WaitMs: 0, DurationMs: 5, ExitCode: 0, Outcome: "ok",
+		}); err != nil || ack.Type != "ok" {
+			_ = c.Close()
+			t.Fatalf("done #%d: resp=%+v err=%v", i, ack, err)
+		}
+		_ = c.Close()
+	}
+
+	ctrl, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial ctrl: %v", err)
+	}
+	defer ctrl.Close()
+
+	// Token 1 was evicted (>256 jobs ago) -> falls back to standard "no queued job".
+	if _, err := ctrl.QueueForce(1, "", ""); err == nil || !strings.Contains(err.Error(), "no queued job with id 1") {
+		t.Fatalf("QueueForce(evicted token=1) err = %v, want no queued job", err)
+	}
+	// Token 260 is retained -> reports accurate "already finished".
+	if _, err := ctrl.QueueForce(260, "", ""); err == nil || !strings.Contains(err.Error(), "already finished (ok,") {
+		t.Fatalf("QueueForce(recent token=260) err = %v, want already finished", err)
+	}
+}
+
+func TestQueueOverridesIgnoreAcquireStackLeasesForRunningFinishedAndDirectTargets(t *testing.T) {
+	home := t.TempDir()
+	cfg := config.Config{
+		BudgetGB:        4.3,
+		MinFreePct:      25,
+		SettleSec:       0,
+		PollSec:         60,
+		Policy:          config.PolicyStatic,
+		MinSamples:      3,
+		P90SafetyMargin: 1.10,
+	}
+
+	// Pre-seed a restored ModeAcquire stack lease sharing the "verify-209:" prefix.
+	stStore, err := store.Open(home, 20, 30)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	now := time.Now().UTC()
+	if err := stStore.SaveLeases([]store.Lease{{
+		ID:        10,
+		Label:     "verify-209: restored-stack",
+		Detached:  true,
+		Since:     now,
+		ExpiresAt: now.Add(time.Hour),
+	}}); err != nil {
+		t.Fatalf("SaveLeases: %v", err)
+	}
+
+	_, cancel, doneCh := startTestServer(t, home, cfg, 30*time.Second, func() (platform.MemoryMetrics, error) {
+		return platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal}, nil
+	})
+	defer func() {
+		cancel()
+		<-doneCh
+	}()
+
+	// Token=1 -> active ModeAcquire stack lease sharing the "verify-209:" prefix.
+	lease1, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial lease1: %v", err)
+	}
+	defer lease1.Close()
+	if resp, err := lease1.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeAcquire, Class: config.ClassStack, Label: "verify-209: live-stack", TTLSec: 600, Detached: true,
+	}); err != nil || resp.Type != "grant" || !resp.NonBlocking {
+		t.Fatalf("admit lease1: resp=%+v err=%v", resp, err)
+	}
+	_ = lease1.Close()
+
+	// Token=2 -> standalone active ModeAcquire stack lease (no ModeExec job shares its prefix).
+	lease2, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial lease2: %v", err)
+	}
+	defer lease2.Close()
+	if resp, err := lease2.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeAcquire, Class: config.ClassStack, Label: "standalone-stack", TTLSec: 600, Detached: true,
+	}); err != nil || resp.Type != "grant" || !resp.NonBlocking {
+		t.Fatalf("admit lease2: resp=%+v err=%v", resp, err)
+	}
+	_ = lease2.Close()
+
+	// Token=3 -> running ModeExec job sharing the "verify-209:" prefix.
+	execJob, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial execJob: %v", err)
+	}
+	defer execJob.Close()
+	execGrant, err := execJob.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeExec, Label: "verify-209: integration", ExplicitGB: 2.0, Priority: gate.PriorityBackground, PID: os.Getpid(),
+	})
+	if err != nil || execGrant.Type != "grant" {
+		t.Fatalf("admit execJob: resp=%+v err=%v", execGrant, err)
+	}
+
+	ctrl, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial ctrl: %v", err)
+	}
+	defer ctrl.Close()
+
+	// 1. Shared prefix alongside active + restored ModeAcquire leases resolves cleanly to the running ModeExec job.
+	forceRunning, err := ctrl.QueueForce(0, "", "verify-209")
+	if err != nil || !forceRunning.AlreadyRunning || !forceRunning.Granted || forceRunning.ID != 3 || forceRunning.Label != "verify-209: integration" {
+		t.Fatalf("QueueForce(prefix 'verify-209') = (%+v, %v), want AlreadyRunning=true ID=3", forceRunning, err)
+	}
+	bumpRunning, err := ctrl.QueueBump(0, "verify-209", "")
+	if err != nil || !bumpRunning.AlreadyRunning || !bumpRunning.Granted || bumpRunning.ID != 3 || bumpRunning.Label != "verify-209: integration" {
+		t.Fatalf("QueueBump(prefix 'verify-209') = (%+v, %v), want AlreadyRunning=true ID=3", bumpRunning, err)
+	}
+
+	// 2. Targeting a ModeAcquire lease's token or label directly returns "no queued job ..." (never alreadyRunning).
+	if _, err := ctrl.QueueForce(1, "", ""); err == nil || !strings.Contains(err.Error(), "no queued job with id 1") {
+		t.Fatalf("QueueForce(lease token=1) err = %v, want no queued job with id 1", err)
+	}
+	if _, err := ctrl.QueueBump(0, "", "2"); err == nil || !strings.Contains(err.Error(), "no queued job with id 2") {
+		t.Fatalf("QueueBump(positional lease token='2') err = %v, want no queued job with id 2", err)
+	}
+	if _, err := ctrl.QueueForce(0, "verify-209: live-stack", ""); err == nil || !strings.Contains(err.Error(), `no queued job matching "verify-209: live-stack"`) {
+		t.Fatalf("QueueForce(active lease label) err = %v, want no queued job", err)
+	}
+	if _, err := ctrl.QueueBump(0, "", "verify-209: restored-stack"); err == nil || !strings.Contains(err.Error(), `no queued job matching "verify-209: restored-stack"`) {
+		t.Fatalf("QueueBump(restored lease label) err = %v, want no queued job", err)
+	}
+	if _, err := ctrl.QueueForce(0, "", "standalone-stack"); err == nil || !strings.Contains(err.Error(), `no queued job matching "standalone-stack"`) {
+		t.Fatalf("QueueForce(standalone lease label) err = %v, want no queued job", err)
+	}
+
+	// 3. Complete the ModeExec job while shared-prefix (and even exact-label) ModeAcquire stack leases remain open:
+	// force/bump must return "already finished (...)" error, NOT alreadyRunning.
+	if ack, err := execJob.Send(daemon.ClientMsg{
+		Type: "done", ID: execGrant.ID, PeakMB: 900, WaitMs: 0, DurationMs: 400, ExitCode: 0, Outcome: "ok",
+	}); err != nil || ack.Type != "ok" {
+		t.Fatalf("done execJob: resp=%+v err=%v", ack, err)
+	}
+	if _, err := ctrl.QueueForce(0, "", "verify-209"); err == nil || !strings.Contains(err.Error(), `job "verify-209: integration" [id:3] already finished (ok,`) {
+		t.Fatalf("QueueForce(prefix after exec finished) err = %v, want already finished", err)
+	}
+	if _, err := ctrl.QueueBump(0, "verify-209", ""); err == nil || !strings.Contains(err.Error(), `job "verify-209: integration" [id:3] already finished (ok,`) {
+		t.Fatalf("QueueBump(prefix after exec finished) err = %v, want already finished", err)
+	}
+
+	// Even an active ModeAcquire lease with the exact same label must not shadow the finished ModeExec job.
+	sameLabelLease, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial sameLabelLease: %v", err)
+	}
+	defer sameLabelLease.Close()
+	if resp, err := sameLabelLease.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeAcquire, Class: config.ClassStack, Label: "verify-209: integration", TTLSec: 600, Detached: true,
+	}); err != nil || resp.Type != "grant" {
+		t.Fatalf("admit sameLabelLease: resp=%+v err=%v", resp, err)
+	}
+	if _, err := ctrl.QueueForce(0, "", "verify-209: integration"); err == nil || !strings.Contains(err.Error(), `job "verify-209: integration" [id:3] already finished (ok,`) {
+		t.Fatalf("QueueForce(exact label with open acquire lease) err = %v, want already finished", err)
+	}
+
+	// 4. Releasing a ModeAcquire stack lease never records a terminal job history entry.
+	if relResp, err := ctrl.Send(daemon.ClientMsg{Type: "release", Label: "standalone-stack"}); err != nil || !relResp.Released {
+		t.Fatalf("release standalone-stack: resp=%+v err=%v", relResp, err)
+	}
+	if _, err := ctrl.QueueForce(2, "", ""); err == nil || !strings.Contains(err.Error(), "no queued job with id 2") {
+		t.Fatalf("QueueForce(released lease token=2) err = %v, want no queued job", err)
+	}
+	if _, err := ctrl.QueueForce(0, "", "standalone-stack"); err == nil || !strings.Contains(err.Error(), `no queued job matching "standalone-stack"`) {
+		t.Fatalf("QueueForce(released lease label) err = %v, want no queued job", err)
+	}
+}

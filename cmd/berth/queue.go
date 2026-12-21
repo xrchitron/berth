@@ -28,14 +28,15 @@ type queueOptions struct {
 }
 
 type queueActionJSON struct {
-	Action   string `json:"action"`
-	OK       bool   `json:"ok"`
-	ID       uint64 `json:"id,omitempty"`
-	Label    string `json:"label,omitempty"`
-	Position int    `json:"position,omitempty"`
-	Granted  bool   `json:"granted,omitempty"`
-	Forced   bool   `json:"forced,omitempty"`
-	Message  string `json:"message"`
+	Action         string `json:"action"`
+	OK             bool   `json:"ok"`
+	ID             uint64 `json:"id,omitempty"`
+	Label          string `json:"label,omitempty"`
+	Position       int    `json:"position,omitempty"`
+	Granted        bool   `json:"granted,omitempty"`
+	Forced         bool   `json:"forced,omitempty"`
+	AlreadyRunning bool   `json:"alreadyRunning,omitempty"`
+	Message        string `json:"message"`
 }
 
 func printQueueUsage() {
@@ -207,7 +208,9 @@ func cmdQueue(args []string) int {
 
 	msg := strings.TrimSpace(resp.Message)
 	if msg == "" {
-		if opts.action == queueActionBump {
+		if resp.AlreadyRunning {
+			msg = fmt.Sprintf("job %q is already running", resp.Label)
+		} else if opts.action == queueActionBump {
 			if resp.Granted {
 				msg = fmt.Sprintf("bumped %q and admitted immediately", resp.Label)
 			} else {
@@ -222,14 +225,15 @@ func cmdQueue(args []string) int {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(queueActionJSON{
-			Action:   string(opts.action),
-			OK:       true,
-			ID:       resp.ID,
-			Label:    resp.Label,
-			Position: resp.Position,
-			Granted:  resp.Granted,
-			Forced:   resp.Forced,
-			Message:  msg,
+			Action:         string(opts.action),
+			OK:             true,
+			ID:             resp.ID,
+			Label:          resp.Label,
+			Position:       resp.Position,
+			Granted:        resp.Granted,
+			Forced:         resp.Forced,
+			AlreadyRunning: resp.AlreadyRunning,
+			Message:        msg,
 		})
 		return runner.ExitOK
 	}

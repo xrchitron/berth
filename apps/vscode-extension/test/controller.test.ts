@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { describe, it } from 'node:test'
-import { buildExecEnv, createDefaultCliDeps, findBerthBinary } from '../src/cli'
+import { buildExecEnv, createDefaultCliDeps, findBerthBinary, type ExecResult } from '../src/cli'
 import { BerthController, type QuickPickItemLike, type VsCodeHostAdapter } from '../src/controller'
 import { EXTENSION_VERSION } from '../src/install'
 import type { BerthConfig, HostToWebviewMessage, StatusBarSnapshot } from '../src/types'
@@ -316,6 +316,103 @@ describe('BerthController with mock VS Code host', () => {
       const forceRes = await controller.forceWaiterInteractive()
       assert.ok(forceRes?.ok)
       assert.ok(calls.some((c) => c[0] === 'queue' && c[1] === 'force' && c[2] === '--id' && c[3] === '31' && c[4] === '--json'))
+    } finally {
+      controller.dispose()
+    }
+  })
+
+  it('handles idempotent alreadyRunning responses cleanly for force and bump and refreshes QuickPick', async () => {
+    const calls: string[][] = []
+    let statusPolls = 0
+    const host = createMockHost()
+    const controller = new BerthController(host.adapter, {
+      env: { PATH: '/usr/local/bin' },
+      platform: 'darwin',
+      arch: 'arm64',
+      homedir: () => '/Users/dev',
+      now: () => 1_700_000_000_000,
+      isExecutable: (p) => p === '/usr/local/bin/berth',
+      installBinary: async () => {
+        throw new Error('not expected')
+      },
+      disablePolling: true,
+      exec: async (_bin, args): Promise<ExecResult> => {
+        calls.push([...args])
+        if (args[0] === 'version') {
+          return { exitCode: 0, stdout: JSON.stringify({ version: EXTENSION_VERSION }), stderr: '' }
+        }
+        if (args[0] === 'status') {
+          statusPolls++
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              daemonVersion: EXTENSION_VERSION,
+              mode: 'daemon',
+              policy: 'learned',
+              budgetMB: 4403,
+              heldMB: 3584,
+              remainingMB: 819,
+              minFreePct: 25,
+              settleSec: 30,
+              memory: { freePct: 45, pressure: 'normal', totalBytes: 17179869184, freeSource: 'memory_pressure', pressureSource: 'sysctl' },
+              running: [{ id: 10, label: 'api: build', estimateMB: 3584, since: '2026-12-21T06:00:00Z', elapsedSec: 12 }],
+              leases: [],
+              waiting: [
+                { id: 56, position: 1, label: 'api: build', priority: 'background', estimateMB: 2048, queuedAt: '2026-12-21T06:00:00Z', reason: 'budget: full' }
+              ]
+            }),
+            stderr: ''
+          }
+        }
+        if (args[0] === 'stats') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              policy: 'learned',
+              minSamples: 3,
+              p90SafetyMargin: 1.1,
+              learned: [],
+              telemetry: { totalRuns: 0, learnedRuns: 0, staticRuns: 0, coveragePct: 0, avgErrorMB: 0, totalWaitMs: 0, criticalExcursions: 0, recent: [] },
+              shadow: { totalRuns: 0, coveragePct: 0, wouldWaitCount: 0, recent: [] }
+            }),
+            stderr: ''
+          }
+        }
+        if (args[0] === 'doctor') {
+          return { exitCode: 0, stdout: JSON.stringify({ ok: true, version: EXTENSION_VERSION, os: 'darwin', arch: 'arm64', berthHome: '/tmp/fake-berth', checks: [] }), stderr: '' }
+        }
+        if (args[0] === 'queue' && args[1] === 'force') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ ok: true, action: 'force', id: 56, label: 'api: build', granted: true, alreadyRunning: true, message: '' }),
+            stderr: ''
+          }
+        }
+        if (args[0] === 'queue' && args[1] === 'bump') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ ok: true, action: 'bump', id: 56, label: 'api: build', granted: true, alreadyRunning: true, message: 'job "api: build" [id:56] is already running (started 2s ago)' }),
+            stderr: ''
+          }
+        }
+        return { exitCode: 0, stdout: '{}', stderr: '' }
+      }
+    })
+
+    try {
+      await controller.refresh(true)
+      const pollsBeforePick = statusPolls
+      host.confirmAnswer = true
+      const forceRes = await controller.forceWaiterInteractive()
+      assert.ok(statusPolls > pollsBeforePick, 'pickQueuedWaiter should refresh status before opening QuickPick')
+      assert.equal(forceRes?.ok, true)
+      assert.match(forceRes?.message ?? '', /already running/i)
+      assert.doesNotMatch(forceRes?.message ?? '', /Force-started/i)
+
+      const bumpRes = await controller.bumpWaiter(56)
+      assert.equal(bumpRes.ok, true)
+      assert.match(bumpRes.message, /already running/i)
+      assert.equal(host.errors.length, 0)
     } finally {
       controller.dispose()
     }

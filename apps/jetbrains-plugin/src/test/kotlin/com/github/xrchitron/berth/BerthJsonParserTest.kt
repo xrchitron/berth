@@ -142,7 +142,18 @@ class BerthJsonParserTest {
         val (forceResp, forceRes) = client.runQueueForce("/usr/local/bin/berth", 19L)
         assertEquals(0, forceRes.exitCode)
         assertEquals(true, forceResp?.forced)
+        assertEquals(false, forceResp?.alreadyRunning)
         assertEquals(listOf("queue", "force", "--id", "19", "--json"), recorded[1])
+
+        val alreadyRaw = """{"action":"force","ok":true,"id":56,"label":"api: build","granted":true,"alreadyRunning":true,"message":"job \"api: build\" [id:56] is already running (started 3s ago)"}"""
+        val alreadyParsed = BerthJsonParser.parseQueueActionResponse(alreadyRaw)
+        assertNotNull(alreadyParsed)
+        assertEquals(true, alreadyParsed!!.ok)
+        assertEquals(56L, alreadyParsed.id)
+        assertEquals(true, alreadyParsed.granted)
+        assertEquals(false, alreadyParsed.forced)
+        assertEquals(true, alreadyParsed.alreadyRunning)
+        assertTrue(alreadyParsed.message.contains("already running"))
     }
 
     @Test
