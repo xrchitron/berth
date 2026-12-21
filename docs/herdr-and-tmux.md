@@ -37,8 +37,10 @@ The dashboard is responsive down to `72×20` for floating popups and narrow spli
 | --- | --- |
 | `1`–`4` | Jump directly to a tab |
 | `Tab` / `Shift-Tab`, `h` / `l`, `←` / `→` | Cycle tabs |
-| `j` / `k`, `↑` / `↓` | Move selection (Stack Leases / Learned P90) |
+| `j` / `k`, `↑` / `↓` | Move selection (Stack Leases + Waiting Queue / Learned P90) |
 | `x` | Release the selected stack lease (prompts `[y/N]`) |
+| `b` | Bump the selected waiting job to `#1` (keeps normal admission gates) |
+| `f` | Force-start the selected waiting job immediately (prompts `[y/N]` with held/budget & pressure) |
 | `X` | Reset learned P90 samples on tab 2 (prompts `[y/N]`) |
 | `i` / `u` | Install or remove agent hooks on tab 4 (prompts `[y/N]`) |
 | `r` / `Space` | Refresh immediately |

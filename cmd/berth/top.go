@@ -188,6 +188,44 @@ func (b *cliTUIBackend) ReleaseLease(label string, shadow bool) (string, error) 
 	return msg, nil
 }
 
+func (b *cliTUIBackend) BumpWaiter(id uint64) (string, error) {
+	if b.noDaemon {
+		return "", fmt.Errorf("queue overrides require the berth daemon (unavailable under --no-daemon)")
+	}
+	client, err := daemon.Dial(b.cfg.HomeDir)
+	if err != nil {
+		return "", fmt.Errorf("no running berth daemon found")
+	}
+	defer client.Close()
+	resp, err := client.QueueBump(id, "", "")
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(resp.Message) != "" {
+		return resp.Message, nil
+	}
+	return fmt.Sprintf("Bumped queued job [id:%d]", id), nil
+}
+
+func (b *cliTUIBackend) ForceWaiter(id uint64) (string, error) {
+	if b.noDaemon {
+		return "", fmt.Errorf("queue overrides require the berth daemon (unavailable under --no-daemon)")
+	}
+	client, err := daemon.Dial(b.cfg.HomeDir)
+	if err != nil {
+		return "", fmt.Errorf("no running berth daemon found")
+	}
+	defer client.Close()
+	resp, err := client.QueueForce(id, "", "")
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(resp.Message) != "" {
+		return resp.Message, nil
+	}
+	return fmt.Sprintf("Force-started queued job [id:%d]", id), nil
+}
+
 func (b *cliTUIBackend) ResetSamples() (string, error) {
 	if b.noDaemon {
 		st, err := store.Open(b.cfg.HomeDir, b.cfg.SampleKeep, b.cfg.SampleDecayDays)

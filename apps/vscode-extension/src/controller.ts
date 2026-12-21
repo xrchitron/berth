@@ -6,6 +6,7 @@ import {
   fetchDoctor,
   findBerthBinary,
   inspectBinary,
+  parseJsonSafe,
   parseSetupJson,
   parseStatsJson,
   parseStatusJson,
@@ -21,6 +22,7 @@ import {
 } from './install'
 import {
   deriveStatusBar,
+  formatGB,
   type ActionResult,
   type BerthConfig,
   type BerthViewState,
@@ -43,6 +45,7 @@ export interface QuickPickItemLike {
   description?: string
   detail?: string
   shadow?: boolean
+  waiterId?: number
 }
 
 export interface VsCodeHostAdapter {
@@ -56,6 +59,7 @@ export interface VsCodeHostAdapter {
   showError(message: string): void
   confirmModal(message: string, confirmLabel: string): Promise<boolean>
   pickLease(items: readonly QuickPickItemLike[]): Promise<QuickPickItemLike | undefined>
+  pickWaiter?(items: readonly QuickPickItemLike[], title: string, placeHolder: string): Promise<QuickPickItemLike | undefined>
 }
 
 export interface ControllerDeps extends CliRuntimeDeps {
@@ -337,6 +341,12 @@ export class BerthController {
       case 'releaseLease':
         await this.releaseLease(message.label, Boolean(message.shadow))
         return
+      case 'bumpWaiter':
+        await this.bumpWaiter(message.id)
+        return
+      case 'forceWaiter':
+        await this.forceWaiterWithConfirm(message.id)
+        return
       case 'resetStats':
         await this.resetStatsWithConfirm()
         return
@@ -502,6 +512,108 @@ export class BerthController {
     const picked = await this.host.pickLease(items)
     if (!picked) return null
     return this.releaseLease(picked.label, Boolean(picked.shadow))
+  }
+
+  public async bumpWaiterInteractive(): Promise<ActionResult | null> {
+    const picked = await this.pickQueuedWaiter(
+      'Bump Berth Queued Job to Front',
+      'Select a waiting job to promote to #1 (respects admission gates)'
+    )
+    if (!picked?.waiterId) return null
+    return this.bumpWaiter(picked.waiterId)
+  }
+
+  public async forceWaiterInteractive(): Promise<ActionResult | null> {
+    const picked = await this.pickQueuedWaiter(
+      'Force-Start Berth Queued Job',
+      'Select a waiting job to force-start immediately (bypasses admission gates)'
+    )
+    if (!picked?.waiterId) return null
+    return this.forceWaiterWithConfirm(picked.waiterId)
+  }
+
+  private async pickQueuedWaiter(title: string, placeHolder: string): Promise<QuickPickItemLike | undefined> {
+    const current = this.state.status ? this.state : await this.refresh(false)
+    const waiters = (current.status?.waiting ?? []).filter(
+      (w): w is typeof w & { id: number } => typeof w.id === 'number' && Number.isInteger(w.id) && w.id > 0
+    )
+    if (waiters.length === 0) {
+      this.host.showInfo('No queued Berth jobs available.')
+      return undefined
+    }
+    const items: QuickPickItemLike[] = waiters.map((w) => ({
+      label: `#${w.position} ${w.label}`,
+      description: `${formatGB(w.estimateMB)} GB · ${w.priority}${w.promoted ? ' · promoted' : ''}`,
+      detail: w.reason,
+      waiterId: w.id
+    }))
+    if (this.host.pickWaiter) {
+      return this.host.pickWaiter(items, title, placeHolder)
+    }
+    return this.host.pickLease(items)
+  }
+
+  public async bumpWaiter(id: number): Promise<ActionResult> {
+    if (!Number.isInteger(id) || id <= 0) {
+      return { ok: false, message: 'Valid queued job id is required.', state: this.state }
+    }
+    return this.runQueueOverride('bump', id)
+  }
+
+  public async forceWaiterWithConfirm(id: number): Promise<ActionResult | null> {
+    if (!Number.isInteger(id) || id <= 0) {
+      return { ok: false, message: 'Valid queued job id is required.', state: this.state }
+    }
+    const st = this.state.status
+    const waiter = st?.waiting.find((w) => w.id === id)
+    const jobDesc = waiter ? `"${waiter.label}" (${formatGB(waiter.estimateMB)} GB)` : `queued job [id:${id}]`
+    const budgetDesc = st
+      ? `Current budget: ${formatGB(st.heldMB)} / ${formatGB(st.budgetMB)} GB held, host memory pressure: ${st.memory.pressure} (${Math.round(st.memory.freePct)}% free).`
+      : 'This bypasses budget, settle, memory pressure, and CPU gates.'
+    const confirmed = await this.host.confirmModal(
+      `Force-start ${jobDesc} immediately? ${budgetDesc} Runtime --max-memory and critical-pressure protections remain active.`,
+      'Force Run'
+    )
+    if (!confirmed) return null
+    return this.runQueueOverride('force', id)
+  }
+
+  private async runQueueOverride(action: 'bump' | 'force', id: number): Promise<ActionResult> {
+    return this.runBusyAction(`${action}:${id}`, async () => {
+      const { env } = buildExecEnv(this.deps, this.config.berthHome)
+      const binaryPath =
+        this.state.binary.path ?? findBerthBinary(this.deps, this.config.binaryPath, this.config.berthHome)
+      if (!binaryPath) {
+        return { ok: false, message: 'berth binary not found.', state: this.state }
+      }
+      try {
+        const res = await this.deps.exec(binaryPath, ['queue', action, '--id', String(id), '--json'], {
+          timeoutMs: ACTION_TIMEOUT_MS,
+          env
+        })
+        const nextState = await this.refresh(false)
+        if (res.exitCode !== 0) {
+          return {
+            ok: false,
+            message: res.stderr.trim() || `Failed to ${action} queued job [id:${id}].`,
+            state: nextState
+          }
+        }
+        const parsed = parseJsonSafe<{ message?: string }>(res.stdout)
+        const fallback = action === 'bump' ? `Bumped queued job [id:${id}].` : `Force-started queued job [id:${id}].`
+        return {
+          ok: true,
+          message: parsed?.message?.trim() || fallback,
+          state: nextState
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          message: errorMessage(err),
+          state: await this.refresh(false)
+        }
+      }
+    })
   }
 
   public async releaseLease(label: string, shadow = false): Promise<ActionResult> {

@@ -75,6 +75,9 @@ func sampleSnapshot() Snapshot {
 			},
 			Waiting: []gate.WaiterSnapshot{
 				{
+					ID:         21,
+					Mode:       gate.ModeExec,
+					PID:        9010,
 					Position:   1,
 					Label:      "webpack prod build",
 					Priority:   gate.PriorityInteractive,
@@ -83,6 +86,9 @@ func sampleSnapshot() Snapshot {
 					Reason:     "memory budget (2.1/4.3 GB held)",
 				},
 				{
+					ID:         22,
+					Mode:       gate.ModeExec,
+					PID:        9011,
 					Position:   2,
 					Label:      "background lint sweep",
 					Priority:   gate.PriorityBackground,
@@ -171,6 +177,8 @@ func sampleSnapshot() Snapshot {
 type stubBackend struct {
 	snap       Snapshot
 	fetchCount int
+	bumpedIDs  []uint64
+	forcedIDs  []uint64
 }
 
 func (s *stubBackend) Fetch(_ context.Context) Snapshot {
@@ -180,6 +188,16 @@ func (s *stubBackend) Fetch(_ context.Context) Snapshot {
 
 func (s *stubBackend) ReleaseLease(label string, _ bool) (string, error) {
 	return "Released " + label, nil
+}
+
+func (s *stubBackend) BumpWaiter(id uint64) (string, error) {
+	s.bumpedIDs = append(s.bumpedIDs, id)
+	return "Bumped waiter", nil
+}
+
+func (s *stubBackend) ForceWaiter(id uint64) (string, error) {
+	s.forcedIDs = append(s.forcedIDs, id)
+	return "Force-started waiter", nil
 }
 
 func (s *stubBackend) ResetSamples() (string, error) {
@@ -419,5 +437,65 @@ func TestNonFileStdoutRendersSingleSnapshotWithoutEnteringRawMode(t *testing.T) 
 	}
 	if strings.Contains(out.String(), "\x1b[?1049h") {
 		t.Fatalf("non-file stdout must not enter alternate screen")
+	}
+}
+
+func TestS7QueueNavigationBumpAndForceConfirmFlow(t *testing.T) {
+	m := NewModel(100, 28, true)
+	snap := sampleSnapshot()
+	snap.Status.Memory.Pressure = platform.PressureWarn
+	snap.Status.Running[0].Forced = true
+	snap.Status.Waiting[0].Promoted = true
+	m.SetSnapshot(snap)
+
+	// 2 leases (rows 0, 1) + 2 waiters (rows 2, 3). Move down to waiter #2 (row 3).
+	m.HandleKey(Key{Kind: KeyRune, Rune: 'j'}) // lease 1
+	m.HandleKey(Key{Kind: KeyRune, Rune: 'j'}) // waiter 0 (id 21)
+	m.HandleKey(Key{Kind: KeyRune, Rune: 'j'}) // waiter 1 (id 22)
+	if m.selectedLeaseIndex() != -1 || m.selectedWaiterIndex() != 1 {
+		t.Fatalf("expected waiter index 1, got lease=%d waiter=%d", m.selectedLeaseIndex(), m.selectedWaiterIndex())
+	}
+
+	frame := m.RenderFrame()
+	for _, want := range []string{"[forced]", "promoted", "▸ #2 [id:22 background] background lint sweep", "b bump · f force"} {
+		if !strings.Contains(frame, want) {
+			t.Errorf("rendered frame missing %q:\n%s", want, frame)
+		}
+	}
+
+	// Pressing 'b' immediately emits ActionBumpWaiter with WaiterID=22.
+	cmd := m.HandleKey(Key{Kind: KeyRune, Rune: 'b'})
+	if cmd.Action == nil || cmd.Action.Kind != ActionBumpWaiter || cmd.Action.WaiterID != 22 {
+		t.Fatalf("expected immediate ActionBumpWaiter(22), got %+v", cmd)
+	}
+
+	// Pressing 'f' opens inline [y/N] confirmation showing label, weight, held/budget, and pressure.
+	cmd = m.HandleKey(Key{Kind: KeyRune, Rune: 'f'})
+	if cmd.Action != nil || m.Confirm == nil || m.Confirm.Kind != ActionForceWaiter || m.Confirm.WaiterID != 22 {
+		t.Fatalf("expected ActionForceWaiter confirm prompt, got cmd=%+v confirm=%+v", cmd, m.Confirm)
+	}
+	for _, want := range []string{`Force-start "background lint sweep"`, "1.0 GB", "held 2.1/4.3 GB", "pressure warn", "[y/N]"} {
+		if !strings.Contains(m.Confirm.Message, want) {
+			t.Errorf("force confirm message %q missing %q", m.Confirm.Message, want)
+		}
+	}
+
+	// Cancel with 'n', then re-open and confirm with 'y'.
+	m.HandleKey(Key{Kind: KeyRune, Rune: 'n'})
+	if m.Confirm != nil {
+		t.Fatalf("expected confirm cleared after 'n'")
+	}
+	m.HandleKey(Key{Kind: KeyRune, Rune: 'f'})
+	cmd = m.HandleKey(Key{Kind: KeyRune, Rune: 'y'})
+	if cmd.Action == nil || cmd.Action.Kind != ActionForceWaiter || cmd.Action.WaiterID != 22 {
+		t.Fatalf("expected ActionForceWaiter(22) after 'y', got %+v", cmd)
+	}
+
+	// Verify executeAction wires BumpWaiter and ForceWaiter to Backend.
+	backend := &stubBackend{snap: snap}
+	executeAction(context.Background(), backend, m, &ConfirmPrompt{Kind: ActionBumpWaiter, WaiterID: 22})
+	executeAction(context.Background(), backend, m, &ConfirmPrompt{Kind: ActionForceWaiter, WaiterID: 22})
+	if len(backend.bumpedIDs) != 1 || backend.bumpedIDs[0] != 22 || len(backend.forcedIDs) != 1 || backend.forcedIDs[0] != 22 {
+		t.Fatalf("unexpected backend calls: bumped=%v forced=%v", backend.bumpedIDs, backend.forcedIDs)
 	}
 }

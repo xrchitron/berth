@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"strings"
 	"syscall"
 	"time"
 
@@ -229,6 +230,35 @@ func (c *Client) Stats(reset bool, window time.Duration) (*StatsResponse, error)
 		return nil, fmt.Errorf("empty stats response")
 	}
 	return resp.Stats, nil
+}
+
+// QueueBump promotes a queued job to the front of the queue (respecting normal admission gates).
+func (c *Client) QueueBump(id uint64, label, target string) (ServerMsg, error) {
+	return c.sendQueueOverride("queue_bump", id, label, target)
+}
+
+// QueueForce immediately force-starts a queued job, bypassing all admission gates.
+func (c *Client) QueueForce(id uint64, label, target string) (ServerMsg, error) {
+	return c.sendQueueOverride("queue_force", id, label, target)
+}
+
+func (c *Client) sendQueueOverride(msgType string, id uint64, label, target string) (ServerMsg, error) {
+	resp, err := c.Send(ClientMsg{
+		Type:   msgType,
+		ID:     id,
+		Label:  label,
+		Target: target,
+	})
+	if err != nil {
+		return ServerMsg{}, err
+	}
+	if resp.Type == "error" {
+		if strings.Contains(resp.Message, "unknown message type") {
+			return ServerMsg{}, fmt.Errorf("running berth daemon (%s) does not support queue overrides yet; wait for active jobs to drain so it can restart with the newer binary", resp.Version)
+		}
+		return ServerMsg{}, fmt.Errorf("%s", resp.Message)
+	}
+	return resp, nil
 }
 
 // Close closes the underlying Unix socket connection.

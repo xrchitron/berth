@@ -178,6 +178,10 @@ func executeAction(_ context.Context, backend Backend, model *Model, act *Confir
 	switch act.Kind {
 	case ActionReleaseLease:
 		msg, err = backend.ReleaseLease(act.Target, act.Shadow)
+	case ActionBumpWaiter:
+		msg, err = backend.BumpWaiter(act.WaiterID)
+	case ActionForceWaiter:
+		msg, err = backend.ForceWaiter(act.WaiterID)
 	case ActionResetSamples:
 		msg, err = backend.ResetSamples()
 	case ActionSetupInstall:

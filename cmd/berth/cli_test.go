@@ -323,3 +323,102 @@ func TestCLIStatusShortTmuxAndTopOnceInIsolatedHome(t *testing.T) {
 		}
 	}
 }
+
+func TestParseQueueArgsValidatesSubcommandsAliasesAndSelectors(t *testing.T) {
+	if opts, code := parseQueueArgs([]string{"bump", "42", "--json"}); code != 0 || opts.action != queueActionBump || opts.target != "42" || !opts.asJSON {
+		t.Fatalf("parseQueueArgs(bump 42 --json) = (%+v, %d)", opts, code)
+	}
+	if opts, code := parseQueueArgs([]string{"promote", "--id", "7"}); code != 0 || opts.action != queueActionBump || opts.id != 7 {
+		t.Fatalf("parseQueueArgs(promote --id 7) = (%+v, %d)", opts, code)
+	}
+	if opts, code := parseQueueArgs([]string{"force", "--label=api: unit"}); code != 0 || opts.action != queueActionForce || opts.label != "api: unit" {
+		t.Fatalf("parseQueueArgs(force --label=...) = (%+v, %d)", opts, code)
+	}
+	if opts, code := parseQueueArgs([]string{"run", "api: build", "--no-daemon"}); code != 0 || opts.action != queueActionForce || opts.target != "api: build" || !opts.noDaemon {
+		t.Fatalf("parseQueueArgs(run ...) = (%+v, %d)", opts, code)
+	}
+
+	invalid := [][]string{
+		{},
+		{"cancel", "1"},
+		{"bump"},
+		{"bump", "--id", "0"},
+		{"bump", "--id", "abc"},
+		{"bump", "--id", "1", "--label", "foo"},
+		{"force", "--id", "1", "foo"},
+		{"force", "a", "b"},
+		{"force", "--unknown", "1"},
+	}
+	for _, args := range invalid {
+		if _, code := parseQueueArgs(args); code != runner.ExitUsage {
+			t.Errorf("parseQueueArgs(%v) code=%d, want %d", args, code, runner.ExitUsage)
+		}
+	}
+}
+
+// Scenario S6 (AC-5): --no-daemon / BERTH_NO_DAEMON=1 or absent daemon fails fast with exit 1
+// and never auto-starts a daemon.
+func TestS6QueueCommandsFailFastWithoutDaemonAndUnderNoDaemon(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("BERTH_HOME", home)
+
+	// No running daemon -> exit 1 and socket must NOT be created.
+	if code := runCLI([]string{"queue", "bump", "1"}); code != runner.ExitError {
+		t.Fatalf("queue bump with no daemon exited %d, want %d", code, runner.ExitError)
+	}
+	if code := runCLI([]string{"queue", "force", "1"}); code != runner.ExitError {
+		t.Fatalf("queue force with no daemon exited %d, want %d", code, runner.ExitError)
+	}
+	if _, err := os.Stat(daemon.SocketPath(home)); !os.IsNotExist(err) {
+		t.Fatalf("expected no daemon socket to be auto-started, stat err=%v", err)
+	}
+
+	// Explicit --no-daemon flag -> exit 1.
+	if code := runCLI([]string{"queue", "bump", "1", "--no-daemon"}); code != runner.ExitError {
+		t.Fatalf("queue bump --no-daemon exited %d, want %d", code, runner.ExitError)
+	}
+
+	// BERTH_NO_DAEMON=1 -> exit 1.
+	t.Setenv("BERTH_NO_DAEMON", "1")
+	if code := runCLI([]string{"queue", "force", "1"}); code != runner.ExitError {
+		t.Fatalf("queue force with BERTH_NO_DAEMON=1 exited %d, want %d", code, runner.ExitError)
+	}
+}
+
+func TestPrintHumanStatusDisplaysIDPromotedAndForcedMarkers(t *testing.T) {
+	st := &daemon.StatusResponse{
+		Mode:        "daemon",
+		Policy:      "learned",
+		BudgetMB:    4403,
+		HeldMB:      6656,
+		RemainingMB: 0,
+		MinFreePct:  25,
+		Memory:      platform.MemoryMetrics{FreePct: 30, Pressure: platform.PressureWarn},
+		Swap:        "none",
+		Leases: []daemon.LeaseView{
+			{ID: 2, Label: "dev-stack", WeightMB: 1536, Detached: true, Forced: true, HeldSec: 12, ExpiresInSec: 3600},
+		},
+		Running: []daemon.HolderView{
+			{ID: 3, Label: "api: int", EstimateMB: 2560, EstimateSource: "class", PID: 1234, ElapsedSec: 5, Forced: true},
+		},
+		Waiting: []gate.WaiterSnapshot{
+			{ID: 9, Position: 1, Label: "acme-api: integration", Priority: gate.PriorityBackground, Promoted: true, EstimateMB: 2048, Reason: "budget: full"},
+			{ID: 7, Position: 2, Label: "acme-web: build", Priority: gate.PriorityBackground, Promoted: false, EstimateMB: 4096, Reason: "queued behind #1"},
+		},
+	}
+
+	_, out := captureStdout(t, func() int {
+		printHumanStatus(st, true)
+		return 0
+	})
+	for _, want := range []string{
+		`acquire, detached, forced`,
+		`class, forced, exec pid 1234`,
+		`#1 [id:9, promoted] "acme-api: integration"`,
+		`#2 [id:7] "acme-web: build"`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("human status missing %q in:\n%s", want, out)
+		}
+	}
+}

@@ -147,4 +147,48 @@ describe('webview HTML rendering and security', () => {
     assert.ok(setupBody.includes('data-action="openTui"'))
     assert.ok(setupBody.includes('proc_pid_rusage'))
   })
+
+  it('renders Waiting Queue Bump and Force Run buttons, promoted/forced badges, and hides buttons when waiter id is absent', () => {
+    const state = sampleState()
+    state.status!.running[0].forced = true
+    state.status!.leases[0].forced = true
+    state.status!.waiting = [
+      {
+        id: 11,
+        position: 1,
+        label: 'promoted-job',
+        priority: 'background',
+        promoted: true,
+        estimateMB: 2048,
+        queuedAt: '2026-01-01T00:00:00Z',
+        reason: 'budget full'
+      },
+      {
+        id: 12,
+        position: 2,
+        label: 'second-job',
+        priority: 'background',
+        promoted: false,
+        estimateMB: 1024,
+        queuedAt: '2026-01-01T00:00:05Z',
+        reason: 'queued behind #1'
+      },
+      {
+        position: 3,
+        label: 'legacy-job',
+        priority: 'background',
+        estimateMB: 1024,
+        queuedAt: '2026-01-01T00:00:09Z',
+        reason: 'legacy daemon'
+      }
+    ]
+
+    const html = renderPanelBody(state, 'queue', { column: 'samples', direction: 'desc' }, null, null)
+    assert.ok(html.includes('>forced</span>'))
+    assert.ok(html.includes('>promoted</span>'))
+    assert.ok(html.includes('data-action="bumpWaiter" data-id="11" disabled'))
+    assert.ok(html.includes('data-action="bumpWaiter" data-id="12">Bump</button>'))
+    assert.ok(html.includes('data-action="forceWaiter" data-id="12">Force Run</button>'))
+    assert.ok(!html.includes('data-id="undefined"'))
+  })
 })

@@ -7,7 +7,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xrchitron/berth/internal/config"
 	"github.com/xrchitron/berth/internal/daemon"
+	"github.com/xrchitron/berth/internal/gate"
 	"github.com/xrchitron/berth/internal/setup"
 )
 
@@ -28,17 +30,20 @@ type ActionKind int
 const (
 	ActionNone ActionKind = iota
 	ActionReleaseLease
+	ActionBumpWaiter
+	ActionForceWaiter
 	ActionResetSamples
 	ActionSetupInstall
 	ActionSetupRemove
 )
 
-// ConfirmPrompt represents an inline [y/N] confirmation bar in the footer.
+// ConfirmPrompt represents an inline [y/N] confirmation bar in the footer (or immediate action request).
 type ConfirmPrompt struct {
-	Kind    ActionKind
-	Target  string
-	Shadow  bool
-	Message string
+	Kind     ActionKind
+	Target   string
+	WaiterID uint64
+	Shadow   bool
+	Message  string
 }
 
 // Command describes a side effect requested by Model.HandleKey.
@@ -62,23 +67,27 @@ type Snapshot struct {
 type Backend interface {
 	Fetch(ctx context.Context) Snapshot
 	ReleaseLease(label string, shadow bool) (string, error)
+	BumpWaiter(id uint64) (string, error)
+	ForceWaiter(id uint64) (string, error)
 	ResetSamples() (string, error)
 	RunSetup(remove bool) (string, error)
 }
 
 // Model holds pure UI state so rendering and key handling are deterministic and testable.
 type Model struct {
-	Tab            Tab
-	Width          int
-	Height         int
-	NoColor        bool
-	Snapshot       Snapshot
-	SelectedLease  int
-	SelectedWeight int
-	ShowHelp       bool
-	Confirm        *ConfirmPrompt
-	Flash          string
-	FlashError     bool
+	Tab              Tab
+	Width            int
+	Height           int
+	NoColor          bool
+	Snapshot         Snapshot
+	SelectedQueueRow int
+	SelectedLease    int
+	SelectedWaiter   int
+	SelectedWeight   int
+	ShowHelp         bool
+	Confirm          *ConfirmPrompt
+	Flash            string
+	FlashError       bool
 }
 
 // NewModel creates a dashboard model with sane viewport defaults.
@@ -159,14 +168,55 @@ func (m *Model) leases() []daemon.LeaseView {
 	return m.Snapshot.Status.Leases
 }
 
+func (m *Model) waiters() []gate.WaiterSnapshot {
+	if m.Snapshot.Status == nil {
+		return nil
+	}
+	return m.Snapshot.Status.Waiting
+}
+
+// selectedLeaseIndex returns the active lease index when TabQueue selection is on Stack Leases, else -1.
+func (m *Model) selectedLeaseIndex() int {
+	leases := m.leases()
+	if len(leases) == 0 || m.SelectedQueueRow < 0 || m.SelectedQueueRow >= len(leases) {
+		return -1
+	}
+	return m.SelectedQueueRow
+}
+
+// selectedWaiterIndex returns the active waiter index when TabQueue selection is on Waiting Queue, else -1.
+func (m *Model) selectedWaiterIndex() int {
+	leases := m.leases()
+	waiters := m.waiters()
+	idx := m.SelectedQueueRow - len(leases)
+	if len(waiters) == 0 || idx < 0 || idx >= len(waiters) {
+		return -1
+	}
+	return idx
+}
+
 func (m *Model) clampSelections() {
 	leases := m.leases()
-	if len(leases) == 0 {
+	waiters := m.waiters()
+	totalQueueRows := len(leases) + len(waiters)
+	if totalQueueRows == 0 {
+		m.SelectedQueueRow = 0
 		m.SelectedLease = 0
-	} else if m.SelectedLease >= len(leases) {
-		m.SelectedLease = len(leases) - 1
-	} else if m.SelectedLease < 0 {
-		m.SelectedLease = 0
+		m.SelectedWaiter = -1
+	} else {
+		if m.SelectedQueueRow >= totalQueueRows {
+			m.SelectedQueueRow = totalQueueRows - 1
+		}
+		if m.SelectedQueueRow < 0 {
+			m.SelectedQueueRow = 0
+		}
+		if m.SelectedQueueRow < len(leases) {
+			m.SelectedLease = m.SelectedQueueRow
+			m.SelectedWaiter = -1
+		} else {
+			m.SelectedLease = -1
+			m.SelectedWaiter = m.SelectedQueueRow - len(leases)
+		}
 	}
 
 	weights := m.SortedLearned()
@@ -248,18 +298,78 @@ func (m *Model) HandleKey(k Key) Command {
 			m.ShowHelp = !m.ShowHelp
 		case 'x':
 			if m.Tab == TabQueue {
-				leases := m.leases()
-				if len(leases) == 0 {
-					m.SetFlash("No active stack leases to release", false)
+				m.clampSelections()
+				leaseIdx := m.selectedLeaseIndex()
+				if leaseIdx < 0 {
+					if len(m.leases()) == 0 {
+						m.SetFlash("No active stack leases to release", false)
+					} else {
+						m.SetFlash("Select a stack lease to release (use b/f for waiting jobs)", false)
+					}
 					return Command{}
 				}
-				m.clampSelections()
-				lease := leases[m.SelectedLease]
+				lease := m.leases()[leaseIdx]
 				m.Confirm = &ConfirmPrompt{
 					Kind:    ActionReleaseLease,
 					Target:  lease.Label,
 					Shadow:  lease.Shadow,
 					Message: fmt.Sprintf("Release stack lease %q? [y/N]", lease.Label),
+				}
+			}
+		case 'b':
+			if m.Tab == TabQueue {
+				m.clampSelections()
+				waitIdx := m.selectedWaiterIndex()
+				if waitIdx < 0 {
+					if len(m.waiters()) == 0 {
+						m.SetFlash("No waiting jobs to bump", false)
+					} else {
+						m.SetFlash("Select a waiting job (j/k) to bump", false)
+					}
+					return Command{}
+				}
+				wt := m.waiters()[waitIdx]
+				if wt.ID == 0 {
+					m.SetFlash("Waiter ID unavailable (daemon does not support queue overrides)", true)
+					return Command{}
+				}
+				return Command{
+					Action: &ConfirmPrompt{
+						Kind:     ActionBumpWaiter,
+						WaiterID: wt.ID,
+						Target:   wt.Label,
+					},
+				}
+			}
+		case 'f':
+			if m.Tab == TabQueue {
+				m.clampSelections()
+				waitIdx := m.selectedWaiterIndex()
+				if waitIdx < 0 {
+					if len(m.waiters()) == 0 {
+						m.SetFlash("No waiting jobs to force-start", false)
+					} else {
+						m.SetFlash("Select a waiting job (j/k) to force-start", false)
+					}
+					return Command{}
+				}
+				wt := m.waiters()[waitIdx]
+				if wt.ID == 0 {
+					m.SetFlash("Waiter ID unavailable (daemon does not support queue overrides)", true)
+					return Command{}
+				}
+				heldStr, budgetStr, pressureStr := "0.0", "0.0", "unknown"
+				if st := m.Snapshot.Status; st != nil {
+					heldStr = config.FormatGB(st.HeldMB)
+					budgetStr = config.FormatGB(st.BudgetMB)
+					pressureStr = string(st.Memory.Pressure)
+				}
+				m.Confirm = &ConfirmPrompt{
+					Kind:     ActionForceWaiter,
+					WaiterID: wt.ID,
+					Target:   wt.Label,
+					Message: fmt.Sprintf("Force-start %q (%s GB; held %s/%s GB, pressure %s)? [y/N]",
+						wt.Label, config.FormatGB(wt.EstimateMB), heldStr, budgetStr, pressureStr),
 				}
 			}
 		case 'X':
@@ -291,12 +401,14 @@ func (m *Model) HandleKey(k Key) Command {
 func (m *Model) moveSelection(delta int) {
 	switch m.Tab {
 	case TabQueue:
-		n := len(m.leases())
+		n := len(m.leases()) + len(m.waiters())
 		if n == 0 {
-			m.SelectedLease = 0
+			m.SelectedQueueRow = 0
+			m.clampSelections()
 			return
 		}
-		m.SelectedLease = (m.SelectedLease + delta + n) % n
+		m.SelectedQueueRow = (m.SelectedQueueRow + delta + n) % n
+		m.clampSelections()
 	case TabLearned:
 		n := len(m.SortedLearned())
 		if n == 0 {

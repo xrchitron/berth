@@ -68,6 +68,10 @@ class BerthToolWindowPanel(private val project: Project) : JBPanel<BerthToolWind
 
     private val waitingModel = readOnlyTableModel("#", "Label", "Priority", "Est", "Reason")
     private val waitingTable = JBTable(waitingModel)
+    private val bumpWaiterButton = JButton("Bump")
+    private val forceWaiterButton = JButton("Force Run")
+    private var currentWaiters: List<WaiterSnapshot> = emptyList()
+    private var currentStatus: StatusResponse? = null
 
     // Tab 2: Learned P90
     private val learnedSummaryLabel = JBLabel("Measured from process-tree physical peaks.")
@@ -179,7 +183,14 @@ class BerthToolWindowPanel(private val project: Project) : JBPanel<BerthToolWind
         content.add(Box.createVerticalStrut(10))
 
         configureTable(waitingTable)
-        content.add(sectionTitle("Waiting Queue"))
+        waitingTable.selectionModel.selectionMode = ListSelectionModel.SINGLE_SELECTION
+        val waitingHeader = JPanel(BorderLayout())
+        waitingHeader.add(sectionTitle("Waiting Queue"), BorderLayout.WEST)
+        val waitingActions = JPanel(FlowLayout(FlowLayout.RIGHT, 4, 0))
+        waitingActions.add(bumpWaiterButton)
+        waitingActions.add(forceWaiterButton)
+        waitingHeader.add(waitingActions, BorderLayout.EAST)
+        content.add(waitingHeader)
         content.add(JBScrollPane(waitingTable).apply { preferredSize = JBUI.size(360, 95) })
 
         val wrapper = JPanel(BorderLayout())
@@ -289,6 +300,54 @@ class BerthToolWindowPanel(private val project: Project) : JBPanel<BerthToolWind
             }
         }
 
+        waitingTable.selectionModel.addListSelectionListener {
+            updateWaitingActionButtons()
+        }
+
+        bumpWaiterButton.addActionListener {
+            val waiter = selectedWaiter()
+            if (waiter == null) {
+                Messages.showInfoMessage(project, "Select a waiting job to bump to #1.", "Berth")
+                return@addActionListener
+            }
+            if (waiter.id <= 0L) {
+                Messages.showWarningDialog(project, "The running berth daemon does not support queue overrides.", "Berth")
+                return@addActionListener
+            }
+            service.bumpWaiterAsync(project, waiter.id)
+        }
+
+        forceWaiterButton.addActionListener {
+            val waiter = selectedWaiter()
+            if (waiter == null) {
+                Messages.showInfoMessage(project, "Select a waiting job to force-start.", "Berth")
+                return@addActionListener
+            }
+            if (waiter.id <= 0L) {
+                Messages.showWarningDialog(project, "The running berth daemon does not support queue overrides.", "Berth")
+                return@addActionListener
+            }
+            val st = currentStatus
+            val budgetInfo = if (st != null) {
+                "Current budget: ${formatGB(st.heldMB)} / ${formatGB(st.budgetMB)} GB held, " +
+                    "memory pressure: ${st.memory.pressure} (${st.memory.freePct}% free)."
+            } else {
+                "This bypasses budget, settle, memory pressure, and CPU gates."
+            }
+            val answer = Messages.showYesNoDialog(
+                project,
+                "Force-start \"${waiter.label}\" (${formatGB(waiter.estimateMB)} GB) immediately?\n" +
+                    "$budgetInfo\nRuntime --max-memory and critical-pressure protections remain active.",
+                "Force-Start Berth Queued Job",
+                "Force Run",
+                "Cancel",
+                Messages.getWarningIcon()
+            )
+            if (answer == Messages.YES) {
+                service.forceWaiterAsync(project, waiter.id)
+            }
+        }
+
         resetStatsButton.addActionListener {
             val answer = Messages.showYesNoDialog(
                 project,
@@ -331,6 +390,7 @@ class BerthToolWindowPanel(private val project: Project) : JBPanel<BerthToolWind
 
     private fun renderState(state: BerthViewState) {
         val st = state.status
+        currentStatus = st
         val bin = state.binary
 
         // Header badge
@@ -426,11 +486,11 @@ class BerthToolWindowPanel(private val project: Project) : JBPanel<BerthToolWind
             } else {
                 "est ${formatGB(job.estimateMB)} GB (${sourceBadgeLabel(job.estimateSource)})"
             }
-            val src = if (job.inheritedFrom.isNotBlank()) {
-                "${job.source.ifBlank { "cli" }} (inherited: ${job.inheritedFrom})"
-            } else {
-                job.source.ifBlank { "cli" }
-            }
+            val baseSrc = job.source.ifBlank { "cli" }
+            val tags = ArrayList<String>()
+            if (job.forced) tags.add("forced")
+            if (job.inheritedFrom.isNotBlank()) tags.add("inherited: ${job.inheritedFrom}")
+            val src = if (tags.isNotEmpty()) "$baseSrc (${tags.joinToString(", ")})" else baseSrc
             runningModel.addRow(arrayOf(job.label, mem, src, formatDurationShort(job.elapsedSec)))
         }
 
@@ -438,7 +498,8 @@ class BerthToolWindowPanel(private val project: Project) : JBPanel<BerthToolWind
         currentLeases = st?.leases.orEmpty()
         leasesModel.rowCount = 0
         for (lease in currentLeases) {
-            val kind = if (lease.shadow) "shadow" else "active"
+            val baseKind = if (lease.shadow) "shadow" else "active"
+            val kind = if (lease.forced) "$baseKind, forced" else baseKind
             leasesModel.addRow(
                 arrayOf(
                     lease.label,
@@ -451,18 +512,28 @@ class BerthToolWindowPanel(private val project: Project) : JBPanel<BerthToolWind
         releaseLeaseButton.isEnabled = currentLeases.isNotEmpty()
 
         // Waiting queue
+        val prevSelectedWaiterId = selectedWaiter()?.id ?: 0L
+        currentWaiters = st?.waiting.orEmpty()
         waitingModel.rowCount = 0
-        for (w in st?.waiting.orEmpty()) {
+        for (w in currentWaiters) {
+            val prio = if (w.promoted) "${w.priority}, promoted" else w.priority
             waitingModel.addRow(
                 arrayOf(
                     "#${w.position}",
                     w.label,
-                    w.priority,
+                    prio,
                     "${formatGB(w.estimateMB)} GB",
                     w.reason
                 )
             )
         }
+        if (prevSelectedWaiterId > 0L) {
+            val idx = currentWaiters.indexOfFirst { it.id == prevSelectedWaiterId }
+            if (idx >= 0) {
+                waitingTable.setRowSelectionInterval(idx, idx)
+            }
+        }
+        updateWaitingActionButtons()
 
         // Learned P90
         val stats = state.stats
@@ -591,6 +662,22 @@ class BerthToolWindowPanel(private val project: Project) : JBPanel<BerthToolWind
                 )
             }
         }
+    }
+
+    private fun selectedWaiter(): WaiterSnapshot? {
+        val row = waitingTable.selectedRow
+        if (row < 0 || row >= currentWaiters.size) return null
+        return currentWaiters[row]
+    }
+
+    private fun updateWaitingActionButtons() {
+        val hasSupportedWaiters = currentWaiters.any { it.id > 0L }
+        bumpWaiterButton.isVisible = hasSupportedWaiters
+        forceWaiterButton.isVisible = hasSupportedWaiters
+        val sel = selectedWaiter()
+        val hasId = sel != null && sel.id > 0L
+        bumpWaiterButton.isEnabled = hasId && !(sel!!.position == 1 && sel.promoted)
+        forceWaiterButton.isEnabled = hasId
     }
 
     private fun sectionTitle(text: String): JBLabel = JBLabel(text).apply {

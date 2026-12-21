@@ -126,6 +126,7 @@ function renderQueueTab(state: BerthViewState, vm: PanelViewModel, busy: string 
               <div class="item-sub muted small">${escapeHtml(mem)}</div>
               <div class="item-meta">
                 ${renderBadge(job.source, 'accent')}
+                ${job.forced ? renderBadge('forced', 'warning') : ''}
                 ${job.inheritedFrom ? renderBadge(`inherited: ${job.inheritedFrom}`, 'success') : ''}
                 <span class="muted xs">started ${escapeHtml(started)}${job.etaLabel ? ` · ${escapeHtml(job.etaLabel)}` : ''}</span>
               </div>
@@ -151,6 +152,7 @@ function renderQueueTab(state: BerthViewState, vm: PanelViewModel, busy: string 
               <div class="item-meta between">
                 <span class="inline-group">
                   ${lease.shadow ? renderBadge('shadow', 'neutral') : renderBadge('active', 'success')}
+                  ${lease.forced ? renderBadge('forced', 'warning') : ''}
                   <span class="muted xs">held ${escapeHtml(lease.heldLabel)}</span>
                 </span>
                 <button class="btn btn-secondary btn-xs" data-action="releaseLease" data-label="${escapeHtml(lease.label)}" data-shadow="${lease.shadow ? 'true' : 'false'}"${disabled}>Release</button>
@@ -171,13 +173,25 @@ function renderQueueTab(state: BerthViewState, vm: PanelViewModel, busy: string 
       : `<ul class="item-list">${vm.waiting
           .map((w) => {
             const queued = formatRelativeTime(w.queuedAtMs, vm.nowMs)
+            const bumpDisabled = busy !== null || !w.canBump ? ' disabled' : ''
+            const actions =
+              w.id !== null
+                ? `<span class="inline-group">
+                    <button class="btn btn-secondary btn-xs" data-action="bumpWaiter" data-id="${escapeHtml(String(w.id))}"${bumpDisabled}>Bump</button>
+                    <button class="btn btn-danger btn-xs" data-action="forceWaiter" data-id="${escapeHtml(String(w.id))}"${disabled}>Force Run</button>
+                  </span>`
+                : ''
             return `<li class="list-item">
               <div class="item-title">#${escapeHtml(String(w.position))} ${escapeHtml(w.label)}</div>
               <div class="item-sub muted small">${escapeHtml(w.reason)}</div>
-              <div class="item-meta">
-                ${renderBadge(w.priority, w.priorityTone)}
-                ${renderBadge(`${w.estimateGB} GB`, 'neutral')}
-                <span class="muted xs">queued ${escapeHtml(queued)}${w.etaLabel ? ` · ETA ${escapeHtml(w.etaLabel)}` : ''}</span>
+              <div class="item-meta between">
+                <span class="inline-group">
+                  ${renderBadge(w.priority, w.priorityTone)}
+                  ${w.promoted ? renderBadge('promoted', 'accent') : ''}
+                  ${renderBadge(`${w.estimateGB} GB`, 'neutral')}
+                  <span class="muted xs">queued ${escapeHtml(queued)}${w.etaLabel ? ` · ETA ${escapeHtml(w.etaLabel)}` : ''}</span>
+                </span>
+                ${actions}
               </div>
             </li>`
           })
@@ -842,6 +856,14 @@ export function buildWebviewDocument(nonce: string, initialBodyHtml: string): st
             const label = target.getAttribute('data-label') || '';
             const shadow = target.getAttribute('data-shadow') === 'true';
             vscode.postMessage({ type: 'releaseLease', label, shadow });
+            break;
+          }
+          case 'bumpWaiter':
+          case 'forceWaiter': {
+            const id = Number(target.getAttribute('data-id'));
+            if (Number.isInteger(id) && id > 0) {
+              vscode.postMessage({ type: action, id });
+            }
             break;
           }
           case 'refresh':

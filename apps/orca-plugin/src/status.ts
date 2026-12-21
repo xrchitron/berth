@@ -30,6 +30,7 @@ export interface HolderView {
   elapsedSec: number
   avgDurationMs?: number
   inheritedFrom?: string
+  forced?: boolean
 }
 
 export interface LeaseView {
@@ -43,12 +44,17 @@ export interface LeaseView {
   heldSec: number
   expiresInSec: number
   shadow?: boolean
+  forced?: boolean
 }
 
 export interface WaiterSnapshot {
+  id?: number
+  mode?: 'exec' | 'acquire'
+  pid?: number
   position: number
   label: string
   priority: JobPriority
+  promoted?: boolean
   source?: string
   estimateMB: number
   estimateSource?: string
@@ -120,6 +126,7 @@ export interface TelemetryEntry {
   exitCode: number
   outcome: string
   inherited?: boolean
+  forced?: boolean
   pressureAtStart?: string
   pressureAtEnd?: string
 }

@@ -1,0 +1,403 @@
+package daemon_test
+
+import (
+	"bufio"
+	"encoding/json"
+	"net"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/xrchitron/berth/internal/config"
+	"github.com/xrchitron/berth/internal/daemon"
+	"github.com/xrchitron/berth/internal/gate"
+	"github.com/xrchitron/berth/internal/platform"
+	"github.com/xrchitron/berth/internal/store"
+)
+
+// Scenario S2 (AC-2): Given 2.0/4.3 GB held, #1 big (4.0 GB) blocked on budget, and #2 small (0.5 GB)
+// blocked behind #1, queue_bump on small immediately promotes and admits small in the same operation.
+func TestS2QueueBumpUnblocksHoLAndAdmitsImmediately(t *testing.T) {
+	home := t.TempDir()
+	cfg := config.Config{
+		BudgetGB:        4.3,
+		MinFreePct:      25,
+		SettleSec:       0,
+		PollSec:         60,
+		Policy:          config.PolicyStatic,
+		MinSamples:      3,
+		P90SafetyMargin: 1.10,
+	}
+	_, cancel, doneCh := startTestServer(t, home, cfg, 30*time.Second, func() (platform.MemoryMetrics, error) {
+		return platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal}, nil
+	})
+	defer func() {
+		cancel()
+		<-doneCh
+	}()
+
+	holder, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial holder: %v", err)
+	}
+	defer holder.Close()
+	if resp, err := holder.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeExec, Label: "running-2g", ExplicitGB: 2.0, Priority: gate.PriorityBackground, PID: os.Getpid(),
+	}); err != nil || resp.Type != "grant" {
+		t.Fatalf("admit holder: resp=%+v err=%v", resp, err)
+	}
+
+	big, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial big: %v", err)
+	}
+	defer big.Close()
+	if resp, err := big.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeExec, Label: "big-4g", ExplicitGB: 4.0, Priority: gate.PriorityBackground, PID: os.Getpid(),
+	}); err != nil || resp.Type != "wait" || resp.Position != 1 {
+		t.Fatalf("admit big: resp=%+v err=%v", resp, err)
+	}
+
+	small, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial small: %v", err)
+	}
+	defer small.Close()
+	if resp, err := small.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeExec, Label: "small-0.5g", ExplicitGB: 0.5, Priority: gate.PriorityBackground, PID: os.Getpid(),
+	}); err != nil || resp.Type != "wait" || resp.Position != 2 {
+		t.Fatalf("admit small: resp=%+v err=%v", resp, err)
+	}
+
+	ctrl, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial ctrl: %v", err)
+	}
+	defer ctrl.Close()
+
+	st, err := ctrl.Status()
+	if err != nil || len(st.Waiting) != 2 {
+		t.Fatalf("Status before bump: st=%+v err=%v", st, err)
+	}
+	smallID := st.Waiting[1].ID
+	if smallID == 0 || st.Waiting[1].Mode != gate.ModeExec || st.Waiting[1].PID != os.Getpid() {
+		t.Fatalf("unexpected waiter snapshot fields: %+v", st.Waiting[1])
+	}
+
+	bumpResp, err := ctrl.QueueBump(smallID, "", "")
+	if err != nil {
+		t.Fatalf("QueueBump: %v", err)
+	}
+	if !bumpResp.Granted || bumpResp.Position != 0 {
+		t.Fatalf("expected immediate grant on HoL unblock, got %+v", bumpResp)
+	}
+
+	// small client should receive async grant immediately.
+	grantMsg, err := small.ReadWithTimeout(2 * time.Second)
+	if err != nil || grantMsg.Type != "grant" || grantMsg.Forced {
+		t.Fatalf("small expected non-forced grant, got resp=%+v err=%v", grantMsg, err)
+	}
+
+	stAfter, err := ctrl.Status()
+	if err != nil {
+		t.Fatalf("Status after bump: %v", err)
+	}
+	if len(stAfter.Running) != 2 || len(stAfter.Waiting) != 1 || stAfter.Waiting[0].Label != "big-4g" {
+		t.Fatalf("unexpected status after bump: running=%d waiting=%+v", len(stAfter.Running), stAfter.Waiting)
+	}
+}
+
+// Scenario S3 & S5 (AC-3, AC-5): QueueForce bypasses all gates for both exec and acquire,
+// accounts oversubscribed HeldMB (clamping RemainingMB=0), sets Forced=true on HolderView/LeaseView
+// and TelemetryEntry, and rejects ambiguous/stale targets cleanly.
+func TestS3AndS5QueueForceOversubscriptionTelemetryAndAmbiguity(t *testing.T) {
+	home := t.TempDir()
+	cfg := config.Config{
+		BudgetGB:        4.3,
+		MinFreePct:      25,
+		SettleSec:       30,
+		MaxCPUPct:       90,
+		PollSec:         60,
+		Policy:          config.PolicyStatic,
+		MinSamples:      3,
+		P90SafetyMargin: 1.10,
+	}
+
+	var mu sync.Mutex
+	curMetrics := platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal, CPUPct: 20, CPUSupported: true}
+	_, cancel, doneCh := startTestServer(t, home, cfg, 30*time.Second, func() (platform.MemoryMetrics, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return curMetrics, nil
+	})
+	defer func() {
+		cancel()
+		<-doneCh
+	}()
+
+	// Admit initial 4.0 GB holder under healthy conditions.
+	h1, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial h1: %v", err)
+	}
+	defer h1.Close()
+	if resp, err := h1.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeExec, Label: "initial-4g", ExplicitGB: 4.0, Priority: gate.PriorityBackground, PID: os.Getpid(),
+	}); err != nil || resp.Type != "grant" {
+		t.Fatalf("admit h1: resp=%+v err=%v", resp, err)
+	}
+
+	// Transition host to stressed: warn pressure, 18% free, 95% CPU, still inside 30s settle.
+	mu.Lock()
+	curMetrics = platform.MemoryMetrics{FreePct: 18, Pressure: platform.PressureWarn, CPUPct: 95, CPUSupported: true}
+	mu.Unlock()
+
+	w1, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial w1: %v", err)
+	}
+	defer w1.Close()
+	if resp, err := w1.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeExec, Label: "api: unit", Key: "dir:/repo\napi-unit", ExplicitGB: 2.0, Priority: gate.PriorityBackground, PID: os.Getpid(),
+	}); err != nil || resp.Type != "wait" {
+		t.Fatalf("admit w1: resp=%+v err=%v", resp, err)
+	}
+
+	w2, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial w2: %v", err)
+	}
+	defer w2.Close()
+	if resp, err := w2.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeExec, Label: "api: integration", Key: "dir:/repo\napi-int", NormalizedCmd: "npm run int", ExplicitGB: 2.5, Priority: gate.PriorityBackground, PID: os.Getpid(),
+	}); err != nil || resp.Type != "wait" {
+		t.Fatalf("admit w2: resp=%+v err=%v", resp, err)
+	}
+
+	wLease, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial wLease: %v", err)
+	}
+	defer wLease.Close()
+	if resp, err := wLease.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeAcquire, Label: "dev-stack", ExplicitGB: 1.5, TTLSec: 600, Detached: true,
+	}); err != nil || resp.Type != "wait" {
+		t.Fatalf("admit wLease: resp=%+v err=%v", resp, err)
+	}
+
+	ctrl, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial ctrl: %v", err)
+	}
+	defer ctrl.Close()
+
+	// S5: Ambiguous label "api" fails and lists both candidate IDs.
+	if _, err := ctrl.QueueForce(0, "", "api"); err == nil || !strings.Contains(err.Error(), "ambiguous") || !strings.Contains(err.Error(), "api: unit") || !strings.Contains(err.Error(), "api: integration") {
+		t.Fatalf("expected ambiguous error for 'api', got: %v", err)
+	}
+
+	// S5: Unknown ID fails cleanly without affecting waiters.
+	if _, err := ctrl.QueueForce(999, "", ""); err == nil || !strings.Contains(err.Error(), "no queued job with id 999") {
+		t.Fatalf("expected not-found error for id 999, got: %v", err)
+	}
+
+	// S3: Force #2 ("api: integration") by unique prefix.
+	forceResp, err := ctrl.QueueForce(0, "", "api: int")
+	if err != nil || !forceResp.Granted || !forceResp.Forced {
+		t.Fatalf("QueueForce('api: int') = (%+v, %v)", forceResp, err)
+	}
+
+	grant2 := readUntilGrant(t, w2, 2*time.Second)
+	if !grant2.Forced {
+		t.Fatalf("w2 expected forced grant, got resp=%+v", grant2)
+	}
+
+	// Force acquire lease too.
+	if lResp, err := ctrl.QueueForce(0, "dev-stack", ""); err != nil || !lResp.Granted || !lResp.Forced {
+		t.Fatalf("QueueForce(acquire) = (%+v, %v)", lResp, err)
+	}
+	grantLease := readUntilGrant(t, wLease, 2*time.Second)
+	if !grantLease.Forced {
+		t.Fatalf("wLease expected forced grant, got resp=%+v", grantLease)
+	}
+
+	// Verify oversubscribed status: 4.0 + 2.5 + 1.5 = 8.0 GB held > 4.3 GB budget; RemainingMB == 0.
+	st, err := ctrl.Status()
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if st.HeldMB != 4096+2560+1536 || st.RemainingMB != 0 {
+		t.Fatalf("HeldMB=%d RemainingMB=%d, want 8192 and 0", st.HeldMB, st.RemainingMB)
+	}
+	foundForcedRun := false
+	for _, r := range st.Running {
+		if r.Label == "api: integration" {
+			foundForcedRun = r.Forced && r.Priority == gate.PriorityBackground
+		}
+	}
+	if !foundForcedRun {
+		t.Fatalf("expected forced background running holder, got %+v", st.Running)
+	}
+	if len(st.Leases) != 1 || !st.Leases[0].Forced {
+		t.Fatalf("expected forced acquire lease, got %+v", st.Leases)
+	}
+	if len(st.Waiting) != 1 || !strings.Contains(st.Waiting[0].Reason, "8.0 of 4.3 GB held") {
+		t.Fatalf("expected remaining waiter to see 8.0 of 4.3 GB held, got %+v", st.Waiting)
+	}
+
+	// Complete forced exec job and confirm PeakMB sample + TelemetryEntry.Forced=true are persisted.
+	if ack, err := w2.Send(daemon.ClientMsg{
+		Type: "done", ID: grant2.ID, PeakMB: 1900, WaitMs: 250, DurationMs: 1200, ExitCode: 0, Outcome: "ok",
+	}); err != nil || ack.Type != "ok" {
+		t.Fatalf("done w2: resp=%+v err=%v", ack, err)
+	}
+
+	stStore, err := store.Open(home, 20, 30)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	recs := stStore.Records()
+	if rec, ok := recs["dir:/repo\napi-int"]; !ok || len(rec.Samples) != 1 || rec.Samples[0].PeakMB != 1900 {
+		t.Fatalf("expected learned sample PeakMB=1900 for forced job, got %+v", recs)
+	}
+	tel, err := stStore.ReadTelemetry()
+	if err != nil || len(tel) != 1 || !tel[0].Forced || tel[0].PeakMB != 1900 {
+		t.Fatalf("expected TelemetryEntry.Forced=true, got tel=%+v err=%v", tel, err)
+	}
+}
+
+// Scenario S4 (AC-4): CriticalStopEnabled still stops a force-started background exec job
+// when host stays in PressureCritical + FreePct < 10% for >= 5s.
+func TestS4ForcedBackgroundJobStillSubjectToCriticalStop(t *testing.T) {
+	home := t.TempDir()
+	cfg := config.Config{
+		BudgetGB:            4.3,
+		MinFreePct:          25,
+		SettleSec:           0,
+		PollSec:             60,
+		Policy:              config.PolicyStatic,
+		CriticalStopEnabled: true,
+	}
+
+	var mu sync.Mutex
+	curMetrics := platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal}
+	_, cancel, doneCh := startTestServer(t, home, cfg, 30*time.Second, func() (platform.MemoryMetrics, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return curMetrics, nil
+	})
+	defer func() {
+		cancel()
+		<-doneCh
+	}()
+
+	normalJob, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial normalJob: %v", err)
+	}
+	defer normalJob.Close()
+	if resp, err := normalJob.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeExec, Label: "normal-bg", ExplicitGB: 3.0, Priority: gate.PriorityBackground, PID: os.Getpid(),
+	}); err != nil || resp.Type != "grant" {
+		t.Fatalf("admit normalJob: %+v %v", resp, err)
+	}
+
+	forcedJob, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial forcedJob: %v", err)
+	}
+	defer forcedJob.Close()
+	if resp, err := forcedJob.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeExec, Label: "forced-bg", ExplicitGB: 4.0, Priority: gate.PriorityBackground, PID: os.Getpid(),
+	}); err != nil || resp.Type != "wait" {
+		t.Fatalf("admit forcedJob: %+v %v", resp, err)
+	}
+
+	ctrl, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial ctrl: %v", err)
+	}
+	defer ctrl.Close()
+	if _, err := ctrl.QueueForce(0, "forced-bg", ""); err != nil {
+		t.Fatalf("QueueForce: %v", err)
+	}
+	grant, err := forcedJob.ReadWithTimeout(2 * time.Second)
+	if err != nil || grant.Type != "grant" || !grant.Forced {
+		t.Fatalf("forcedJob grant: %+v %v", grant, err)
+	}
+
+	// Trigger sustained critical pressure (<10% free) for >5s.
+	mu.Lock()
+	curMetrics = platform.MemoryMetrics{FreePct: 5, Pressure: platform.PressureCritical}
+	mu.Unlock()
+
+	stopMsg, err := forcedJob.ReadWithTimeout(7 * time.Second)
+	if err != nil || stopMsg.Type != "stop" || stopMsg.Reason != "machine-critical-pressure" {
+		t.Fatalf("expected critical stop for largest forced background job, got resp=%+v err=%v", stopMsg, err)
+	}
+}
+
+// Old daemon compatibility: when a busy older daemon returns "unknown message type",
+// Client.QueueBump/QueueForce wraps it in a friendly upgrade hint.
+func readUntilGrant(t *testing.T, c *daemon.Client, timeout time.Duration) daemon.ServerMsg {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			break
+		}
+		msg, err := c.ReadWithTimeout(rem)
+		if err != nil {
+			t.Fatalf("readUntilGrant: %v", err)
+		}
+		if msg.Type == "grant" {
+			return msg
+		}
+		if msg.Type != "wait" {
+			t.Fatalf("readUntilGrant: unexpected message %+v", msg)
+		}
+	}
+	t.Fatalf("readUntilGrant: timed out waiting for grant")
+	return daemon.ServerMsg{}
+}
+
+func TestOldDaemonUnknownMessageTypeReturnsFriendlyHint(t *testing.T) {
+	home := t.TempDir()
+	sock := daemon.SocketPath(home)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen fake old daemon: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		sc := bufio.NewScanner(conn)
+		if sc.Scan() {
+			resp, _ := json.Marshal(daemon.ServerMsg{
+				Type:    "error",
+				Version: "0.1.0",
+				Message: `unknown message type "queue_bump"`,
+			})
+			_, _ = conn.Write(append(resp, '\n'))
+		}
+	}()
+
+	c, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial fake old daemon: %v", err)
+	}
+	defer c.Close()
+
+	_, err = c.QueueBump(1, "", "")
+	if err == nil || !strings.Contains(err.Error(), "does not support queue overrides") {
+		t.Fatalf("expected friendly old-daemon hint, got: %v", err)
+	}
+}

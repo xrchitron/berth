@@ -77,9 +77,13 @@ export function makeBusyQueueState(): BerthViewState {
     ],
     waiting: [
       {
+        id: 17,
+        mode: 'exec' as const,
+        pid: 49201,
         position: 1,
         label: 'acme-web: production build (pnpm build)',
         priority: 'interactive' as const,
+        promoted: false,
         source: 'agy',
         estimateMB: 3277,
         estimateSource: 'learned-p90',
@@ -88,9 +92,13 @@ export function makeBusyQueueState(): BerthViewState {
         etaSec: 36
       },
       {
+        id: 18,
+        mode: 'exec' as const,
+        pid: 49218,
         position: 2,
         label: 'acme-api: integration suite',
         priority: 'background' as const,
+        promoted: false,
         source: 'claude',
         estimateMB: 2048,
         estimateSource: 'class',

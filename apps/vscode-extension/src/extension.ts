@@ -133,6 +133,22 @@ export function activate(context: vscode.ExtensionContext): void {
         }
       )
       return picked
+    },
+    async pickWaiter(
+      items: readonly QuickPickItemLike[],
+      title: string,
+      placeHolder: string
+    ): Promise<QuickPickItemLike | undefined> {
+      const picked = await vscode.window.showQuickPick(
+        items.map((item) => ({
+          label: item.label,
+          description: item.description,
+          detail: item.detail,
+          waiterId: item.waiterId
+        })),
+        { title, placeHolder }
+      )
+      return picked
     }
   }
 
@@ -150,6 +166,8 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('berth.openTui', () => controller.openTui()),
     vscode.commands.registerCommand('berth.refresh', () => controller.refresh(true)),
     vscode.commands.registerCommand('berth.releaseLease', () => controller.releaseLeaseInteractive()),
+    vscode.commands.registerCommand('berth.bumpWaiter', () => controller.bumpWaiterInteractive()),
+    vscode.commands.registerCommand('berth.forceWaiter', () => controller.forceWaiterInteractive()),
     vscode.commands.registerCommand('berth.installBinary', () => controller.installBinary()),
     vscode.commands.registerCommand('berth.setupHooks', () => controller.setupHooks()),
     vscode.commands.registerCommand('berth.removeHooks', () => controller.removeHooks()),

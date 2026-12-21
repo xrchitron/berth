@@ -1,0 +1,292 @@
+package gate_test
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/xrchitron/berth/internal/config"
+	"github.com/xrchitron/berth/internal/gate"
+	"github.com/xrchitron/berth/internal/platform"
+)
+
+// Scenario S1 (AC-1, AC-2): Background jobs bumped ahead of interactive in LIFO order;
+// new interactive jobs cannot displace promoted jobs; admission gates remain enforced.
+func TestS1BumpBackgroundAheadOfInteractiveLIFOAndGatesPreserved(t *testing.T) {
+	s := testScheduler()
+	t0 := time.Unix(1000, 0)
+	metrics := platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal}
+
+	// Active holder occupies 4.0 / 4.3 GB so subsequent 2.0 GB jobs queue.
+	active := s.TryAdmitOrEnqueue(gate.Request{
+		Token:      1,
+		Mode:       gate.ModeExec,
+		Label:      "active-build",
+		EstimateMB: 4096,
+		Priority:   gate.PriorityBackground,
+		PID:        100,
+	}, metrics, t0)
+	if !active.Granted {
+		t.Fatalf("expected active holder granted, got: %s", active.Reason)
+	}
+
+	s.TryAdmitOrEnqueue(gate.Request{
+		Token:      2,
+		Mode:       gate.ModeExec,
+		Label:      "job-A",
+		EstimateMB: 2048,
+		Priority:   gate.PriorityInteractive,
+		PID:        101,
+		QueuedAt:   t0.Add(1 * time.Second),
+	}, metrics, t0.Add(1*time.Second))
+	s.TryAdmitOrEnqueue(gate.Request{
+		Token:      3,
+		Mode:       gate.ModeExec,
+		Label:      "job-B",
+		EstimateMB: 2048,
+		Priority:   gate.PriorityBackground,
+		PID:        102,
+		QueuedAt:   t0.Add(2 * time.Second),
+	}, metrics, t0.Add(2*time.Second))
+	s.TryAdmitOrEnqueue(gate.Request{
+		Token:      4,
+		Mode:       gate.ModeExec,
+		Label:      "job-C",
+		EstimateMB: 2048,
+		Priority:   gate.PriorityBackground,
+		PID:        103,
+		QueuedAt:   t0.Add(3 * time.Second),
+	}, metrics, t0.Add(3*time.Second))
+
+	// Bump B -> [B, A, C], then bump C -> [C, B, A].
+	if pos, label, ok := s.PromoteWaiter(3); !ok || pos != 1 || label != "job-B" {
+		t.Fatalf("PromoteWaiter(3) = (%d, %q, %v), want (1, job-B, true)", pos, label, ok)
+	}
+	if pos, label, ok := s.PromoteWaiter(4); !ok || pos != 1 || label != "job-C" {
+		t.Fatalf("PromoteWaiter(4) = (%d, %q, %v), want (1, job-C, true)", pos, label, ok)
+	}
+
+	// Re-promoting already promoted #1 is idempotent.
+	if pos, label, ok := s.PromoteWaiter(4); !ok || pos != 1 || label != "job-C" {
+		t.Fatalf("idempotent PromoteWaiter(4) = (%d, %q, %v), want (1, job-C, true)", pos, label, ok)
+	}
+
+	// New interactive D arrives: must NOT displace promoted C or B.
+	decD := s.TryAdmitOrEnqueue(gate.Request{
+		Token:      5,
+		Mode:       gate.ModeExec,
+		Label:      "job-D",
+		EstimateMB: 1024,
+		Priority:   gate.PriorityInteractive,
+		PID:        104,
+		QueuedAt:   t0.Add(4 * time.Second),
+	}, metrics, t0.Add(4*time.Second))
+	if decD.Granted {
+		t.Fatalf("expected job-D to wait behind promoted jobs, got granted")
+	}
+
+	waiters := s.Waiters(metrics, t0.Add(5*time.Second))
+	if len(waiters) != 4 {
+		t.Fatalf("len(waiters) = %d, want 4", len(waiters))
+	}
+	wantOrder := []struct {
+		id       uint64
+		label    string
+		promoted bool
+		pid      int
+	}{
+		{4, "job-C", true, 103},
+		{3, "job-B", true, 102},
+		{2, "job-A", false, 101},
+		{5, "job-D", false, 104},
+	}
+	for i, want := range wantOrder {
+		w := waiters[i]
+		if w.Position != i+1 || w.ID != want.id || w.Label != want.label || w.Promoted != want.promoted || w.Mode != gate.ModeExec || w.PID != want.pid {
+			t.Fatalf("waiters[%d] = %+v, want id=%d label=%q promoted=%v pid=%d", i, w, want.id, want.label, want.promoted, want.pid)
+		}
+	}
+
+	// SimulateAdmit must also respect promoted head even for interactive requests.
+	wouldAdmit, reason := s.SimulateAdmit(gate.Request{
+		Mode:       gate.ModeExec,
+		Label:      "shadow-interactive",
+		EstimateMB: 256,
+		Priority:   gate.PriorityInteractive,
+	}, metrics, t0.Add(40*time.Second))
+	if wouldAdmit || !strings.Contains(reason, "job-C") {
+		t.Fatalf("SimulateAdmit() = (%v, %q), want (false, queued behind job-C)", wouldAdmit, reason)
+	}
+
+	// Gates still enforced: EvaluateQueue admits nobody while 4.0/4.3 GB is held.
+	if granted := s.EvaluateQueue(metrics, t0.Add(40*time.Second)); len(granted) != 0 {
+		t.Fatalf("expected 0 granted while budget full, got %d", len(granted))
+	}
+}
+
+// Promoting unpromoted #1 locks PromoteSeq > 0 so later interactive jobs cannot overtake it.
+func TestPromoteHeadLocksTopAgainstLaterInteractive(t *testing.T) {
+	s := testScheduler()
+	t0 := time.Unix(1000, 0)
+	metrics := platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal}
+
+	s.TryAdmitOrEnqueue(gate.Request{Token: 1, Mode: gate.ModeExec, Label: "holder", EstimateMB: 4096}, metrics, t0)
+	s.TryAdmitOrEnqueue(gate.Request{Token: 2, Mode: gate.ModeExec, Label: "bg-head", EstimateMB: 2048, Priority: gate.PriorityBackground}, metrics, t0.Add(time.Second))
+
+	if pos, _, ok := s.PromoteWaiter(2); !ok || pos != 1 {
+		t.Fatalf("PromoteWaiter(2) = (%d, %v), want (1, true)", pos, ok)
+	}
+	s.TryAdmitOrEnqueue(gate.Request{Token: 3, Mode: gate.ModeExec, Label: "int-new", EstimateMB: 1024, Priority: gate.PriorityInteractive}, metrics, t0.Add(2*time.Second))
+
+	waiters := s.Waiters(metrics, t0.Add(3*time.Second))
+	if len(waiters) != 2 || waiters[0].ID != 2 || !waiters[0].Promoted || waiters[1].ID != 3 {
+		t.Fatalf("unexpected queue after promoting head: %+v", waiters)
+	}
+}
+
+// Scenario S3 (AC-3, AC-4): ForceAdmitWaiter bypasses all gates from any queue position,
+// preserves Priority, marks Forced=true, and accumulates real oversubscribed HeldMB.
+func TestS3ForceAdmitBypassesAllGatesAndAccountsOversubscription(t *testing.T) {
+	cfg := config.Config{
+		BudgetGB:   4.3,
+		MinFreePct: 25,
+		SettleSec:  30,
+		MaxCPUPct:  90,
+		PollSec:    60,
+	}
+	s := gate.NewScheduler(cfg)
+	t0 := time.Unix(1000, 0)
+	healthy := platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal, CPUPct: 20, CPUSupported: true}
+
+	s.TryAdmitOrEnqueue(gate.Request{
+		Token:      1,
+		Mode:       gate.ModeExec,
+		Label:      "active",
+		EstimateMB: 4096,
+		Priority:   gate.PriorityBackground,
+	}, healthy, t0)
+
+	stressed := platform.MemoryMetrics{
+		FreePct:      18,
+		Pressure:     platform.PressureWarn,
+		CPUPct:       95,
+		CPUSupported: true,
+	}
+	t5 := t0.Add(5 * time.Second)
+	s.TryAdmitOrEnqueue(gate.Request{
+		Token:      2,
+		Mode:       gate.ModeExec,
+		Label:      "jobA",
+		EstimateMB: 2048,
+		Priority:   gate.PriorityBackground,
+	}, stressed, t5)
+	s.TryAdmitOrEnqueue(gate.Request{
+		Token:      3,
+		Mode:       gate.ModeExec,
+		Label:      "jobB",
+		EstimateMB: 2560,
+		Priority:   gate.PriorityBackground,
+	}, stressed, t5.Add(time.Second))
+
+	dec, ok := s.ForceAdmitWaiter(3, t5.Add(2*time.Second))
+	if !ok || !dec.Granted || !dec.Forced || !dec.Holder.Forced {
+		t.Fatalf("ForceAdmitWaiter(3) = (%+v, %v), want granted+forced", dec, ok)
+	}
+	if dec.Holder.Priority != gate.PriorityBackground {
+		t.Fatalf("forced holder priority = %q, want background (must not be rewritten)", dec.Holder.Priority)
+	}
+	if got := s.HeldMB(); got != 4096+2560 {
+		t.Fatalf("HeldMB = %d, want %d", got, 4096+2560)
+	}
+
+	// LargestBackgroundExecHolder must still consider the forced job eligible for critical-pressure stop!
+	victim, hasVictim := s.LargestBackgroundExecHolder()
+	if !hasVictim || victim.ID != 1 { // 4096 > 2560
+		t.Fatalf("LargestBackgroundExecHolder = (%+v, %v), want active holder 1", victim, hasVictim)
+	}
+	s.UpdateUsage(dec.Holder.ID, 5000)
+	victim, hasVictim = s.LargestBackgroundExecHolder()
+	if !hasVictim || victim.ID != dec.Holder.ID {
+		t.Fatalf("after growing forced job, LargestBackgroundExecHolder = (%+v, %v), want forced holder %d", victim, hasVictim, dec.Holder.ID)
+	}
+
+	// Remaining waiter #1 sees the real oversubscribed heldMB.
+	waiters := s.Waiters(stressed, t5.Add(3*time.Second))
+	if len(waiters) != 1 || waiters[0].Label != "jobA" || !strings.Contains(waiters[0].Reason, "budget:") {
+		t.Fatalf("remaining waiters = %+v, want jobA waiting on budget", waiters)
+	}
+}
+
+func TestForceAdmitAcquireLeasePersistsForcedFlag(t *testing.T) {
+	s := testScheduler()
+	t0 := time.Unix(1000, 0)
+	metrics := platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal}
+
+	s.TryAdmitOrEnqueue(gate.Request{Token: 1, Mode: gate.ModeExec, Label: "holder", EstimateMB: 4096}, metrics, t0)
+	s.TryAdmitOrEnqueue(gate.Request{
+		Token:      2,
+		Mode:       gate.ModeAcquire,
+		Label:      "dev-stack",
+		EstimateMB: 1536,
+		TTL:        time.Hour,
+	}, metrics, t0.Add(time.Second))
+
+	dec, ok := s.ForceAdmitWaiter(2, t0.Add(2*time.Second))
+	if !ok || !dec.Forced || !dec.Holder.Forced {
+		t.Fatalf("ForceAdmitWaiter(acquire) = (%+v, %v)", dec, ok)
+	}
+
+	exported := s.ExportLeases(t0.Add(3 * time.Second))
+	if len(exported) != 1 || !exported[0].Forced {
+		t.Fatalf("exported leases = %+v, want Forced=true", exported)
+	}
+
+	s2 := testScheduler()
+	s2.RestoreLeases(exported, t0.Add(4*time.Second))
+	holders := s2.Holders()
+	if len(holders) != 1 || !holders[0].Forced {
+		t.Fatalf("restored holders = %+v, want Forced=true", holders)
+	}
+}
+
+// Scenario S5 (AC-5): Atomic target resolution by ID, exact label, unique prefix, case-insensitive
+// prefix, positional auto-detect, and clear ambiguity/not-found errors.
+func TestResolveWaiterResolutionAndAmbiguity(t *testing.T) {
+	s := testScheduler()
+	t0 := time.Unix(1000, 0)
+	metrics := platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal}
+
+	s.TryAdmitOrEnqueue(gate.Request{Token: 1, Mode: gate.ModeExec, Label: "holder", EstimateMB: 4096}, metrics, t0)
+	s.TryAdmitOrEnqueue(gate.Request{Token: 4, Mode: gate.ModeExec, Label: "api: unit", EstimateMB: 2048}, metrics, t0.Add(time.Second))
+	s.TryAdmitOrEnqueue(gate.Request{Token: 5, Mode: gate.ModeExec, Label: "api: integration", EstimateMB: 2048}, metrics, t0.Add(2*time.Second))
+	s.TryAdmitOrEnqueue(gate.Request{Token: 6, Mode: gate.ModeExec, Label: "Web: Build", EstimateMB: 2048}, metrics, t0.Add(3*time.Second))
+
+	// Explicit ID
+	if req, err := s.ResolveWaiter(5, "", ""); err != nil || req.Token != 5 {
+		t.Fatalf("ResolveWaiter(id=5) = (%+v, %v)", req, err)
+	}
+	// Missing ID lists queued candidates
+	if _, err := s.ResolveWaiter(99, "", ""); err == nil || !strings.Contains(err.Error(), "[id:4]") || !strings.Contains(err.Error(), "[id:5]") {
+		t.Fatalf("ResolveWaiter(id=99) err = %v, want candidate list", err)
+	}
+	// Exact label
+	if req, err := s.ResolveWaiter(0, "api: unit", ""); err != nil || req.Token != 4 {
+		t.Fatalf("ResolveWaiter(exact) = (%+v, %v)", req, err)
+	}
+	// Unique case-sensitive prefix
+	if req, err := s.ResolveWaiter(0, "api: int", ""); err != nil || req.Token != 5 {
+		t.Fatalf("ResolveWaiter(cs prefix) = (%+v, %v)", req, err)
+	}
+	// Unique case-insensitive prefix
+	if req, err := s.ResolveWaiter(0, "web:", ""); err != nil || req.Token != 6 {
+		t.Fatalf("ResolveWaiter(ci prefix) = (%+v, %v)", req, err)
+	}
+	// Ambiguous prefix lists all matching candidates
+	if _, err := s.ResolveWaiter(0, "", "api"); err == nil || !strings.Contains(err.Error(), "ambiguous") || !strings.Contains(err.Error(), "[id:4]") || !strings.Contains(err.Error(), "[id:5]") {
+		t.Fatalf("ResolveWaiter(ambiguous 'api') err = %v", err)
+	}
+	// Positional integer resolves to token
+	if req, err := s.ResolveWaiter(0, "", "6"); err != nil || req.Token != 6 {
+		t.Fatalf("ResolveWaiter(target='6') = (%+v, %v)", req, err)
+	}
+}

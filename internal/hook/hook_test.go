@@ -570,3 +570,20 @@ func TestResolveHookBinaryUsesExecutableWhenPathPointsElsewhere(t *testing.T) {
 		}
 	})
 }
+
+func TestRewriteNeverModifiesBerthQueueCommands(t *testing.T) {
+	cases := []string{
+		`berth queue bump 4`,
+		`berth queue promote --id 4 --json`,
+		`berth queue force --label "npm run build"`,
+		`berth queue run "pytest -q"`,
+		`env BERTH_HOME=/tmp/x berth queue force 9`,
+		`/usr/local/bin/berth queue bump "go test ./..."`,
+	}
+	for _, cmd := range cases {
+		res := Rewrite(cmd, RewriteOptions{Source: "claude", Cwd: t.TempDir()})
+		if res.Rewritten || res.Command != cmd {
+			t.Errorf("Rewrite(%q) = (rewritten=%v, %q), want unchanged", cmd, res.Rewritten, res.Command)
+		}
+	}
+}

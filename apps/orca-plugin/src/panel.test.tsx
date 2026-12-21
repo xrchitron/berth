@@ -327,4 +327,101 @@ describe('BerthPanel', () => {
     assert.deepEqual(panel.errors, [])
     assert.deepEqual(panel.refusals, [])
   })
+
+  test('S7: bumps and force-starts waiting jobs with inline confirmation and ADR-22 compliance for oversized labels', async () => {
+    const busy = makeBusyQueueState()
+    const longLabel = `acme-long-suite: ${'integration-target-'.repeat(28)}end`
+    const withLongLabel = {
+      ...busy,
+      status: {
+        ...busy.status!,
+        memory: { ...busy.status!.memory, pressure: 'warn' as const },
+        waiting: [
+          { ...busy.status!.waiting[0], id: 17, position: 1, promoted: true },
+          { ...busy.status!.waiting[1], id: 18, position: 2, label: longLabel, promoted: false }
+        ]
+      }
+    }
+    const bumpedIds: number[] = []
+    const forcedIds: number[] = []
+    const afterForce = {
+      ...withLongLabel,
+      status: {
+        ...withLongLabel.status!,
+        running: [
+          ...withLongLabel.status!.running,
+          {
+            ...withLongLabel.status!.running[0],
+            id: 22,
+            label: longLabel,
+            forced: true
+          }
+        ],
+        waiting: [withLongLabel.status!.waiting[0]]
+      }
+    }
+
+    const host = mockHost({
+      capabilities: ['settings:own'],
+      requests: {
+        'berth.view.get': () => withLongLabel,
+        'berth.bumpWaiter': (input) => {
+          const { id } = input as { id: number }
+          bumpedIds.push(id)
+          return { ok: true, message: `Bumped queued job [id:${id}].`, state: withLongLabel }
+        },
+        'berth.forceWaiter': (input) => {
+          const { id } = input as { id: number }
+          forcedIds.push(id)
+          return { ok: true, message: `Force-started queued job [id:${id}].`, state: afterForce }
+        }
+      }
+    })
+
+    panel = await mount(panelModule, { host, persisted: { plugin: { activeTab: 'live' } } })
+
+    const bumpButtons = panel.findAll({ role: 'button', text: 'Bump' })
+    assert.equal(bumpButtons.length, 2)
+    assert.equal(bumpButtons[0].disabled, true) // #1 already promoted
+    assert.equal(bumpButtons[1].disabled, false)
+
+    await panel.press(bumpButtons[1])
+    assert.deepEqual(bumpedIds, [18])
+
+    const forceButtons = panel.findAll({ role: 'button', text: 'Force Run' })
+    assert.equal(forceButtons.length, 2)
+    await panel.press(forceButtons[1])
+    assert.equal(forcedIds.length, 0)
+    assert.ok(panel.find({ text: /Will oversubscribe/ }))
+    assert.ok(panel.find({ text: /pressure warn/ }))
+
+    await panel.press({ role: 'button', text: 'Confirm Force' })
+    assert.deepEqual(forcedIds, [18])
+    assert.ok(panel.find({ text: 'forced' }))
+    assert.deepEqual(panel.errors, [])
+    assert.deepEqual(panel.warnings, [])
+    assert.deepEqual(panel.refusals, [])
+  })
+
+  test('hides Bump and Force Run buttons cleanly when talking to a legacy daemon without waiter IDs', async () => {
+    const busy = makeBusyQueueState()
+    const legacy = {
+      ...busy,
+      status: {
+        ...busy.status!,
+        waiting: busy.status!.waiting.map((w) => ({ ...w, id: undefined }))
+      }
+    }
+    const host = mockHost({
+      capabilities: ['settings:own'],
+      requests: { 'berth.view.get': () => legacy }
+    })
+
+    panel = await mount(panelModule, { host, persisted: { plugin: { activeTab: 'live' } } })
+    assert.equal(panel.find({ role: 'button', text: 'Bump' }), null)
+    assert.equal(panel.find({ role: 'button', text: 'Force Run' }), null)
+    assert.deepEqual(panel.errors, [])
+    assert.deepEqual(panel.warnings, [])
+    assert.deepEqual(panel.refusals, [])
+  })
 })

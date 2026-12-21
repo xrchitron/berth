@@ -54,6 +54,7 @@ type Lease struct {
 	Since         time.Time `json:"since"`
 	ExpiresAt     time.Time `json:"expiresAt"`
 	Shadow        bool      `json:"shadow,omitempty"`
+	Forced        bool      `json:"forced,omitempty"`
 }
 
 type leasesFile struct {
@@ -78,6 +79,7 @@ type TelemetryEntry struct {
 	ExitCode          int       `json:"exitCode"`
 	Outcome           string    `json:"outcome"`
 	Inherited         bool      `json:"inherited,omitempty"`
+	Forced            bool      `json:"forced,omitempty"`
 	PressureAtStart   string    `json:"pressureAtStart,omitempty"`
 	PressureAtEnd     string    `json:"pressureAtEnd,omitempty"`
 }

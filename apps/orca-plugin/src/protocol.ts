@@ -28,6 +28,14 @@ declare module 'orca' {
       input: { label: string; shadow?: boolean }
       output: ActionResult
     }
+    'berth.bumpWaiter': {
+      input: { id: number }
+      output: ActionResult
+    }
+    'berth.forceWaiter': {
+      input: { id: number }
+      output: ActionResult
+    }
     'berth.resetStats': {
       output: ActionResult
     }

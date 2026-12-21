@@ -270,6 +270,9 @@ func printHumanStatus(st *daemon.StatusResponse, composeNotInstalled bool) {
 		} else if l.OwnerPID > 0 {
 			lifecycle = fmt.Sprintf(", owner pid %d", l.OwnerPID)
 		}
+		if l.Forced {
+			lifecycle += ", forced"
+		}
 		fmt.Printf("  %q (%s GB, acquire%s, held %s, expires in %s)\n",
 			l.Label, config.FormatGB(l.WeightMB), lifecycle,
 			gate.FormatDurationShort(time.Duration(l.HeldSec)*time.Second),
@@ -283,6 +286,9 @@ func printHumanStatus(st *daemon.StatusResponse, composeNotInstalled bool) {
 		if r.InheritedFrom != "" {
 			extra += fmt.Sprintf(", inherited from %q", r.InheritedFrom)
 		}
+		if r.Forced {
+			extra += ", forced"
+		}
 		fmt.Printf("  %q (%s GB %s%s, exec pid %d, running %s)\n",
 			r.Label, config.FormatGB(r.EstimateMB), r.EstimateSource, extra,
 			r.PID, gate.FormatDurationShort(time.Duration(r.ElapsedSec)*time.Second))
@@ -290,7 +296,17 @@ func printHumanStatus(st *daemon.StatusResponse, composeNotInstalled bool) {
 	if len(st.Waiting) > 0 {
 		fmt.Println("waiting:")
 		for _, w := range st.Waiting {
-			fmt.Printf("  #%d %q (%s GB, %s): %s\n", w.Position, w.Label, config.FormatGB(w.EstimateMB), w.Priority, w.Reason)
+			tag := ""
+			if w.ID > 0 {
+				if w.Promoted {
+					tag = fmt.Sprintf(" [id:%d, promoted]", w.ID)
+				} else {
+					tag = fmt.Sprintf(" [id:%d]", w.ID)
+				}
+			} else if w.Promoted {
+				tag = " [promoted]"
+			}
+			fmt.Printf("  #%d%s %q (%s GB, %s): %s\n", w.Position, tag, w.Label, config.FormatGB(w.EstimateMB), w.Priority, w.Reason)
 		}
 	}
 

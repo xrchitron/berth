@@ -34,6 +34,8 @@ func runCLI(args []string) int {
 		return cmdAcquire(rest)
 	case "release":
 		return cmdRelease(rest)
+	case "queue":
+		return cmdQueue(rest)
 	case "status":
 		return cmdStatus(rest)
 	case "top", "ui", "watch":
@@ -69,6 +71,7 @@ Usage:
   berth exec    [flags] -- <command...>   Compatibility alias for 'berth run'
   berth acquire --label <name> [flags]    Acquire or renew a stack lease
   berth release --label <name>            Release a stack lease
+  berth queue   <bump|force> <id|label>   Manually bump or force-start a queued job
   berth status  [--json|--short|--tmux]   Show budget, holders, queue, and memory
   berth top     [--interval <dur>] [--once] Interactive terminal dashboard (ui, watch)
   berth stats   [--json] [--reset]        Show learned P90 weights and telemetry
