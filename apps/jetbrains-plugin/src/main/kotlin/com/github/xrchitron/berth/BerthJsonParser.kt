@@ -93,11 +93,15 @@ object BerthJsonParser {
         val telObj = obj.obj("telemetry") ?: return null
         val shObj = obj.obj("shadow") ?: return null
 
+        val learned = obj.arr("learned").mapNotNull { decodeLearnedKey(it as? JsonValue.Obj) }
+        val rawTotal = (obj.fields["learnedTotalCount"] as? JsonValue.Num)?.asInt()
+        val learnedTotalCount = maxOf(rawTotal ?: learned.size, learned.size)
+
         return StatsResponse(
             policy = obj.str("policy", "learned"),
             minSamples = obj.int("minSamples", 3),
             p90SafetyMargin = obj.double("p90SafetyMargin", 1.1),
-            learned = obj.arr("learned").mapNotNull { decodeLearnedKey(it as? JsonValue.Obj) },
+            learned = learned,
             telemetry = TelemetrySummary(
                 totalRuns = telObj.int("totalRuns"),
                 learnedRuns = telObj.int("learnedRuns"),
@@ -117,7 +121,8 @@ object BerthJsonParser {
                 criticalExcursions = shObj.int("criticalExcursions"),
                 footprintSuccessPct = shObj.double("footprintSuccessPct"),
                 recent = shObj.arr("recent").mapNotNull { decodeShadowEntry(it as? JsonValue.Obj) }
-            )
+            ),
+            learnedTotalCount = learnedTotalCount
         )
     }
 
@@ -177,6 +182,9 @@ object BerthJsonParser {
             granted = obj.bool("granted"),
             forced = obj.bool("forced"),
             alreadyRunning = obj.bool("alreadyRunning"),
+            alreadyFinished = obj.bool("alreadyFinished"),
+            terminalState = obj.str("terminalState"),
+            outcome = obj.str("outcome"),
             message = obj.str("message")
         )
     }

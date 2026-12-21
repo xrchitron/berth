@@ -12,6 +12,13 @@ import (
 
 // BuildStatsResponse aggregates learned samples, telemetry, and shadow logs into StatsResponse.
 func BuildStatsResponse(cfg config.Config, st *store.Store, window time.Duration, now time.Time) StatsResponse {
+	return BuildStatsResponseWithLimit(cfg, st, window, 0, now)
+}
+
+// BuildStatsResponseWithLimit aggregates learned samples, telemetry, and shadow logs into StatsResponse.
+// When limit > 0 and more than limit learned entries exist, Learned is truncated to the top limit entries
+// while LearnedTotalCount always reports the full pre-truncation count.
+func BuildStatsResponseWithLimit(cfg config.Config, st *store.Store, window time.Duration, limit int, now time.Time) StatsResponse {
 	records := st.Records()
 	learned := make([]LearnedKeyStat, 0, len(records))
 
@@ -47,8 +54,16 @@ func BuildStatsResponse(cfg config.Config, st *store.Store, window time.Duration
 		if learned[i].SampleCount != learned[j].SampleCount {
 			return learned[i].SampleCount > learned[j].SampleCount
 		}
-		return learned[i].Display < learned[j].Display
+		if learned[i].Display != learned[j].Display {
+			return learned[i].Display < learned[j].Display
+		}
+		return learned[i].Key < learned[j].Key
 	})
+
+	learnedTotalCount := len(learned)
+	if limit > 0 && len(learned) > limit {
+		learned = learned[:limit]
+	}
 
 	var cutoff time.Time
 	if window > 0 {
@@ -62,12 +77,13 @@ func BuildStatsResponse(cfg config.Config, st *store.Store, window time.Duration
 	shSummary := summarizeShadow(shAll, cutoff)
 
 	return StatsResponse{
-		Policy:          cfg.Policy,
-		MinSamples:      cfg.MinSamples,
-		P90SafetyMargin: cfg.P90SafetyMargin,
-		Learned:         learned,
-		Telemetry:       telSummary,
-		Shadow:          shSummary,
+		Policy:            cfg.Policy,
+		MinSamples:        cfg.MinSamples,
+		P90SafetyMargin:   cfg.P90SafetyMargin,
+		LearnedTotalCount: learnedTotalCount,
+		Learned:           learned,
+		Telemetry:         telSummary,
+		Shadow:            shSummary,
 	}
 }
 

@@ -21,18 +21,31 @@ import {
   type BerthViewState,
   type BinaryState,
   type DoctorResponse,
+  type HolderView,
   type HookOrcaRequest,
   type HookOrcaResponse,
+  type LearnedKeyStat,
+  type LeaseView,
   type SetupResponse,
+  type ShadowEntry,
   type StatsResponse,
   type StatusResponse,
-  type VersionInfo
+  type TelemetryEntry,
+  type VersionInfo,
+  type WaiterSnapshot
 } from './status'
+import { sanitizeLabel } from './view'
 
 const DEFAULT_POLL_INTERVAL_MS = 5000
 const MIN_POLL_INTERVAL_MS = 1000
 const MAX_POLL_INTERVAL_MS = 60000
 const DOCTOR_REFRESH_INTERVAL_MS = 60000
+export const STATS_REFRESH_INTERVAL_MS = 60000
+export const STATS_LEARNED_LIMIT = 200
+export const PANEL_STATE_MAX_BYTES = 192 * 1024
+const COMPACT_LABEL_MAX_CHARS = 300
+const COMPACT_KEY_MAX_CHARS = 120
+const MAX_RECENT_TELEMETRY = 10
 const HOOK_TIMEOUT_MS = 1500
 const CLI_TIMEOUT_MS = 8000
 const ACTION_TIMEOUT_MS = 30000
@@ -279,8 +292,394 @@ function errorMessage(err: unknown): string {
   return String(err)
 }
 
+function jsonUtf8Bytes(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(value), 'utf8')
+}
+
+function compactHolder(r: HolderView): HolderView {
+  const out: HolderView = {
+    id: r.id,
+    label: sanitizeLabel(r.label, COMPACT_LABEL_MAX_CHARS),
+    estimateMB: r.estimateMB,
+    since: r.since,
+    elapsedSec: r.elapsedSec
+  }
+  if (r.source) out.source = sanitizeLabel(r.source, 48)
+  if (r.priority) out.priority = r.priority
+  if (r.currentMB) out.currentMB = r.currentMB
+  if (r.estimateSource) out.estimateSource = sanitizeLabel(r.estimateSource, 32)
+  if (r.pid) out.pid = r.pid
+  if (r.avgDurationMs) out.avgDurationMs = r.avgDurationMs
+  if (r.inheritedFrom) out.inheritedFrom = sanitizeLabel(r.inheritedFrom, 80)
+  if (r.forced) out.forced = true
+  if (r.nonBlocking) out.nonBlocking = true
+  return out
+}
+
+function compactLease(l: LeaseView): LeaseView {
+  const out: LeaseView = {
+    id: l.id,
+    label: sanitizeLabel(l.label, COMPACT_LABEL_MAX_CHARS),
+    weightMB: l.weightMB,
+    since: l.since,
+    expiresAt: l.expiresAt,
+    heldSec: l.heldSec,
+    expiresInSec: l.expiresInSec
+  }
+  if (l.source) out.source = sanitizeLabel(l.source, 48)
+  if (l.sessionId) out.sessionId = sanitizeLabel(l.sessionId, 80)
+  if (l.shadow) out.shadow = true
+  if (l.forced) out.forced = true
+  if (l.nonBlocking !== undefined) out.nonBlocking = l.nonBlocking
+  return out
+}
+
+function compactWaiter(w: WaiterSnapshot): WaiterSnapshot {
+  const out: WaiterSnapshot = {
+    position: w.position,
+    label: sanitizeLabel(w.label, COMPACT_LABEL_MAX_CHARS),
+    priority: w.priority,
+    estimateMB: w.estimateMB,
+    queuedAt: w.queuedAt,
+    reason: sanitizeLabel(w.reason, 240)
+  }
+  if (w.id !== undefined) out.id = w.id
+  if (w.mode !== undefined) out.mode = w.mode
+  if (w.pid !== undefined) out.pid = w.pid
+  if (w.promoted) out.promoted = true
+  if (w.source) out.source = sanitizeLabel(w.source, 48)
+  if (w.estimateSource) out.estimateSource = sanitizeLabel(w.estimateSource, 32)
+  if (w.etaSec) out.etaSec = w.etaSec
+  return out
+}
+
+function compactStatus(status: StatusResponse): StatusResponse {
+  const out: StatusResponse = {
+    daemonVersion: sanitizeLabel(status.daemonVersion, 64),
+    mode: sanitizeLabel(status.mode, 32),
+    policy: sanitizeLabel(status.policy, 32),
+    budgetMB: status.budgetMB,
+    heldMB: status.heldMB,
+    remainingMB: status.remainingMB,
+    minFreePct: status.minFreePct,
+    settleSec: status.settleSec,
+    memory: status.memory,
+    running: status.running.map(compactHolder),
+    leases: status.leases.map(compactLease),
+    waiting: status.waiting.map(compactWaiter)
+  }
+  if (status.daemonPid !== undefined) out.daemonPid = status.daemonPid
+  if (status.maxCpuPct !== undefined) out.maxCpuPct = status.maxCpuPct
+  if (status.cpuPct !== undefined) out.cpuPct = status.cpuPct
+  if (status.cpus !== undefined) out.cpus = status.cpus
+  if (status.swap) out.swap = sanitizeLabel(status.swap, 200)
+  if (status.composeError) out.composeError = sanitizeLabel(status.composeError, 200)
+  return out
+}
+
+function compactLearnedItem(item: LearnedKeyStat): LearnedKeyStat {
+  const display = sanitizeLabel(item.display || item.label, COMPACT_LABEL_MAX_CHARS)
+  const out: LearnedKeyStat = {
+    key: sanitizeLabel(item.key, COMPACT_KEY_MAX_CHARS),
+    display,
+    label: '',
+    sampleCount: item.sampleCount,
+    estimateMB: item.estimateMB,
+    estimateSource: sanitizeLabel(item.estimateSource, 32),
+    lastPeakMB: item.lastPeakMB
+  }
+  if (item.avgDurationMs) out.avgDurationMs = item.avgDurationMs
+  if (item.lastSeen) out.lastSeen = item.lastSeen
+  return out
+}
+
+function compactTelemetryEntry(entry: TelemetryEntry): TelemetryEntry {
+  const out: TelemetryEntry = {
+    timestamp: entry.timestamp,
+    label: sanitizeLabel(entry.label, COMPACT_LABEL_MAX_CHARS),
+    key: '',
+    policy: sanitizeLabel(entry.policy, 32),
+    estimateMB: entry.estimateMB,
+    estimateSource: sanitizeLabel(entry.estimateSource, 32),
+    peakMB: entry.peakMB,
+    waitMs: entry.waitMs,
+    durationMs: entry.durationMs,
+    exitCode: entry.exitCode,
+    outcome: sanitizeLabel(entry.outcome, 48)
+  }
+  if (entry.class) out.class = sanitizeLabel(entry.class, 32)
+  if (entry.learnedEstimateMB) out.learnedEstimateMB = entry.learnedEstimateMB
+  if (entry.staticEstimateMB) out.staticEstimateMB = entry.staticEstimateMB
+  if (entry.inherited) out.inherited = true
+  if (entry.forced) out.forced = true
+  if (entry.pressureAtStart) out.pressureAtStart = sanitizeLabel(entry.pressureAtStart, 24)
+  if (entry.pressureAtEnd) out.pressureAtEnd = sanitizeLabel(entry.pressureAtEnd, 24)
+  return out
+}
+
+function compactShadowEntry(entry: ShadowEntry): ShadowEntry {
+  const out: ShadowEntry = {
+    timestamp: entry.timestamp,
+    label: sanitizeLabel(entry.label, COMPACT_LABEL_MAX_CHARS),
+    key: '',
+    heavyRunWeightMB: entry.heavyRunWeightMB,
+    heavyRunWaitMs: entry.heavyRunWaitMs,
+    berthEstimateMB: entry.berthEstimateMB,
+    berthEstimateSource: sanitizeLabel(entry.berthEstimateSource, 32),
+    berthWouldAdmit: entry.berthWouldAdmit,
+    peakMB: entry.peakMB,
+    durationMs: entry.durationMs,
+    outcome: sanitizeLabel(entry.outcome, 48)
+  }
+  if (entry.class) out.class = sanitizeLabel(entry.class, 32)
+  if (entry.berthWaitReason) out.berthWaitReason = sanitizeLabel(entry.berthWaitReason, 180)
+  if (entry.pressureAtStart) out.pressureAtStart = sanitizeLabel(entry.pressureAtStart, 24)
+  if (entry.pressureAtEnd) out.pressureAtEnd = sanitizeLabel(entry.pressureAtEnd, 24)
+  return out
+}
+
+function compactStats(stats: StatsResponse): StatsResponse {
+  const rawLearned = Array.isArray(stats.learned) ? stats.learned : []
+  const learnedTotalCount =
+    typeof stats.learnedTotalCount === 'number' && Number.isFinite(stats.learnedTotalCount)
+      ? Math.max(Math.trunc(stats.learnedTotalCount), rawLearned.length)
+      : rawLearned.length
+  const rawTelRecent = Array.isArray(stats.telemetry?.recent) ? stats.telemetry.recent : []
+  const rawShadowRecent = Array.isArray(stats.shadow?.recent) ? stats.shadow.recent : []
+
+  return {
+    policy: sanitizeLabel(stats.policy, 32),
+    minSamples: stats.minSamples,
+    p90SafetyMargin: stats.p90SafetyMargin,
+    learnedTotalCount,
+    learned: rawLearned.slice(0, STATS_LEARNED_LIMIT).map(compactLearnedItem),
+    telemetry: {
+      ...stats.telemetry,
+      recent: rawTelRecent.slice(-MAX_RECENT_TELEMETRY).map(compactTelemetryEntry)
+    },
+    shadow: {
+      ...stats.shadow,
+      recent: rawShadowRecent.slice(-MAX_RECENT_TELEMETRY).map(compactShadowEntry)
+    }
+  }
+}
+
+function compactDoctor(doctor: DoctorResponse): DoctorResponse {
+  return {
+    ...doctor,
+    berthHome: sanitizeLabel(doctor.berthHome, 240),
+    checks: doctor.checks.map((c) => ({
+      ...c,
+      id: sanitizeLabel(c.id, 80),
+      path: c.path ? sanitizeLabel(c.path, 240) : undefined,
+      summary: sanitizeLabel(c.summary, COMPACT_LABEL_MAX_CHARS)
+    }))
+  }
+}
+
+function trimArrayToFit<T>(
+  items: readonly T[],
+  keepFromEnd: boolean,
+  apply: (slice: T[]) => void,
+  fits: () => boolean
+): void {
+  if (items.length === 0) return
+  let lo = 0
+  let hi = items.length - 1
+  let best = 0
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2)
+    const slice = keepFromEnd ? items.slice(items.length - mid) : items.slice(0, mid)
+    apply(slice)
+    if (fits()) {
+      best = mid
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
+  }
+  const finalSlice = keepFromEnd ? items.slice(items.length - best) : items.slice(0, best)
+  apply(finalSlice)
+}
+
+/**
+ * Compacts BerthViewState before posting over Orca panel IPC (`orca.panels.post`) or returning
+ * from worker RPC handlers, enforcing a strict UTF-8 byte budget well below Orca's 256 KiB cap.
+ */
+export function compactViewStateForPanel(
+  raw: BerthViewState,
+  maxBytes = PANEL_STATE_MAX_BYTES
+): BerthViewState {
+  const compacted: BerthViewState = {
+    binary: {
+      ...raw.binary,
+      path: raw.binary.path ? sanitizeLabel(raw.binary.path, 300) : null,
+      version: raw.binary.version ? sanitizeLabel(raw.binary.version, 80) : null,
+      berthHome: sanitizeLabel(raw.binary.berthHome, 300)
+    },
+    status: raw.status ? compactStatus(raw.status) : null,
+    stats: raw.stats ? compactStats(raw.stats) : null,
+    doctor: raw.doctor ? compactDoctor(raw.doctor) : null,
+    settings: { ...raw.settings },
+    statusBar: {
+      ...raw.statusBar,
+      text: sanitizeLabel(raw.statusBar.text, 160),
+      tooltip: sanitizeLabel(raw.statusBar.tooltip, 400)
+    },
+    lastUpdatedAt: raw.lastUpdatedAt,
+    error: raw.error ? sanitizeLabel(raw.error, 500) : null
+  }
+
+  const fits = (): boolean => jsonUtf8Bytes(compacted) <= maxBytes
+  if (fits()) {
+    return compacted
+  }
+
+  if (compacted.stats && compacted.stats.learned.length > 0) {
+    const learned = compacted.stats.learned
+    trimArrayToFit(
+      learned,
+      false,
+      (slice) => {
+        compacted.stats = { ...compacted.stats!, learned: slice }
+      },
+      fits
+    )
+    if (fits()) return compacted
+  }
+
+  if (compacted.stats && compacted.stats.telemetry.recent.length > 0) {
+    const recent = compacted.stats.telemetry.recent
+    trimArrayToFit(
+      recent,
+      true,
+      (slice) => {
+        compacted.stats = {
+          ...compacted.stats!,
+          telemetry: { ...compacted.stats!.telemetry, recent: slice }
+        }
+      },
+      fits
+    )
+    if (fits()) return compacted
+  }
+
+  if (compacted.stats && compacted.stats.shadow.recent.length > 0) {
+    const recent = compacted.stats.shadow.recent
+    trimArrayToFit(
+      recent,
+      true,
+      (slice) => {
+        compacted.stats = {
+          ...compacted.stats!,
+          shadow: { ...compacted.stats!.shadow, recent: slice }
+        }
+      },
+      fits
+    )
+    if (fits()) return compacted
+  }
+
+  if (compacted.doctor && compacted.doctor.checks.length > 0) {
+    const checks = compacted.doctor.checks
+    trimArrayToFit(
+      checks,
+      false,
+      (slice) => {
+        compacted.doctor = { ...compacted.doctor!, checks: slice }
+      },
+      fits
+    )
+    if (fits()) return compacted
+  }
+
+  if (compacted.status && compacted.status.waiting.length > 0) {
+    const waiting = compacted.status.waiting
+    trimArrayToFit(
+      waiting,
+      false,
+      (slice) => {
+        compacted.status = { ...compacted.status!, waiting: slice }
+      },
+      fits
+    )
+    if (fits()) return compacted
+  }
+
+  if (compacted.status && compacted.status.leases.length > 0) {
+    const leases = compacted.status.leases
+    trimArrayToFit(
+      leases,
+      false,
+      (slice) => {
+        compacted.status = { ...compacted.status!, leases: slice }
+      },
+      fits
+    )
+    if (fits()) return compacted
+  }
+
+  if (compacted.status && compacted.status.running.length > 0) {
+    const running = compacted.status.running
+    trimArrayToFit(
+      running,
+      false,
+      (slice) => {
+        compacted.status = { ...compacted.status!, running: slice }
+      },
+      fits
+    )
+  }
+
+  return compacted
+}
+
+function hasCompletedJobs(
+  prevRunningIds: ReadonlySet<number>,
+  prevWaitingIds: ReadonlySet<number>,
+  nextStatus: StatusResponse | null
+): boolean {
+  if (!nextStatus) return false
+  const nextRunningIds = new Set(nextStatus.running.map((r) => r.id))
+  const nextWaitingIds = new Set(
+    nextStatus.waiting
+      .map((w) => w.id)
+      .filter((id): id is number => typeof id === 'number' && Number.isInteger(id) && id > 0)
+  )
+  for (const id of prevRunningIds) {
+    if (!nextRunningIds.has(id)) {
+      return true
+    }
+  }
+  for (const id of prevWaitingIds) {
+    if (!nextWaitingIds.has(id) && !nextRunningIds.has(id)) {
+      return true
+    }
+  }
+  return false
+}
+
+const UNSUPPORTED_LIMIT_PATTERN =
+  /(?:flag provided but not defined|unknown (?:flag|option)|unexpected argument|unrecognized option)[^\n]*limit/i
+const INVALID_LIMIT_VALUE_PATTERN = /invalid --limit|--limit requires/i
+
+function isExplicitStatsLimitError(res: ExecResult): boolean {
+  return UNSUPPORTED_LIMIT_PATTERN.test(`${res.stderr}\n${res.stdout}`)
+}
+
+function isUnsupportedStatsLimitError(res: ExecResult): boolean {
+  if (res.exitCode === 0) return false
+  if (isExplicitStatsLimitError(res)) return true
+  return res.exitCode === 2 && !INVALID_LIMIT_VALUE_PATTERN.test(`${res.stderr}\n${res.stdout}`)
+}
+
+export interface RefreshOptions {
+  forceStats?: boolean
+  mustRunAfterInFlight?: boolean
+}
+
 export interface BerthWorkerController {
-  refresh: (includeDoctor?: boolean) => Promise<BerthViewState>
+  refresh: (includeDoctor?: boolean, options?: RefreshOptions) => Promise<BerthViewState>
   getState: () => BerthViewState
   dispose: () => void
 }
@@ -296,7 +695,27 @@ export function createBerthWorker(
   let pollTimer: ReturnType<typeof setInterval> | null = null
   let disposed = false
   let lastDoctorAt = 0
-  let inFlightRefresh: Promise<BerthViewState> | null = null
+  let lastStatsAt = 0
+  let lastStatsAttemptAt = 0
+  let prevRunningIds = new Set<number>()
+  let prevWaitingIds = new Set<number>()
+  let statsLimitUnsupportedForBinary: {
+    path: string
+    binaryVersion: string | null
+    daemonVersion: string | null
+  } | null = null
+  let activeRefresh: {
+    promise: Promise<BerthViewState>
+    forceDoctor: boolean
+    forceStats: boolean
+  } | null = null
+  let queuedRefresh: {
+    forceDoctor: boolean
+    forceStats: boolean
+    promise: Promise<BerthViewState>
+    resolve: (state: BerthViewState) => void
+    reject: (err: unknown) => void
+  } | null = null
   let cachedPluginKey: string | null = null
 
   const homeDir = deps.homedir()
@@ -445,13 +864,124 @@ export function createBerthWorker(
     }
   }
 
-  async function performRefresh(forceDoctor = false): Promise<BerthViewState> {
+  function parseStatsPayload(raw: string): StatsResponse | null {
+    const parsed = parseJsonSafe<StatsResponse>(raw)
+    if (!parsed) {
+      return null
+    }
+    const learned = Array.isArray(parsed.learned) ? parsed.learned : []
+    const learnedTotalCount =
+      typeof parsed.learnedTotalCount === 'number' && Number.isFinite(parsed.learnedTotalCount)
+        ? Math.max(Math.trunc(parsed.learnedTotalCount), learned.length)
+        : learned.length
+    return {
+      ...parsed,
+      learnedTotalCount,
+      learned,
+      telemetry: {
+        ...parsed.telemetry,
+        recent: Array.isArray(parsed.telemetry?.recent) ? parsed.telemetry.recent : []
+      },
+      shadow: {
+        ...parsed.shadow,
+        recent: Array.isArray(parsed.shadow?.recent) ? parsed.shadow.recent : []
+      }
+    }
+  }
+
+  function isStatsLimitUnsupported(
+    binaryPath: string,
+    binaryVersion: string | null,
+    daemonVersion: string | null
+  ): boolean {
+    if (!statsLimitUnsupportedForBinary) return false
+    if (statsLimitUnsupportedForBinary.path !== binaryPath) return false
+    if (statsLimitUnsupportedForBinary.binaryVersion !== binaryVersion) return false
+    if (
+      statsLimitUnsupportedForBinary.daemonVersion !== null &&
+      daemonVersion !== null &&
+      statsLimitUnsupportedForBinary.daemonVersion !== daemonVersion
+    ) {
+      return false
+    }
+    return true
+  }
+
+  async function fetchStats(
+    binaryPath: string,
+    binaryVersion: string | null,
+    daemonVersion: string | null
+  ): Promise<StatsResponse | null> {
+    lastStatsAttemptAt = deps.now()
+    try {
+      const skipLimit = isStatsLimitUnsupported(binaryPath, binaryVersion, daemonVersion)
+      if (!skipLimit && statsLimitUnsupportedForBinary) {
+        statsLimitUnsupportedForBinary = null
+      }
+
+      if (skipLimit) {
+        const legacyResult = await runCli(binaryPath, ['stats', '--json'], { timeoutMs: CLI_TIMEOUT_MS })
+        if (legacyResult.exitCode !== 0) {
+          return null
+        }
+        const normalized = parseStatsPayload(legacyResult.stdout)
+        if (!normalized) {
+          return null
+        }
+        lastStatsAt = deps.now()
+        lastStatsAttemptAt = lastStatsAt
+        return normalized
+      }
+
+      const statsResult = await runCli(binaryPath, ['stats', '--json', '--limit', String(STATS_LEARNED_LIMIT)], {
+        timeoutMs: CLI_TIMEOUT_MS
+      })
+      if (statsResult.exitCode === 0) {
+        const normalized = parseStatsPayload(statsResult.stdout)
+        if (!normalized) {
+          return null
+        }
+        lastStatsAt = deps.now()
+        lastStatsAttemptAt = lastStatsAt
+        return normalized
+      }
+
+      if (isUnsupportedStatsLimitError(statsResult)) {
+        const fallbackResult = await runCli(binaryPath, ['stats', '--json'], {
+          timeoutMs: CLI_TIMEOUT_MS
+        })
+        if (isExplicitStatsLimitError(statsResult) || fallbackResult.exitCode === 0) {
+          statsLimitUnsupportedForBinary = {
+            path: binaryPath,
+            binaryVersion,
+            daemonVersion
+          }
+        }
+        if (fallbackResult.exitCode !== 0) {
+          return null
+        }
+        const normalized = parseStatsPayload(fallbackResult.stdout)
+        if (!normalized) {
+          return null
+        }
+        lastStatsAt = deps.now()
+        lastStatsAttemptAt = lastStatsAt
+        return normalized
+      }
+
+      return null
+    } catch {
+      return null
+    }
+  }
+
+  async function performRefresh(forceDoctor = false, forceStats = false): Promise<BerthViewState> {
     const binaryPath = findBerthBinary(deps)
     const binary = await inspectBinary(binaryPath)
 
     if (!binaryPath || binary.status === 'missing' || binary.status === 'unsupported') {
       const statusBar = deriveStatusBar(binary, null, null)
-      const next: BerthViewState = {
+      const next = compactViewStateForPanel({
         binary,
         status: null,
         stats: null,
@@ -460,28 +990,41 @@ export function createBerthWorker(
         statusBar,
         lastUpdatedAt: deps.now(),
         error: null
-      }
+      })
+      lastDoctorAt = 0
+      lastStatsAt = 0
+      lastStatsAttemptAt = 0
+      statsLimitUnsupportedForBinary = null
+      prevRunningIds = new Set<number>()
+      prevWaitingIds = new Set<number>()
       state = next
-      await updateStatusBar(next)
-      orca.panels.post('berth.state', next)
+      if (!disposed) {
+        await updateStatusBar(next)
+        if (!disposed) {
+          orca.panels.post('berth.state', next)
+        }
+      }
       return next
     }
 
     const now = deps.now()
     const shouldRunDoctor = forceDoctor || !state.doctor || now - lastDoctorAt >= DOCTOR_REFRESH_INTERVAL_MS
+    const needStatsUpfront =
+      forceStats ||
+      lastStatsAttemptAt === 0 ||
+      now - Math.max(lastStatsAt, lastStatsAttemptAt) >= STATS_REFRESH_INTERVAL_MS
+    const knownDaemonVersion = state.status?.daemonVersion ?? state.doctor?.version ?? null
 
     let nextStatus: StatusResponse | null = null
     let nextStats: StatsResponse | null = state.stats
     let nextDoctor: DoctorResponse | null = state.doctor
     let refreshError: string | null = null
 
-    const [statusResult, statsResult, doctorResult] = await Promise.all([
+    const [statusResult, upfrontStats, doctorResult] = await Promise.all([
       runCli(binaryPath, ['status', '--json'], { timeoutMs: CLI_TIMEOUT_MS }).catch((err: unknown) => ({
         error: errorMessage(err)
       })),
-      runCli(binaryPath, ['stats', '--json'], { timeoutMs: CLI_TIMEOUT_MS }).catch((err: unknown) => ({
-        error: errorMessage(err)
-      })),
+      needStatsUpfront ? fetchStats(binaryPath, binary.version, knownDaemonVersion) : Promise.resolve(null),
       shouldRunDoctor ? runDoctor(binaryPath) : Promise.resolve(state.doctor)
     ])
 
@@ -507,28 +1050,41 @@ export function createBerthWorker(
       }
     }
 
-    if (!('error' in statsResult) && statsResult.exitCode === 0) {
-      const parsed = parseJsonSafe<StatsResponse>(statsResult.stdout)
-      if (parsed) {
-        nextStats = {
-          ...parsed,
-          learned: Array.isArray(parsed.learned) ? parsed.learned : [],
-          telemetry: {
-            ...parsed.telemetry,
-            recent: Array.isArray(parsed.telemetry?.recent) ? parsed.telemetry.recent : []
-          },
-          shadow: {
-            ...parsed.shadow,
-            recent: Array.isArray(parsed.shadow?.recent) ? parsed.shadow.recent : []
-          }
-        }
+    const resolvedDaemonVersion = nextStatus?.daemonVersion ?? doctorResult?.version ?? null
+    if (statsLimitUnsupportedForBinary && statsLimitUnsupportedForBinary.path === binaryPath) {
+      if (statsLimitUnsupportedForBinary.daemonVersion === null) {
+        statsLimitUnsupportedForBinary.daemonVersion = resolvedDaemonVersion
+      } else if (
+        resolvedDaemonVersion !== null &&
+        statsLimitUnsupportedForBinary.daemonVersion !== resolvedDaemonVersion
+      ) {
+        statsLimitUnsupportedForBinary = null
+      }
+    }
+
+    const jobFinished = hasCompletedJobs(prevRunningIds, prevWaitingIds, nextStatus)
+    if (nextStatus) {
+      prevRunningIds = new Set(nextStatus.running.map((r) => r.id))
+      prevWaitingIds = new Set(
+        nextStatus.waiting
+          .map((w) => w.id)
+          .filter((id): id is number => typeof id === 'number' && Number.isInteger(id) && id > 0)
+      )
+    }
+
+    if (upfrontStats) {
+      nextStats = upfrontStats
+    } else if (!needStatsUpfront && jobFinished) {
+      const postFinishStats = await fetchStats(binaryPath, binary.version, resolvedDaemonVersion)
+      if (postFinishStats) {
+        nextStats = postFinishStats
       }
     }
 
     nextDoctor = doctorResult
 
     const statusBar = deriveStatusBar(binary, nextStatus, refreshError)
-    const next: BerthViewState = {
+    const next = compactViewStateForPanel({
       binary,
       status: nextStatus,
       stats: nextStats,
@@ -537,23 +1093,105 @@ export function createBerthWorker(
       statusBar,
       lastUpdatedAt: deps.now(),
       error: refreshError
-    }
+    })
     state = next
-    await updateStatusBar(next)
-    orca.panels.post('berth.state', next)
+    if (!disposed) {
+      await updateStatusBar(next)
+      if (!disposed) {
+        orca.panels.post('berth.state', next)
+      }
+    }
     return next
   }
 
-  function refresh(forceDoctor = false): Promise<BerthViewState> {
-    if (inFlightRefresh && !forceDoctor) {
-      return inFlightRefresh
+  function runRefreshPass(
+    forceDoctor: boolean,
+    forceStats: boolean,
+    deferred?: {
+      promise: Promise<BerthViewState>
+      resolve: (state: BerthViewState) => void
+      reject: (err: unknown) => void
     }
-    const promise = performRefresh(forceDoctor).finally(() => {
-      if (inFlightRefresh === promise) {
-        inFlightRefresh = null
+  ): Promise<BerthViewState> {
+    let resolvePass!: (state: BerthViewState) => void
+    let rejectPass!: (err: unknown) => void
+    const promise =
+      deferred?.promise ??
+      new Promise<BerthViewState>((res, rej) => {
+        resolvePass = res
+        rejectPass = rej
+      })
+    const resolve = deferred?.resolve ?? resolvePass
+    const reject = deferred?.reject ?? rejectPass
+
+    activeRefresh = { promise, forceDoctor, forceStats }
+
+    performRefresh(forceDoctor, forceStats).then(
+      (result) => {
+        advanceRefreshQueue()
+        resolve(result)
+      },
+      (err) => {
+        advanceRefreshQueue()
+        reject(err)
       }
+    )
+
+    return promise
+  }
+
+  function advanceRefreshQueue(): void {
+    if (queuedRefresh && !disposed) {
+      const next = queuedRefresh
+      queuedRefresh = null
+      runRefreshPass(next.forceDoctor, next.forceStats, next)
+      return
+    }
+    if (queuedRefresh && disposed) {
+      const next = queuedRefresh
+      queuedRefresh = null
+      activeRefresh = null
+      next.resolve(state)
+      return
+    }
+    activeRefresh = null
+  }
+
+  function refresh(forceDoctor = false, options?: RefreshOptions): Promise<BerthViewState> {
+    const forceStats = options?.forceStats ?? forceDoctor
+    const mustRunAfterInFlight = options?.mustRunAfterInFlight ?? (forceDoctor || forceStats)
+
+    if (!activeRefresh) {
+      return runRefreshPass(forceDoctor, forceStats)
+    }
+
+    const satisfiesFlags =
+      (!forceDoctor || activeRefresh.forceDoctor) &&
+      (!forceStats || activeRefresh.forceStats)
+
+    if (!mustRunAfterInFlight && satisfiesFlags) {
+      return activeRefresh.promise
+    }
+
+    if (queuedRefresh) {
+      queuedRefresh.forceDoctor = queuedRefresh.forceDoctor || forceDoctor
+      queuedRefresh.forceStats = queuedRefresh.forceStats || forceStats
+      return queuedRefresh.promise
+    }
+
+    let resolveQueued!: (state: BerthViewState) => void
+    let rejectQueued!: (err: unknown) => void
+    const promise = new Promise<BerthViewState>((res, rej) => {
+      resolveQueued = res
+      rejectQueued = rej
     })
-    inFlightRefresh = promise
+    queuedRefresh = {
+      forceDoctor,
+      forceStats,
+      promise,
+      resolve: resolveQueued,
+      reject: rejectQueued
+    }
     return promise
   }
 
@@ -622,7 +1260,10 @@ export function createBerthWorker(
   disposables.push(
     orca.panels.handle('berth.view.get', async () => {
       if (state.lastUpdatedAt === null) {
-        return refresh(true)
+        return refresh(true, { mustRunAfterInFlight: false })
+      }
+      if (deps.now() - state.lastUpdatedAt >= settings.pollIntervalMs) {
+        return refresh(false, { mustRunAfterInFlight: false })
       }
       return state
     })
@@ -630,7 +1271,7 @@ export function createBerthWorker(
 
   disposables.push(
     orca.panels.handle('berth.refresh', async (input) => {
-      return refresh(Boolean(input?.includeDoctor))
+      return refresh(Boolean(input?.includeDoctor), { forceStats: true, mustRunAfterInFlight: true })
     })
   )
 
@@ -644,14 +1285,14 @@ export function createBerthWorker(
           env: deps.env,
           homedir: deps.homedir()
         })
-        const nextState = await refresh(true)
+        const nextState = await refresh(true, { mustRunAfterInFlight: true })
         return {
           ok: true,
           message: `Installed berth v${result.version} to ${result.binaryPath} (SHA-256 verified).`,
           state: nextState
         }
       } catch (err) {
-        const nextState = await refresh(false)
+        const nextState = await refresh(false, { mustRunAfterInFlight: true })
         return {
           ok: false,
           message: errorMessage(err),
@@ -679,7 +1320,7 @@ export function createBerthWorker(
       try {
         const res = await runCli(binaryPath, args, { timeoutMs: ACTION_TIMEOUT_MS })
         const parsed = parseJsonSafe<SetupResponse>(res.stdout)
-        const nextState = await refresh(true)
+        const nextState = await refresh(true, { mustRunAfterInFlight: true })
         if (res.exitCode !== 0 || (parsed && !parsed.ok)) {
           return {
             ok: false,
@@ -713,7 +1354,7 @@ export function createBerthWorker(
         return {
           ok: false,
           message: errorMessage(err),
-          state: await refresh(true)
+          state: await refresh(true, { mustRunAfterInFlight: true })
         }
       }
     })
@@ -737,7 +1378,7 @@ export function createBerthWorker(
       try {
         const res = await runCli(binaryPath, args, { timeoutMs: ACTION_TIMEOUT_MS })
         const parsed = parseJsonSafe<SetupResponse>(res.stdout)
-        const nextState = await refresh(true)
+        const nextState = await refresh(true, { mustRunAfterInFlight: true })
         if (res.exitCode !== 0 || (parsed && !parsed.ok)) {
           return {
             ok: false,
@@ -756,7 +1397,7 @@ export function createBerthWorker(
         return {
           ok: false,
           message: errorMessage(err),
-          state: await refresh(true)
+          state: await refresh(true, { mustRunAfterInFlight: true })
         }
       }
     })
@@ -778,7 +1419,7 @@ export function createBerthWorker(
         : ['release', '--label', label]
       try {
         const res = await runCli(binaryPath, releaseArgs, { timeoutMs: ACTION_TIMEOUT_MS })
-        const nextState = await refresh(false)
+        const nextState = await refresh(false, { mustRunAfterInFlight: true })
         if (res.exitCode !== 0) {
           return {
             ok: false,
@@ -795,7 +1436,7 @@ export function createBerthWorker(
         return {
           ok: false,
           message: errorMessage(err),
-          state: await refresh(false)
+          state: await refresh(false, { mustRunAfterInFlight: true })
         }
       }
     })
@@ -814,15 +1455,29 @@ export function createBerthWorker(
       const res = await runCli(binaryPath, ['queue', action, '--id', String(id), '--json'], {
         timeoutMs: ACTION_TIMEOUT_MS
       })
-      const nextState = await refresh(false)
+      const nextState = await refresh(false, { mustRunAfterInFlight: true })
+      const parsed = parseJsonSafe<{
+        message?: string
+        alreadyRunning?: boolean
+        alreadyFinished?: boolean
+        terminalState?: string
+        outcome?: string
+        label?: string
+      }>(res.stdout)
       if (res.exitCode !== 0) {
+        const rawMsg =
+          parsed?.message?.trim() || res.stderr.trim() || `Failed to ${action} queued job #${id}.`
+        const isAlreadyFinishedOk =
+          parsed?.alreadyFinished === true
+            ? parsed.terminalState === 'completed' && parsed.outcome === 'ok'
+            : /already finished \(ok,/i.test(rawMsg)
         return {
           ok: false,
-          message: res.stderr.trim() || `Failed to ${action} queued job #${id}.`,
+          tone: isAlreadyFinishedOk ? 'neutral' : 'danger',
+          message: sanitizeLabel(rawMsg, 400),
           state: nextState
         }
       }
-      const parsed = parseJsonSafe<{ message?: string; alreadyRunning?: boolean; label?: string }>(res.stdout)
       const fallback = parsed?.alreadyRunning
         ? parsed.label
           ? `Job [id:${id}] is already running: "${parsed.label.slice(0, 200)}${parsed.label.length > 200 ? '…' : ''}"`
@@ -844,7 +1499,7 @@ export function createBerthWorker(
       return {
         ok: false,
         message: errorMessage(err),
-        state: await refresh(false)
+        state: await refresh(false, { mustRunAfterInFlight: true })
       }
     }
   }
@@ -869,7 +1524,7 @@ export function createBerthWorker(
       }
       try {
         const res = await runCli(binaryPath, ['stats', '--reset', '--json'], { timeoutMs: ACTION_TIMEOUT_MS })
-        const nextState = await refresh(false)
+        const nextState = await refresh(false, { forceStats: true, mustRunAfterInFlight: true })
         if (res.exitCode !== 0) {
           return {
             ok: false,
@@ -886,7 +1541,7 @@ export function createBerthWorker(
         return {
           ok: false,
           message: errorMessage(err),
-          state: await refresh(false)
+          state: await refresh(false, { mustRunAfterInFlight: true })
         }
       }
     })
@@ -972,7 +1627,7 @@ export function createBerthWorker(
   // Command palette refresh command.
   disposables.push(
     orca.commands.register('refresh', async () => {
-      const next = await refresh(true)
+      const next = await refresh(true, { forceStats: true, mustRunAfterInFlight: true })
       return next.statusBar.text
     })
   )
@@ -992,7 +1647,7 @@ export function createBerthWorker(
   void syncSettings().then(() => {
     if (disposed) return
     restartPollTimer()
-    void refresh(true)
+    void refresh(true, { mustRunAfterInFlight: false })
   })
 
   return {

@@ -103,7 +103,7 @@ async function runAction(label: string, fn: () => Promise<ActionResult>): Promis
     const result = await fn()
     applyViewState(result.state)
     set(noticeAtom, {
-      tone: result.ok ? 'success' : 'danger',
+      tone: result.tone ?? (result.ok ? 'success' : 'danger'),
       text: result.message
     })
   } catch (err) {

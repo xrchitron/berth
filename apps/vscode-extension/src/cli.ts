@@ -191,9 +191,15 @@ export function parseStatsJson(raw: string): StatsResponse | null {
   if (!parsed || !parsed.telemetry || !parsed.shadow) {
     return null
   }
+  const learned = Array.isArray(parsed.learned) ? parsed.learned : []
+  const learnedTotalCount =
+    typeof parsed.learnedTotalCount === 'number' && Number.isFinite(parsed.learnedTotalCount)
+      ? Math.max(Math.trunc(parsed.learnedTotalCount), learned.length)
+      : learned.length
   return {
     ...parsed,
-    learned: Array.isArray(parsed.learned) ? parsed.learned : [],
+    learnedTotalCount,
+    learned,
     telemetry: {
       ...parsed.telemetry,
       recent: Array.isArray(parsed.telemetry.recent) ? parsed.telemetry.recent : []

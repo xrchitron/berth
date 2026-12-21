@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -17,13 +18,14 @@ import (
 func cmdStats(args []string) int {
 	var asJSON, reset, noDaemon bool
 	var window time.Duration
+	var limit int
 
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		name, val, hasEq := strings.Cut(arg, "=")
 		switch name {
 		case "-h", "--help":
-			fmt.Fprintln(os.Stderr, "Usage: berth stats [--json] [--reset] [--window <dur>] [--no-daemon]")
+			fmt.Fprintln(os.Stderr, "Usage: berth stats [--json] [--reset] [--window <dur>] [--limit <N>] [--no-daemon]")
 			return runner.ExitUsage
 		case "--json":
 			asJSON = true
@@ -31,6 +33,22 @@ func cmdStats(args []string) int {
 			reset = true
 		case "--no-daemon":
 			noDaemon = true
+		case "--limit":
+			raw := val
+			if !hasEq {
+				if i+1 >= len(args) {
+					fmt.Fprintln(os.Stderr, "berth stats: --limit requires a value")
+					return runner.ExitUsage
+				}
+				i++
+				raw = args[i]
+			}
+			n, err := strconv.Atoi(strings.TrimSpace(raw))
+			if err != nil || n < 0 {
+				fmt.Fprintf(os.Stderr, "berth stats: invalid --limit %q (must be a non-negative integer)\n", raw)
+				return runner.ExitUsage
+			}
+			limit = n
 		case "--window":
 			raw := val
 			if !hasEq {
@@ -72,7 +90,7 @@ func cmdStats(args []string) int {
 				return runner.ExitError
 			}
 		}
-		res := daemon.BuildStatsResponse(cfg, st, window, time.Now().UTC())
+		res := daemon.BuildStatsResponseWithLimit(cfg, st, window, limit, time.Now().UTC())
 		stats = &res
 	} else {
 		client, err := daemon.DialOrStart(cfg.HomeDir)
@@ -81,7 +99,7 @@ func cmdStats(args []string) int {
 			return runner.ExitError
 		}
 		defer client.Close()
-		stats, err = client.Stats(reset, window)
+		stats, err = client.StatsWithLimit(reset, window, limit)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "berth stats: %v\n", err)
 			return runner.ExitError
@@ -108,7 +126,11 @@ func printHumanStats(stats *daemon.StatsResponse, reset bool) {
 	if len(stats.Learned) == 0 {
 		fmt.Println("learned weights: none")
 	} else {
-		fmt.Println("learned weights:")
+		if stats.LearnedTotalCount > len(stats.Learned) {
+			fmt.Printf("learned weights (showing top %d of %d):\n", len(stats.Learned), stats.LearnedTotalCount)
+		} else {
+			fmt.Println("learned weights:")
+		}
 		tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
 		fmt.Fprintln(tw, "  COMMAND\tSAMPLES\tESTIMATE\tLAST PEAK\tSOURCE")
 		for _, item := range stats.Learned {

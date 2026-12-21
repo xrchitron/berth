@@ -35,6 +35,7 @@ type ClientMsg struct {
 	Outcome       string             `json:"outcome,omitempty"`
 	Reset         bool               `json:"reset,omitempty"`
 	WindowSec     int                `json:"windowSec,omitempty"`
+	Limit         int                `json:"limit,omitempty"`
 	ShadowEntry   *store.ShadowEntry `json:"shadowEntry,omitempty"`
 }
 
@@ -50,10 +51,13 @@ type ServerMsg struct {
 	EstimateMB     int             `json:"estimateMB,omitempty"`
 	EstimateSource string          `json:"estimateSource,omitempty"`
 	ETASec         int             `json:"etaSec,omitempty"`
-	Granted        bool            `json:"granted,omitempty"`
-	Forced         bool            `json:"forced,omitempty"`
-	AlreadyRunning bool            `json:"alreadyRunning,omitempty"`
-	NonBlocking    bool            `json:"nonBlocking,omitempty"`
+	Granted         bool            `json:"granted,omitempty"`
+	Forced          bool            `json:"forced,omitempty"`
+	AlreadyRunning  bool            `json:"alreadyRunning,omitempty"`
+	AlreadyFinished bool            `json:"alreadyFinished,omitempty"`
+	TerminalState   string          `json:"terminalState,omitempty"`
+	Outcome         string          `json:"outcome,omitempty"`
+	NonBlocking     bool            `json:"nonBlocking,omitempty"`
 	Inherited      bool            `json:"inherited,omitempty"`
 	InheritedFrom  string          `json:"inheritedFrom,omitempty"`
 	Renewed        bool            `json:"renewed,omitempty"`
@@ -167,10 +171,11 @@ type ShadowSummary struct {
 
 // StatsResponse is the JSON schema returned by `berth stats --json`.
 type StatsResponse struct {
-	Policy          string           `json:"policy"`
-	MinSamples      int              `json:"minSamples"`
-	P90SafetyMargin float64          `json:"p90SafetyMargin"`
-	Learned         []LearnedKeyStat `json:"learned"`
-	Telemetry       TelemetrySummary `json:"telemetry"`
-	Shadow          ShadowSummary    `json:"shadow"`
+	Policy            string           `json:"policy"`
+	MinSamples        int              `json:"minSamples"`
+	P90SafetyMargin   float64          `json:"p90SafetyMargin"`
+	LearnedTotalCount int              `json:"learnedTotalCount"`
+	Learned           []LearnedKeyStat `json:"learned"`
+	Telemetry         TelemetrySummary `json:"telemetry"`
+	Shadow            ShadowSummary    `json:"shadow"`
 }

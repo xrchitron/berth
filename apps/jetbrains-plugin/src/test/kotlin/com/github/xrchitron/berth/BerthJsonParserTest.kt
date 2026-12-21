@@ -154,6 +154,14 @@ class BerthJsonParserTest {
         assertEquals(false, alreadyParsed.forced)
         assertEquals(true, alreadyParsed.alreadyRunning)
         assertTrue(alreadyParsed.message.contains("already running"))
+
+        val finishedOkRaw = """{"action":"force","ok":false,"id":57,"label":"api: test","alreadyFinished":true,"terminalState":"completed","outcome":"ok","message":"job \"api: test\" [id:57] already finished (ok, 4s ago)"}"""
+        val finishedOkParsed = BerthJsonParser.parseQueueActionResponse(finishedOkRaw)
+        assertNotNull(finishedOkParsed)
+        assertEquals(false, finishedOkParsed!!.ok)
+        assertEquals(true, finishedOkParsed.alreadyFinished)
+        assertEquals("completed", finishedOkParsed.terminalState)
+        assertEquals("ok", finishedOkParsed.outcome)
     }
 
     @Test
@@ -193,6 +201,7 @@ class BerthJsonParserTest {
               "policy": "learned",
               "minSamples": 3,
               "p90SafetyMargin": 1.1,
+              "learnedTotalCount": 683,
               "learned": [
                 {
                   "key": "k1",
@@ -225,7 +234,25 @@ class BerthJsonParserTest {
         val stats = BerthJsonParser.parseStatsResponse(statsRaw)
         assertNotNull(stats)
         assertEquals(1, stats!!.learned.size)
+        assertEquals(683, stats.learnedTotalCount)
         assertEquals(96.5, stats.telemetry.coveragePct, 0.01)
+
+        val statsRecorded = ArrayList<List<String>>()
+        val statsClient = BerthCliClient(
+            env = mapOf("BERTH_HOME" to "/tmp/berth-jb-test"),
+            osName = "Mac OS X",
+            osArch = "aarch64",
+            userHome = "/Users/dev",
+            isExecutableFn = { true },
+            execFn = { _, args, _, _ ->
+                statsRecorded.add(args)
+                ExecResult(stdout = statsRaw, stderr = "", exitCode = 0)
+            }
+        )
+        val fetchedStats = statsClient.fetchStats("/usr/local/bin/berth")
+        assertNotNull(fetchedStats)
+        assertEquals(683, fetchedStats!!.learnedTotalCount)
+        assertEquals(listOf("stats", "--json", "--limit", "200"), statsRecorded[0])
 
         val doctorRaw = """
             {
@@ -260,5 +287,122 @@ class BerthJsonParserTest {
 
         val ver = BerthJsonParser.parseVersionInfo("""{"version":"0.1.0","goos":"darwin","goarch":"arm64"}""")
         assertEquals("0.1.0", ver?.version)
+    }
+
+    @Test
+    fun `falls back to stats --json when legacy binary rejects --limit and resets cache on binary path or version change`() {
+        val legacyStatsRaw = """
+            {
+              "policy": "learned",
+              "minSamples": 3,
+              "p90SafetyMargin": 1.1,
+              "learned": [
+                {
+                  "key": "k1",
+                  "display": "berth · go test",
+                  "label": "go test",
+                  "sampleCount": 5,
+                  "estimateMB": 1024,
+                  "estimateSource": "learned-p90",
+                  "lastPeakMB": 920
+                }
+              ],
+              "telemetry": {
+                "totalRuns": 5,
+                "learnedRuns": 4,
+                "staticRuns": 1,
+                "coveragePct": 96.5,
+                "avgErrorMB": 35,
+                "totalWaitMs": 4000,
+                "criticalExcursions": 0,
+                "recent": []
+              },
+              "shadow": {
+                "totalRuns": 0,
+                "coveragePct": 0,
+                "wouldWaitCount": 0,
+                "recent": []
+              }
+            }
+        """.trimIndent()
+
+        var reportedVersion = "0.1.4"
+        val statsInvocations = ArrayList<Pair<String, List<String>>>()
+
+        val client = BerthCliClient(
+            env = mapOf("BERTH_HOME" to "/tmp/berth-jb-legacy"),
+            osName = "Mac OS X",
+            osArch = "aarch64",
+            userHome = "/Users/dev",
+            isExecutableFn = { true },
+            execFn = { bin, args, _, _ ->
+                if (args.firstOrNull() == "version") {
+                    ExecResult(
+                        stdout = """{"version":"$reportedVersion","goos":"darwin","goarch":"arm64"}""",
+                        stderr = "",
+                        exitCode = 0
+                    )
+                } else if (args.firstOrNull() == "stats") {
+                    statsInvocations.add(Pair(bin, args))
+                    if (args.contains("--limit") && reportedVersion == "0.1.4") {
+                        ExecResult(
+                            stdout = "",
+                            stderr = "berth stats: unexpected argument \"--limit\"\n",
+                            exitCode = 2
+                        )
+                    } else {
+                        ExecResult(stdout = legacyStatsRaw, stderr = "", exitCode = 0)
+                    }
+                } else {
+                    ExecResult(stdout = "{}", stderr = "", exitCode = 0)
+                }
+            }
+        )
+
+        // 1. Legacy v0.1.4 binary rejects --limit -> retries immediately with ["stats", "--json"].
+        client.inspectBinary("/legacy/bin/berth")
+        val first = client.fetchStats("/legacy/bin/berth")
+        assertNotNull(first)
+        assertEquals(1, first!!.learnedTotalCount)
+        assertEquals(
+            listOf(
+                Pair("/legacy/bin/berth", listOf("stats", "--json", "--limit", "200")),
+                Pair("/legacy/bin/berth", listOf("stats", "--json"))
+            ),
+            statsInvocations
+        )
+
+        // 2. Subsequent poll on same binary + version uses cache and skips --limit directly.
+        statsInvocations.clear()
+        val second = client.fetchStats("/legacy/bin/berth")
+        assertNotNull(second)
+        assertEquals(
+            listOf(Pair("/legacy/bin/berth", listOf("stats", "--json"))),
+            statsInvocations
+        )
+
+        // 3. Switching binaryPath resets cache and tries --limit 200 again.
+        statsInvocations.clear()
+        reportedVersion = "0.1.5"
+        val third = client.fetchStats("/upgraded/bin/berth")
+        assertNotNull(third)
+        assertEquals(
+            listOf(Pair("/upgraded/bin/berth", listOf("stats", "--json", "--limit", "200"))),
+            statsInvocations
+        )
+
+        // 4. In-place upgrade of the same binaryPath (detected via inspectBinary) also re-enables --limit 200.
+        reportedVersion = "0.1.4"
+        client.inspectBinary("/in-place/bin/berth")
+        client.fetchStats("/in-place/bin/berth")
+        statsInvocations.clear()
+        reportedVersion = "0.1.5"
+        client.inspectBinary("/in-place/bin/berth")
+        val fourth = client.fetchStats("/in-place/bin/berth")
+        assertNotNull(fourth)
+        assertEquals(
+            listOf(Pair("/in-place/bin/berth", listOf("stats", "--json", "--limit", "200"))),
+            statsInvocations
+        )
     }
 }

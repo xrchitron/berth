@@ -4,9 +4,13 @@ import { PLUGIN_VERSION } from './install'
 import {
   candidateBinaryPaths,
   candidateOrcaCliPaths,
+  compactViewStateForPanel,
   createBerthWorker,
   findBerthBinary,
   findOrcaCli,
+  PANEL_STATE_MAX_BYTES,
+  STATS_LEARNED_LIMIT,
+  STATS_REFRESH_INTERVAL_MS,
   type BerthWorkerController,
   type ExecResult,
   type WorkerRuntimeDeps
@@ -540,8 +544,66 @@ describe('agent.tool.before hook delegation', () => {
           if (args[0] === 'queue' && args[1] === 'force' && args[3] === '57') {
             return {
               exitCode: 1,
-              stdout: '',
+              stdout: JSON.stringify({
+                ok: false,
+                action: 'force',
+                id: 57,
+                label: 'api: test',
+                alreadyFinished: true,
+                terminalState: 'completed',
+                outcome: 'ok',
+                message: 'job "api: test" [id:57] already finished (ok, 4s ago)'
+              }),
               stderr: 'berth queue force: job "api: test" [id:57] already finished (ok, 4s ago)\n'
+            }
+          }
+          if (args[0] === 'queue' && args[1] === 'force' && args[3] === '59') {
+            return {
+              exitCode: 1,
+              stdout: '',
+              stderr: 'berth queue force: job "api: legacy" [id:59] already finished (ok, 3s ago)\n'
+            }
+          }
+          if (args[0] === 'queue' && args[1] === 'force' && args[3] === '60') {
+            return {
+              exitCode: 1,
+              stdout: JSON.stringify({
+                ok: false,
+                action: 'force',
+                id: 60,
+                label: 'api: broken',
+                alreadyFinished: true,
+                terminalState: 'completed',
+                outcome: 'failed',
+                message: 'job "api: broken" [id:60] already finished (failed, 2s ago)'
+              }),
+              stderr: 'berth queue force: job "api: broken" [id:60] already finished (failed, 2s ago)\n'
+            }
+          }
+          if (args[0] === 'queue' && args[1] === 'bump' && args[3] === '61') {
+            return {
+              exitCode: 1,
+              stdout: JSON.stringify({
+                ok: false,
+                action: 'bump',
+                id: 61,
+                label: 'api: canceled',
+                alreadyFinished: true,
+                terminalState: 'canceled',
+                message: 'job "api: canceled" [id:61] was canceled before starting (5s ago)'
+              }),
+              stderr: 'berth queue bump: job "api: canceled" [id:61] was canceled before starting (5s ago)\n'
+            }
+          }
+          if (args[0] === 'queue' && args[1] === 'force' && args[3] === '62') {
+            return {
+              exitCode: 1,
+              stdout: JSON.stringify({
+                ok: false,
+                action: 'force',
+                message: 'no queued job with id 62'
+              }),
+              stderr: 'berth queue force: no queued job with id 62\n'
             }
           }
           return { exitCode: 1, stdout: '', stderr: 'unexpected' }
@@ -561,11 +623,576 @@ describe('agent.tool.before hook delegation', () => {
 
     const forceFinished = await worker.request('berth.forceWaiter', { id: 57 })
     assert.equal(forceFinished.ok, false)
+    assert.equal(forceFinished.tone, 'neutral')
     assert.match(forceFinished.message, /already finished/)
+
+    const forceLegacyFinished = await worker.request('berth.forceWaiter', { id: 59 })
+    assert.equal(forceLegacyFinished.ok, false)
+    assert.equal(forceLegacyFinished.tone, 'neutral')
+    assert.match(forceLegacyFinished.message, /already finished/)
+
+    const forceFailed = await worker.request('berth.forceWaiter', { id: 60 })
+    assert.equal(forceFailed.ok, false)
+    assert.equal(forceFailed.tone, 'danger')
+    assert.match(forceFailed.message, /failed/)
+
+    const bumpCanceled = await worker.request('berth.bumpWaiter', { id: 61 })
+    assert.equal(bumpCanceled.ok, false)
+    assert.equal(bumpCanceled.tone, 'danger')
+    assert.match(bumpCanceled.message, /canceled/)
+
+    const forceMissing = await worker.request('berth.forceWaiter', { id: 62 })
+    assert.equal(forceMissing.ok, false)
+    assert.equal(forceMissing.tone, 'danger')
 
     const forceLongAlready = await worker.request('berth.forceWaiter', { id: 58 })
     assert.equal(forceLongAlready.ok, true)
     assert.match(forceLongAlready.message, /already running/i)
     assert.ok(forceLongAlready.message.length <= 400)
+  })
+})
+
+describe('panel state compaction, poll decoupling & view freshness', () => {
+  test('compacts 1,000+ multi-KB UTF-8 learned entries and oversized telemetry under 192 KiB while preserving learnedTotalCount', () => {
+    const busy = makeBusyQueueState()
+    const multiKbCmd = `sh -c set -e\n${'🚀測試ビルド && go test ./... && '.repeat(80)}`
+    const hugeLearned = Array.from({ length: 1100 }, (_, i) => ({
+      key: `git:/repos/monorepo-${i}/.git\n.\n${multiKbCmd}--shard=${i}`,
+      display: `monorepo-${i} · ${multiKbCmd}--shard=${i}`,
+      label: `${multiKbCmd}--shard=${i}`,
+      sampleCount: 1100 - i,
+      estimateMB: 2048,
+      estimateSource: 'learned-p90',
+      lastPeakMB: 1800,
+      avgDurationMs: 12000,
+      lastSeen: new Date().toISOString()
+    }))
+    const hugeTelemetry = Array.from({ length: 30 }, (_, i) => ({
+      timestamp: new Date(Date.now() - i * 1000).toISOString(),
+      label: `run-${i}: ${multiKbCmd}`,
+      key: `key-${i}: ${multiKbCmd}`,
+      policy: 'learned',
+      estimateMB: 2048,
+      estimateSource: 'learned-p90',
+      peakMB: 1700,
+      waitMs: 500,
+      durationMs: 4000,
+      exitCode: 0,
+      outcome: 'ok'
+    }))
+
+    const oversized = {
+      ...busy,
+      status: {
+        ...busy.status!,
+        testProcesses: [{ pid: 100, elapsed: '01:00', command: multiKbCmd }],
+        composeProjects: [{ project: 'stack', containers: 5, oldestStatus: 'Up 1 hour' }]
+      },
+      stats: {
+        ...busy.stats!,
+        learnedTotalCount: 1100,
+        learned: hugeLearned,
+        telemetry: {
+          ...busy.stats!.telemetry,
+          recent: hugeTelemetry
+        }
+      }
+    }
+
+    const rawBytes = Buffer.byteLength(JSON.stringify(oversized), 'utf8')
+    assert.ok(rawBytes > 1024 * 1024, `expected oversized input > 1 MiB, got ${rawBytes}`)
+
+    const compacted = compactViewStateForPanel(oversized)
+    const compactedBytes = Buffer.byteLength(JSON.stringify(compacted), 'utf8')
+    assert.ok(
+      compactedBytes <= PANEL_STATE_MAX_BYTES,
+      `compacted payload ${compactedBytes} bytes exceeds ${PANEL_STATE_MAX_BYTES}`
+    )
+    assert.equal(compacted.stats?.learnedTotalCount, 1100)
+    assert.ok((compacted.stats?.learned.length ?? 0) <= STATS_LEARNED_LIMIT)
+    assert.ok((compacted.stats?.learned.length ?? 0) > 0)
+    assert.equal(compacted.stats?.telemetry.recent.length, 10)
+    assert.equal(compacted.stats?.telemetry.recent[0].key, '')
+    assert.equal(compacted.status?.testProcesses, undefined)
+    assert.equal(compacted.status?.composeProjects, undefined)
+    assert.equal(compacted.status?.running[0].key, undefined)
+    assert.equal(compacted.stats?.learned[0].label, '')
+    assert.ok(!compacted.stats!.learned[0].display.includes('\n'))
+
+    // Tight byte budget forces progressive trimming of learned entries while preserving learnedTotalCount.
+    const tightMax = 8 * 1024
+    const tight = compactViewStateForPanel(oversized, tightMax)
+    const tightBytes = Buffer.byteLength(JSON.stringify(tight), 'utf8')
+    assert.ok(tightBytes <= tightMax, `tight payload ${tightBytes} exceeds ${tightMax}`)
+    assert.equal(tight.stats?.learnedTotalCount, 1100)
+  })
+
+  test('decouples stats from idle 5s polls, refreshes stats on job completion or 60s cadence, and refreshes stale berth.view.get', async () => {
+    const busy = makeBusyQueueState()
+    const idle = {
+      ...busy.status!,
+      heldMB: 0,
+      remainingMB: busy.status!.budgetMB,
+      running: [],
+      waiting: []
+    }
+    let currentTime = 1_700_000_000_000
+    let currentStatus = busy.status!
+    const calls: string[][] = []
+
+    const host = mockHost({
+      capabilities: ['settings:own'],
+      settings: { enableOrcaHook: true, pollIntervalMs: 5000 }
+    })
+
+    worker = await mountWorker(
+      makeWorkerModule({
+        env: { BERTH_HOME: '/tmp/berth-decouple' },
+        platform: 'darwin',
+        arch: 'arm64',
+        homedir: () => '/Users/dev',
+        now: () => currentTime,
+        isExecutable: (p) => p === '/tmp/berth-decouple/bin/berth',
+        exec: async (_bin, args): Promise<ExecResult> => {
+          calls.push([...args])
+          if (args[0] === 'version') {
+            return { exitCode: 0, stdout: JSON.stringify({ version: PLUGIN_VERSION }), stderr: '' }
+          }
+          if (args[0] === 'status') {
+            return { exitCode: 0, stdout: JSON.stringify(currentStatus), stderr: '' }
+          }
+          if (args[0] === 'stats') {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({ ...busy.stats!, learnedTotalCount: 683 }),
+              stderr: ''
+            }
+          }
+          if (args[0] === 'doctor') {
+            return { exitCode: 0, stdout: JSON.stringify(busy.doctor), stderr: '' }
+          }
+          return { exitCode: 1, stdout: '', stderr: 'unexpected' }
+        }
+      }),
+      { host }
+    )
+
+    // Initial load calls status, stats --json --limit 200, and doctor.
+    const initial = await worker.request('berth.view.get')
+    assert.equal(initial.stats?.learnedTotalCount, 683)
+    const statsCallsAfterInit = calls.filter((c) => c[0] === 'stats')
+    assert.equal(statsCallsAfterInit.length, 1)
+    assert.deepEqual(statsCallsAfterInit[0], ['stats', '--json', '--limit', String(STATS_LEARNED_LIMIT)])
+
+    // Fresh berth.view.get (2s later < 5s pollIntervalMs) uses cache with no extra CLI calls.
+    currentTime += 2000
+    const countBeforeFreshGet = calls.length
+    await worker.request('berth.view.get')
+    assert.equal(calls.length, countBeforeFreshGet)
+
+    // Idle/steady 5s poll runs status only — skips stats and doctor.
+    currentTime += 3000
+    const statsBeforeIdlePoll = calls.filter((c) => c[0] === 'stats').length
+    const statusBeforeIdlePoll = calls.filter((c) => c[0] === 'status').length
+    await controller!.refresh(false)
+    assert.equal(calls.filter((c) => c[0] === 'status').length, statusBeforeIdlePoll + 1)
+    assert.equal(calls.filter((c) => c[0] === 'stats').length, statsBeforeIdlePoll)
+
+    // Stale berth.view.get (6s >= 5s pollIntervalMs) triggers refresh(false) (status only when unchanged).
+    currentTime += 6000
+    const statusBeforeStaleGet = calls.filter((c) => c[0] === 'status').length
+    const statsBeforeStaleGet = calls.filter((c) => c[0] === 'stats').length
+    await worker.request('berth.view.get')
+    assert.equal(calls.filter((c) => c[0] === 'status').length, statusBeforeStaleGet + 1)
+    assert.equal(calls.filter((c) => c[0] === 'stats').length, statsBeforeStaleGet)
+
+    // When running job finishes (busy -> idle), next poll triggers stats --json --limit 200.
+    currentTime += 5000
+    currentStatus = idle
+    const statsBeforeFinish = calls.filter((c) => c[0] === 'stats').length
+    await controller!.refresh(false)
+    assert.equal(calls.filter((c) => c[0] === 'stats').length, statsBeforeFinish + 1)
+
+    // Another idle 5s poll skips stats again.
+    currentTime += 5000
+    const statsAfterFinish = calls.filter((c) => c[0] === 'stats').length
+    await controller!.refresh(false)
+    assert.equal(calls.filter((c) => c[0] === 'stats').length, statsAfterFinish)
+
+    // After 60s cadence, stats is refreshed automatically.
+    currentTime += STATS_REFRESH_INTERVAL_MS
+    await controller!.refresh(false)
+    assert.equal(calls.filter((c) => c[0] === 'stats').length, statsAfterFinish + 1)
+  })
+
+  test('serializes slow in-flight 5s status poll with concurrent berth.refresh so fresh stats are never clobbered', async () => {
+    const busy = makeBusyQueueState()
+    let currentTime = 1_700_000_000_000
+    let statsSampleTotal = 10
+    let inFlightStatusCalls = 0
+    let maxConcurrentStatusCalls = 0
+    let releaseSlowPollStatus: (() => void) | null = null
+    let slowPollArmed = false
+    let slowPollEntered!: () => void
+    const slowPollEnteredPromise = new Promise<void>((res) => {
+      slowPollEntered = res
+    })
+
+    const host = mockHost({
+      capabilities: ['settings:own'],
+      settings: { enableOrcaHook: true, pollIntervalMs: 5000 }
+    })
+
+    worker = await mountWorker(
+      makeWorkerModule({
+        env: { BERTH_HOME: '/tmp/berth-serialize-poll' },
+        platform: 'darwin',
+        arch: 'arm64',
+        homedir: () => '/Users/dev',
+        now: () => currentTime,
+        isExecutable: (p) => p === '/tmp/berth-serialize-poll/bin/berth',
+        exec: async (_bin, args): Promise<ExecResult> => {
+          if (args[0] === 'version') {
+            return { exitCode: 0, stdout: JSON.stringify({ version: PLUGIN_VERSION }), stderr: '' }
+          }
+          if (args[0] === 'status') {
+            inFlightStatusCalls++
+            maxConcurrentStatusCalls = Math.max(maxConcurrentStatusCalls, inFlightStatusCalls)
+            try {
+              if (slowPollArmed) {
+                slowPollArmed = false
+                slowPollEntered()
+                await new Promise<void>((res) => {
+                  releaseSlowPollStatus = res
+                })
+              }
+              return { exitCode: 0, stdout: JSON.stringify(busy.status), stderr: '' }
+            } finally {
+              inFlightStatusCalls--
+            }
+          }
+          if (args[0] === 'stats') {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({ ...busy.stats!, learnedTotalCount: statsSampleTotal }),
+              stderr: ''
+            }
+          }
+          if (args[0] === 'doctor') {
+            return { exitCode: 0, stdout: JSON.stringify(busy.doctor), stderr: '' }
+          }
+          return { exitCode: 1, stdout: '', stderr: 'unexpected' }
+        }
+      }),
+      { host }
+    )
+
+    // Complete initial refresh (learnedTotalCount = 10).
+    const initial = await worker.request('berth.view.get')
+    assert.equal(initial.stats?.learnedTotalCount, 10)
+
+    // Start a slow 5s status-only poll (`forceStats: false`) while stats has updated upstream to 99.
+    currentTime += 5000
+    statsSampleTotal = 99
+    slowPollArmed = true
+    const pollPromise = controller!.refresh(false)
+    await slowPollEnteredPromise
+
+    // Trigger explicit `berth.refresh` (`forceStats: true`) while the 5s status-only poll is still in flight.
+    const manualRefreshPromise = worker.request('berth.refresh', { includeDoctor: false })
+
+    // Give microtasks a chance to run; manual refresh must queue rather than running concurrently.
+    await Promise.resolve()
+    assert.equal(maxConcurrentStatusCalls, 1, 'performRefresh must never run concurrently')
+
+    // Let the slow status-only poll finish; the queued forced refresh runs immediately afterwards.
+    releaseSlowPollStatus!()
+    const [, refreshedView] = await Promise.all([pollPromise, manualRefreshPromise])
+
+    assert.equal(maxConcurrentStatusCalls, 1)
+    assert.equal(refreshedView.stats?.learnedTotalCount, 99)
+    assert.equal(controller!.getState().stats?.learnedTotalCount, 99)
+
+    const statePosts = worker.posts.filter((p) => p.event === 'berth.state')
+    assert.ok(statePosts.length >= 2)
+    const lastPostedState = statePosts[statePosts.length - 1].payload as typeof refreshedView
+    assert.equal(lastPostedState.stats?.learnedTotalCount, 99)
+  })
+
+  test('runs a post-reset refresh after in-flight forced refresh when berth.resetStats completes', async () => {
+    const busy = makeBusyQueueState()
+    let currentTime = 1_700_000_000_000
+    let isReset = false
+    let releasePreResetStats: (() => void) | null = null
+    let armSlowStats = false
+    let slowStatsEntered!: () => void
+    const slowStatsEnteredPromise = new Promise<void>((res) => {
+      slowStatsEntered = res
+    })
+    const events: string[] = []
+
+    const host = mockHost({
+      capabilities: ['settings:own'],
+      settings: { enableOrcaHook: true, pollIntervalMs: 5000 }
+    })
+
+    worker = await mountWorker(
+      makeWorkerModule({
+        env: { BERTH_HOME: '/tmp/berth-serialize-reset' },
+        platform: 'darwin',
+        arch: 'arm64',
+        homedir: () => '/Users/dev',
+        now: () => currentTime,
+        isExecutable: (p) => p === '/tmp/berth-serialize-reset/bin/berth',
+        exec: async (_bin, args): Promise<ExecResult> => {
+          if (args[0] === 'version') {
+            return { exitCode: 0, stdout: JSON.stringify({ version: PLUGIN_VERSION }), stderr: '' }
+          }
+          if (args[0] === 'status') {
+            return { exitCode: 0, stdout: JSON.stringify(busy.status), stderr: '' }
+          }
+          if (args[0] === 'stats' && args.includes('--reset')) {
+            isReset = true
+            events.push('stats:reset')
+            return { exitCode: 0, stdout: '{}', stderr: '' }
+          }
+          if (args[0] === 'stats') {
+            const snapshotReset = isReset
+            events.push(snapshotReset ? 'stats:fetch:post-reset' : 'stats:fetch:pre-reset')
+            if (armSlowStats) {
+              armSlowStats = false
+              slowStatsEntered()
+              await new Promise<void>((res) => {
+                releasePreResetStats = res
+              })
+            }
+            const payload = snapshotReset
+              ? {
+                  ...busy.stats!,
+                  learnedTotalCount: 0,
+                  learned: []
+                }
+              : {
+                  ...busy.stats!,
+                  learnedTotalCount: busy.stats!.learned.length,
+                  learned: busy.stats!.learned
+                }
+            return { exitCode: 0, stdout: JSON.stringify(payload), stderr: '' }
+          }
+          if (args[0] === 'doctor') {
+            return { exitCode: 0, stdout: JSON.stringify(busy.doctor), stderr: '' }
+          }
+          return { exitCode: 1, stdout: '', stderr: 'unexpected' }
+        }
+      }),
+      { host }
+    )
+
+    const initial = await worker.request('berth.view.get')
+    assert.ok((initial.stats?.learned.length ?? 0) > 0)
+    events.length = 0
+
+    // Start a forced refresh BEFORE `berth.resetStats` runs; hold it inside its pre-reset stats fetch.
+    currentTime += 1000
+    armSlowStats = true
+    const inFlightForced = worker.request('berth.refresh', { includeDoctor: false })
+    await slowStatsEnteredPromise
+
+    // Now invoke `berth.resetStats`: `stats --reset` finishes while `inFlightForced` is still running.
+    const resetPromise = worker.request('berth.resetStats')
+    // Let `stats --reset` complete and enqueue its post-mutation refresh before releasing `inFlightForced`.
+    await new Promise((res) => setTimeout(res, 10))
+    assert.ok(events.includes('stats:reset'))
+
+    releasePreResetStats!()
+    const [, resetResult] = await Promise.all([inFlightForced, resetPromise])
+
+    assert.equal(resetResult.ok, true)
+    assert.equal(resetResult.state.stats?.learned.length, 0)
+    assert.equal(resetResult.state.stats?.learnedTotalCount, 0)
+    assert.equal(controller!.getState().stats?.learned.length, 0)
+
+    const resetIdx = events.indexOf('stats:reset')
+    const postResetFetchIdx = events.indexOf('stats:fetch:post-reset')
+    assert.ok(postResetFetchIdx > resetIdx, `expected post-reset stats fetch after reset, got ${events.join(' -> ')}`)
+
+    const statePosts = worker.posts.filter((p) => p.event === 'berth.state')
+    const lastPosted = statePosts[statePosts.length - 1].payload as typeof initial
+    assert.equal(lastPosted.stats?.learned.length, 0)
+    assert.equal(lastPosted.stats?.learnedTotalCount, 0)
+  })
+
+  test('falls back to stats --json when legacy binary rejects --limit, caches capability per binary/daemon version, and avoids 5s tight retry loops on stats error', async () => {
+    const busy = makeBusyQueueState()
+    const idle = {
+      ...busy.status!,
+      heldMB: 0,
+      remainingMB: busy.status!.budgetMB,
+      running: [],
+      waiting: []
+    }
+    let currentTime = 1_700_000_000_000
+    let binaryVersion = '0.1.4'
+    let daemonVersion = '0.1.4'
+    let failAllStats = false
+    let currentStatus = busy.status!
+    const statsArgsCalls: string[][] = []
+
+    const legacyLearned = Array.from({ length: 260 }, (_, i) => ({
+      key: `git:/repos/app/.git\n.\nnpm test -- shard-${i}`,
+      display: `app · npm test -- shard-${i}`,
+      label: `npm test -- shard-${i}`,
+      sampleCount: 300 - i,
+      estimateMB: 1536,
+      estimateSource: 'learned-p90',
+      lastPeakMB: 1200,
+      avgDurationMs: 4000,
+      lastSeen: new Date().toISOString()
+    }))
+
+    const host = mockHost({
+      capabilities: ['settings:own'],
+      settings: { enableOrcaHook: true, pollIntervalMs: 5000 }
+    })
+
+    worker = await mountWorker(
+      makeWorkerModule({
+        env: { BERTH_HOME: '/tmp/berth-legacy-limit' },
+        platform: 'darwin',
+        arch: 'arm64',
+        homedir: () => '/Users/dev',
+        now: () => currentTime,
+        isExecutable: (p) => p === '/tmp/berth-legacy-limit/bin/berth',
+        exec: async (_bin, args): Promise<ExecResult> => {
+          if (args[0] === 'version') {
+            return { exitCode: 0, stdout: JSON.stringify({ version: binaryVersion }), stderr: '' }
+          }
+          if (args[0] === 'status') {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({ ...currentStatus, daemonVersion }),
+              stderr: ''
+            }
+          }
+          if (args[0] === 'stats') {
+            statsArgsCalls.push([...args])
+            if (failAllStats) {
+              return { exitCode: 1, stdout: '', stderr: 'berth stats: corrupted store' }
+            }
+            if (args.includes('--limit') && binaryVersion === '0.1.4') {
+              return {
+                exitCode: 2,
+                stdout: '',
+                stderr: 'flag provided but not defined: -limit\n'
+              }
+            }
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                ...busy.stats!,
+                learnedTotalCount: args.includes('--limit') ? 260 : undefined,
+                learned: args.includes('--limit') ? legacyLearned.slice(0, STATS_LEARNED_LIMIT) : legacyLearned
+              }),
+              stderr: ''
+            }
+          }
+          if (args[0] === 'doctor') {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({ ...busy.doctor!, version: daemonVersion }),
+              stderr: ''
+            }
+          }
+          return { exitCode: 1, stdout: '', stderr: 'unexpected' }
+        }
+      }),
+      { host }
+    )
+
+    // 1. Initial refresh on v0.1.4 tries --limit 200, gets exit 2, immediately retries ['stats', '--json'], and compacts < 192 KiB.
+    const initial = await worker.request('berth.view.get')
+    assert.deepEqual(statsArgsCalls, [
+      ['stats', '--json', '--limit', String(STATS_LEARNED_LIMIT)],
+      ['stats', '--json']
+    ])
+    assert.equal(initial.stats?.learnedTotalCount, 260)
+    assert.equal(initial.stats?.learned.length, STATS_LEARNED_LIMIT)
+    assert.ok(Buffer.byteLength(JSON.stringify(initial), 'utf8') <= PANEL_STATE_MAX_BYTES)
+
+    // 2. Subsequent 60s refresh on same v0.1.4 binary uses cached capability and skips --limit directly.
+    statsArgsCalls.length = 0
+    currentTime += STATS_REFRESH_INTERVAL_MS
+    await controller!.refresh(false)
+    assert.deepEqual(statsArgsCalls, [['stats', '--json']])
+
+    // 3. Upgrading binary/daemon to 0.1.5 automatically re-enables --limit 200.
+    statsArgsCalls.length = 0
+    binaryVersion = '0.1.5'
+    daemonVersion = '0.1.5'
+    currentTime += STATS_REFRESH_INTERVAL_MS
+    const upgraded = await controller!.refresh(false)
+    assert.deepEqual(statsArgsCalls, [['stats', '--json', '--limit', String(STATS_LEARNED_LIMIT)]])
+    assert.equal(upgraded.stats?.learnedTotalCount, 260)
+
+    // 4. Genuine stats CLI failure when state.stats === null does NOT cause a 5s tight retry loop.
+    statsArgsCalls.length = 0
+    failAllStats = true
+    currentStatus = busy.status!
+    // Simulate missing -> present reset so state.stats starts null with failing stats CLI.
+    const hostFail = mockHost({
+      capabilities: ['settings:own'],
+      settings: { enableOrcaHook: true, pollIntervalMs: 5000 }
+    })
+    await worker.deactivate()
+    controller?.dispose()
+    worker = await mountWorker(
+      makeWorkerModule({
+        env: { BERTH_HOME: '/tmp/berth-legacy-limit' },
+        platform: 'darwin',
+        arch: 'arm64',
+        homedir: () => '/Users/dev',
+        now: () => currentTime,
+        isExecutable: (p) => p === '/tmp/berth-legacy-limit/bin/berth',
+        exec: async (_bin, args): Promise<ExecResult> => {
+          if (args[0] === 'version') {
+            return { exitCode: 0, stdout: JSON.stringify({ version: PLUGIN_VERSION }), stderr: '' }
+          }
+          if (args[0] === 'status') {
+            return { exitCode: 0, stdout: JSON.stringify(currentStatus), stderr: '' }
+          }
+          if (args[0] === 'stats') {
+            statsArgsCalls.push([...args])
+            return { exitCode: 1, stdout: '', stderr: 'berth stats: store locked' }
+          }
+          if (args[0] === 'doctor') {
+            return { exitCode: 0, stdout: JSON.stringify(busy.doctor), stderr: '' }
+          }
+          return { exitCode: 1, stdout: '', stderr: 'unexpected' }
+        }
+      }),
+      { host: hostFail }
+    )
+
+    const failedInitial = await worker.request('berth.view.get')
+    assert.equal(failedInitial.stats, null)
+    assert.equal(statsArgsCalls.length, 1)
+
+    // Passive 5s polls do NOT re-spawn failing stats while < 60s has elapsed.
+    currentTime += 5000
+    await controller!.refresh(false)
+    currentTime += 5000
+    await controller!.refresh(false)
+    assert.equal(statsArgsCalls.length, 1, '5s polls must not tight-loop failing stats')
+
+    // Job completion still triggers a retry immediately.
+    currentTime += 5000
+    currentStatus = idle
+    await controller!.refresh(false)
+    assert.equal(statsArgsCalls.length, 2, 'job completion should retry stats')
+
+    // 60s cadence also retries stats.
+    currentTime += STATS_REFRESH_INTERVAL_MS
+    await controller!.refresh(false)
+    assert.equal(statsArgsCalls.length, 3, '60s cadence should retry stats')
   })
 })

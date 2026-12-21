@@ -21,10 +21,43 @@ class BerthCliClient(
     private val isExecutableFn: (String) -> Boolean = ::defaultIsExecutable,
     private val execFn: (String, List<String>, Map<String, String>, Long) -> ExecResult = ::defaultExec
 ) {
+    private data class StatsLimitCacheKey(
+        val binaryPath: String,
+        val version: String?
+    )
+
+    @Volatile
+    private var lastInspectedVersionByPath: Pair<String, String?>? = null
+
+    @Volatile
+    private var statsLimitUnsupportedFor: StatsLimitCacheKey? = null
+
     companion object {
         const val CLI_TIMEOUT_MS = 8_000L
         const val ACTION_TIMEOUT_MS = 30_000L
+        private const val STATS_LEARNED_LIMIT_COUNT = 200
+        private const val STATS_LEARNED_LIMIT = "200"
         private const val MAX_OUTPUT_BYTES = 4 * 1024 * 1024
+        private val UNSUPPORTED_LIMIT_PATTERN = Regex(
+            "(flag provided but not defined|unknown (flag|option)|unexpected argument|unrecognized option)[^\\n]*limit",
+            RegexOption.IGNORE_CASE
+        )
+        private val INVALID_LIMIT_VALUE_PATTERN = Regex(
+            "invalid --limit|--limit requires",
+            RegexOption.IGNORE_CASE
+        )
+
+        internal fun isExplicitStatsLimitError(res: ExecResult): Boolean {
+            val combined = "${res.stderr}\n${res.stdout}"
+            return UNSUPPORTED_LIMIT_PATTERN.containsMatchIn(combined)
+        }
+
+        internal fun isUnsupportedStatsLimitError(res: ExecResult): Boolean {
+            if (res.exitCode == 0) return false
+            if (isExplicitStatsLimitError(res)) return true
+            val combined = "${res.stderr}\n${res.stdout}"
+            return res.exitCode == 2 && !INVALID_LIMIT_VALUE_PATTERN.containsMatchIn(combined)
+        }
 
         fun defaultIsExecutable(filePath: String): Boolean {
             return try {
@@ -193,6 +226,7 @@ class BerthCliClient(
             )
         }
         if (binaryPath.isNullOrBlank()) {
+            statsLimitUnsupportedFor = null
             return BinaryState(
                 status = BinaryStatus.MISSING,
                 path = null,
@@ -214,6 +248,17 @@ class BerthCliClient(
             }
         } catch (_: Exception) {
             null
+        }
+
+        lastInspectedVersionByPath = Pair(binaryPath, version)
+        val cachedUnsupported = statsLimitUnsupportedFor
+        if (cachedUnsupported != null &&
+            cachedUnsupported.binaryPath == binaryPath &&
+            cachedUnsupported.version != null &&
+            version != null &&
+            cachedUnsupported.version != version
+        ) {
+            statsLimitUnsupportedFor = null
         }
 
         val cmp = compareVersions(version, PLUGIN_VERSION)
@@ -243,10 +288,53 @@ class BerthCliClient(
         }
     }
 
+    private fun parseBoundedStats(raw: String): StatsResponse? {
+        val parsed = BerthJsonParser.parseStatsResponse(raw) ?: return null
+        return if (parsed.learned.size > STATS_LEARNED_LIMIT_COUNT) {
+            parsed.copy(
+                learned = parsed.learned.take(STATS_LEARNED_LIMIT_COUNT),
+                learnedTotalCount = parsed.learnedTotalCount
+            )
+        } else {
+            parsed
+        }
+    }
+
     fun fetchStats(binaryPath: String, configuredBerthHome: String = ""): StatsResponse? {
         return try {
-            val res = execFn(binaryPath, listOf("stats", "--json"), buildExecEnv(configuredBerthHome), CLI_TIMEOUT_MS)
-            if (res.exitCode == 0) BerthJsonParser.parseStatsResponse(res.stdout) else null
+            val execEnv = buildExecEnv(configuredBerthHome)
+            val knownVersion = lastInspectedVersionByPath?.takeIf { it.first == binaryPath }?.second
+            val cached = statsLimitUnsupportedFor
+            val skipLimit = cached != null &&
+                cached.binaryPath == binaryPath &&
+                (cached.version == null || knownVersion == null || cached.version == knownVersion)
+
+            if (!skipLimit && cached != null) {
+                statsLimitUnsupportedFor = null
+            }
+
+            if (skipLimit) {
+                val res = execFn(binaryPath, listOf("stats", "--json"), execEnv, CLI_TIMEOUT_MS)
+                return if (res.exitCode == 0) parseBoundedStats(res.stdout) else null
+            }
+
+            val res = execFn(
+                binaryPath,
+                listOf("stats", "--json", "--limit", STATS_LEARNED_LIMIT),
+                execEnv,
+                CLI_TIMEOUT_MS
+            )
+            if (res.exitCode == 0) {
+                return BerthJsonParser.parseStatsResponse(res.stdout)
+            }
+            if (isUnsupportedStatsLimitError(res)) {
+                val fallback = execFn(binaryPath, listOf("stats", "--json"), execEnv, CLI_TIMEOUT_MS)
+                if (isExplicitStatsLimitError(res) || fallback.exitCode == 0) {
+                    statsLimitUnsupportedFor = StatsLimitCacheKey(binaryPath, knownVersion)
+                }
+                return if (fallback.exitCode == 0) parseBoundedStats(fallback.stdout) else null
+            }
+            null
         } catch (_: Exception) {
             null
         }
@@ -256,7 +344,18 @@ class BerthCliClient(
         return try {
             val res = execFn(binaryPath, listOf("doctor", "--json"), buildExecEnv(configuredBerthHome), CLI_TIMEOUT_MS)
             if (res.exitCode == 0 || res.exitCode == 1) {
-                BerthJsonParser.parseDoctorResponse(res.stdout)
+                val parsed = BerthJsonParser.parseDoctorResponse(res.stdout)
+                val cached = statsLimitUnsupportedFor
+                if (parsed != null &&
+                    parsed.version.isNotBlank() &&
+                    cached != null &&
+                    cached.binaryPath == binaryPath &&
+                    cached.version != null &&
+                    cached.version != parsed.version
+                ) {
+                    statsLimitUnsupportedFor = null
+                }
+                parsed
             } else {
                 null
             }

@@ -124,6 +124,7 @@ describe('CLI JSON parsers', () => {
       policy: 'learned',
       minSamples: 3,
       p90SafetyMargin: 1.1,
+      learnedTotalCount: 412,
       learned: [
         {
           key: 'k1',
@@ -156,6 +157,7 @@ describe('CLI JSON parsers', () => {
     const parsed = parseStatsJson(raw)
     assert.ok(parsed)
     assert.equal(parsed.learned.length, 1)
+    assert.equal(parsed.learnedTotalCount, 412)
     assert.deepEqual(parsed.telemetry.recent, [])
     assert.deepEqual(parsed.shadow.recent, [])
   })

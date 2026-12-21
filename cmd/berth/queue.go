@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -28,15 +29,18 @@ type queueOptions struct {
 }
 
 type queueActionJSON struct {
-	Action         string `json:"action"`
-	OK             bool   `json:"ok"`
-	ID             uint64 `json:"id,omitempty"`
-	Label          string `json:"label,omitempty"`
-	Position       int    `json:"position,omitempty"`
-	Granted        bool   `json:"granted,omitempty"`
-	Forced         bool   `json:"forced,omitempty"`
-	AlreadyRunning bool   `json:"alreadyRunning,omitempty"`
-	Message        string `json:"message"`
+	Action          string `json:"action"`
+	OK              bool   `json:"ok"`
+	ID              uint64 `json:"id,omitempty"`
+	Label           string `json:"label,omitempty"`
+	Position        int    `json:"position,omitempty"`
+	Granted         bool   `json:"granted,omitempty"`
+	Forced          bool   `json:"forced,omitempty"`
+	AlreadyRunning  bool   `json:"alreadyRunning,omitempty"`
+	AlreadyFinished bool   `json:"alreadyFinished,omitempty"`
+	TerminalState   string `json:"terminalState,omitempty"`
+	Outcome         string `json:"outcome,omitempty"`
+	Message         string `json:"message"`
 }
 
 func printQueueUsage() {
@@ -183,14 +187,16 @@ func cmdQueue(args []string) int {
 	}
 
 	if opts.noDaemon || cfg.NoDaemon {
-		fmt.Fprintf(os.Stderr, "berth queue %s: queue overrides require the berth daemon (unavailable under --no-daemon / BERTH_NO_DAEMON=1)\n", opts.action)
+		msg := "queue overrides require the berth daemon (unavailable under --no-daemon / BERTH_NO_DAEMON=1)"
+		emitQueueError(opts, msg, nil)
 		return runner.ExitError
 	}
 
 	// Never auto-start a daemon for queue overrides: if none is running, there are no queued jobs.
 	client, err := daemon.Dial(cfg.HomeDir)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "berth queue %s: no running berth daemon found (no queued jobs to %s)\n", opts.action, opts.action)
+		msg := fmt.Sprintf("no running berth daemon found (no queued jobs to %s)", opts.action)
+		emitQueueError(opts, msg, nil)
 		return runner.ExitError
 	}
 	defer client.Close()
@@ -202,7 +208,9 @@ func cmdQueue(args []string) int {
 		resp, err = client.QueueForce(opts.id, opts.label, opts.target)
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "berth queue %s: %v\n", opts.action, err)
+		var qErr *daemon.QueueOverrideError
+		_ = errors.As(err, &qErr)
+		emitQueueError(opts, err.Error(), qErr)
 		return runner.ExitError
 	}
 
@@ -240,4 +248,26 @@ func cmdQueue(args []string) int {
 
 	fmt.Printf("berth: %s\n", msg)
 	return runner.ExitOK
+}
+
+func emitQueueError(opts queueOptions, msg string, qErr *daemon.QueueOverrideError) {
+	fmt.Fprintf(os.Stderr, "berth queue %s: %s\n", opts.action, msg)
+	if !opts.asJSON {
+		return
+	}
+	payload := queueActionJSON{
+		Action:  string(opts.action),
+		OK:      false,
+		Message: msg,
+	}
+	if qErr != nil {
+		payload.ID = qErr.ID
+		payload.Label = qErr.Label
+		payload.AlreadyFinished = qErr.AlreadyFinished
+		payload.TerminalState = qErr.TerminalState
+		payload.Outcome = qErr.Outcome
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(payload)
 }

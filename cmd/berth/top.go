@@ -199,6 +199,10 @@ func (b *cliTUIBackend) BumpWaiter(id uint64) (string, error) {
 	defer client.Close()
 	resp, err := client.QueueBump(id, "", "")
 	if err != nil {
+		var qErr *daemon.QueueOverrideError
+		if errors.As(err, &qErr) && qErr.AlreadyFinished && qErr.TerminalState == "completed" && qErr.Outcome == "ok" {
+			return qErr.Message, nil
+		}
 		return "", err
 	}
 	if strings.TrimSpace(resp.Message) != "" {
@@ -221,6 +225,10 @@ func (b *cliTUIBackend) ForceWaiter(id uint64) (string, error) {
 	defer client.Close()
 	resp, err := client.QueueForce(id, "", "")
 	if err != nil {
+		var qErr *daemon.QueueOverrideError
+		if errors.As(err, &qErr) && qErr.AlreadyFinished && qErr.TerminalState == "completed" && qErr.Outcome == "ok" {
+			return qErr.Message, nil
+		}
 		return "", err
 	}
 	if strings.TrimSpace(resp.Message) != "" {

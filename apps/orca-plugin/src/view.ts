@@ -547,6 +547,10 @@ export function buildPanelViewModel(
     }))
   const telemetry = buildTelemetrySection(state, nowMs)
   const learned = state.stats?.learned ?? []
+  const learnedTotalCount =
+    typeof state.stats?.learnedTotalCount === 'number' && Number.isFinite(state.stats.learnedTotalCount)
+      ? Math.max(Math.trunc(state.stats.learnedTotalCount), learned.length)
+      : learned.length
 
   return {
     pressureLabel: st ? `Pressure: ${st.memory.pressure}` : 'Pressure: unknown',
@@ -567,7 +571,7 @@ export function buildPanelViewModel(
     leases: (st?.leases ?? []).map((l, idx) => mapLease(l, idx)),
     waiting: (st?.waiting ?? []).map((w, idx) => mapWaiter(w, idx, nowMs, heldMB, budgetMB, st?.memory.pressure)),
     learnedItems: buildLearnedItems(learned, sort),
-    learnedCount: learned.length,
+    learnedCount: learnedTotalCount,
     telemetryMode: telemetry.mode,
     telemetryItems: telemetry.items,
     recentComparisons: telemetry.recent,

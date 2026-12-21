@@ -538,7 +538,13 @@ class BerthToolWindowPanel(private val project: Project) : JBPanel<BerthToolWind
 
         // Learned P90
         val stats = state.stats
-        learnedSummaryLabel.text = "Min ${stats?.minSamples ?: 3} samples for P90 (${stats?.learned?.size ?: 0} commands)."
+        val shownLearned = stats?.learned?.size ?: 0
+        val totalLearned = maxOf(stats?.learnedTotalCount ?: shownLearned, shownLearned)
+        learnedSummaryLabel.text = if (totalLearned > shownLearned) {
+            "Min ${stats?.minSamples ?: 3} samples for P90 (showing top $shownLearned of $totalLearned commands)."
+        } else {
+            "Min ${stats?.minSamples ?: 3} samples for P90 ($totalLearned commands)."
+        }
         learnedModel.rowCount = 0
         for (item in stats?.learned.orEmpty()) {
             learnedModel.addRow(

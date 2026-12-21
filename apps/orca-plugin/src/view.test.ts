@@ -309,4 +309,18 @@ describe('buildPanelViewModel', () => {
     assert.equal(vm.waiting[1].id, null)
     assert.equal(vm.waiting[1].canBump, false)
   })
+
+  test('uses learnedTotalCount for vm.learnedCount when stats.learned is truncated', () => {
+    const busy = makeBusyQueueState()
+    const truncated = {
+      ...busy,
+      stats: {
+        ...busy.stats!,
+        learnedTotalCount: 683
+      }
+    }
+    const vm = buildPanelViewModel(truncated)
+    assert.equal(vm.learnedItems.length, 4)
+    assert.equal(vm.learnedCount, 683)
+  })
 })

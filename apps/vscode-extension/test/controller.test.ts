@@ -413,6 +413,112 @@ describe('BerthController with mock VS Code host', () => {
       assert.equal(bumpRes.ok, true)
       assert.match(bumpRes.message, /already running/i)
       assert.equal(host.errors.length, 0)
+      assert.ok(calls.some((c) => c[0] === 'stats' && c[1] === '--json' && c[2] === '--limit' && c[3] === '200'))
+    } finally {
+      controller.dispose()
+    }
+  })
+
+  it('uses informational notice for already-finished ok queue overrides and error for failed/canceled jobs', async () => {
+    const host = createMockHost({ binaryPath: '/fake/bin/berth', berthHome: '/tmp/fake-berth' })
+    const controller = new BerthController(host.adapter, {
+      platform: 'darwin',
+      arch: 'arm64',
+      env: {},
+      homedir: () => '/Users/demo',
+      now: () => 1700000000000,
+      isExecutable: (p) => p === '/fake/bin/berth',
+      disablePolling: true,
+      exec: async (_bin, args) => {
+        if (args[0] === 'version') return { exitCode: 0, stdout: JSON.stringify({ version: EXTENSION_VERSION }), stderr: '' }
+        if (args[0] === 'status') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              daemonVersion: EXTENSION_VERSION,
+              mode: 'daemon',
+              policy: 'learned',
+              budgetMB: 4403,
+              heldMB: 0,
+              remainingMB: 4403,
+              minFreePct: 25,
+              settleSec: 30,
+              memory: { freePct: 50, pressure: 'normal', totalBytes: 17179869184, freeSource: 'memory_pressure', pressureSource: 'sysctl' },
+              running: [],
+              leases: [],
+              waiting: []
+            }),
+            stderr: ''
+          }
+        }
+        if (args[0] === 'stats') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              policy: 'learned',
+              minSamples: 3,
+              p90SafetyMargin: 1.1,
+              learnedTotalCount: 350,
+              learned: [],
+              telemetry: { totalRuns: 0, learnedRuns: 0, staticRuns: 0, coveragePct: 0, avgErrorMB: 0, totalWaitMs: 0, criticalExcursions: 0, recent: [] },
+              shadow: { totalRuns: 0, coveragePct: 0, wouldWaitCount: 0, recent: [] }
+            }),
+            stderr: ''
+          }
+        }
+        if (args[0] === 'doctor') {
+          return { exitCode: 0, stdout: JSON.stringify({ ok: true, version: EXTENSION_VERSION, os: 'darwin', arch: 'arm64', berthHome: '/tmp/fake-berth', checks: [] }), stderr: '' }
+        }
+        if (args[0] === 'queue' && args[3] === '11') {
+          return {
+            exitCode: 1,
+            stdout: JSON.stringify({
+              ok: false,
+              action: 'bump',
+              id: 11,
+              label: 'api: unit',
+              alreadyFinished: true,
+              terminalState: 'completed',
+              outcome: 'ok',
+              message: 'job "api: unit" [id:11] already finished (ok, 2s ago)'
+            }),
+            stderr: 'berth queue bump: job "api: unit" [id:11] already finished (ok, 2s ago)\n'
+          }
+        }
+        if (args[0] === 'queue' && args[3] === '12') {
+          return {
+            exitCode: 1,
+            stdout: JSON.stringify({
+              ok: false,
+              action: 'bump',
+              id: 12,
+              label: 'api: broken',
+              alreadyFinished: true,
+              terminalState: 'completed',
+              outcome: 'failed',
+              message: 'job "api: broken" [id:12] already finished (failed, 2s ago)'
+            }),
+            stderr: 'berth queue bump: job "api: broken" [id:12] already finished (failed, 2s ago)\n'
+          }
+        }
+        return { exitCode: 0, stdout: '{}', stderr: '' }
+      }
+    })
+
+    try {
+      await controller.refresh(true)
+      const okFinished = await controller.bumpWaiter(11)
+      assert.equal(okFinished.ok, false)
+      assert.equal(okFinished.tone, 'neutral')
+      assert.equal(host.errors.length, 0)
+      assert.equal(host.infos.length, 1)
+      assert.match(host.infos[0], /already finished \(ok/)
+
+      const failedFinished = await controller.bumpWaiter(12)
+      assert.equal(failedFinished.ok, false)
+      assert.equal(failedFinished.tone, 'danger')
+      assert.equal(host.errors.length, 1)
+      assert.match(host.errors[0], /failed/)
     } finally {
       controller.dispose()
     }
@@ -437,6 +543,160 @@ describe('BerthController with mock VS Code host', () => {
     assert.ok(parts.includes('/home/linuxbrew/.linuxbrew/bin'))
     assert.ok(parts.includes('/work/gopath/bin'))
     assert.ok(parts.includes('/Users/demo/go/bin'))
+  })
+
+  it('falls back to stats --json when legacy binary rejects --limit and resets capability cache on binary path or version upgrade', async () => {
+    let activeBinaryPath = '/legacy/bin/berth'
+    let binaryVersion = '0.1.4'
+    let doctorVersion = '0.1.4'
+    const statsCalls: Array<{ bin: string; args: string[] }> = []
+
+    const legacyLearned = Array.from({ length: 240 }, (_, i) => ({
+      key: `k-${i}`,
+      display: `repo · cmd-${i}`,
+      label: `cmd-${i}`,
+      sampleCount: 250 - i,
+      estimateMB: 1024,
+      estimateSource: 'learned-p90',
+      lastPeakMB: 900
+    }))
+
+    const host = createMockHost({ berthHome: '/tmp/fake-berth' })
+    Object.assign(host.adapter, {
+      getConfig: () => ({
+        binaryPath: activeBinaryPath,
+        berthHome: '/tmp/fake-berth',
+        pollIntervalMs: 5000
+      })
+    })
+
+    const controller = new BerthController(host.adapter, {
+      platform: 'darwin',
+      arch: 'arm64',
+      env: {},
+      homedir: () => '/Users/demo',
+      now: () => 1700000000000,
+      isExecutable: (p) => p === activeBinaryPath,
+      disablePolling: true,
+      exec: async (bin, args) => {
+        if (args[0] === 'version') {
+          return { exitCode: 0, stdout: JSON.stringify({ version: binaryVersion }), stderr: '' }
+        }
+        if (args[0] === 'status') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              daemonVersion: doctorVersion,
+              mode: 'daemon',
+              policy: 'learned',
+              budgetMB: 4096,
+              heldMB: 0,
+              remainingMB: 4096,
+              minFreePct: 25,
+              settleSec: 30,
+              memory: {
+                freePct: 55,
+                pressure: 'normal',
+                totalBytes: 17179869184,
+                freeSource: 'memory_pressure',
+                pressureSource: 'sysctl'
+              },
+              running: [],
+              leases: [],
+              waiting: []
+            }),
+            stderr: ''
+          }
+        }
+        if (args[0] === 'stats') {
+          statsCalls.push({ bin, args: [...args] })
+          if (args.includes('--limit') && binaryVersion === '0.1.4') {
+            return {
+              exitCode: 2,
+              stdout: '',
+              stderr: 'berth stats: unexpected argument "--limit"\n'
+            }
+          }
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              policy: 'learned',
+              minSamples: 3,
+              p90SafetyMargin: 1.1,
+              learnedTotalCount: args.includes('--limit') ? 240 : undefined,
+              learned: args.includes('--limit') ? legacyLearned.slice(0, 200) : legacyLearned,
+              telemetry: {
+                totalRuns: 2,
+                learnedRuns: 2,
+                staticRuns: 0,
+                coveragePct: 100,
+                avgErrorMB: 20,
+                totalWaitMs: 0,
+                criticalExcursions: 0,
+                recent: []
+              },
+              shadow: { totalRuns: 0, coveragePct: 0, wouldWaitCount: 0, recent: [] }
+            }),
+            stderr: ''
+          }
+        }
+        if (args[0] === 'doctor') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              version: doctorVersion,
+              os: 'darwin',
+              arch: 'arm64',
+              berthHome: '/tmp/fake-berth',
+              checks: []
+            }),
+            stderr: ''
+          }
+        }
+        return { exitCode: 0, stdout: '{}', stderr: '' }
+      }
+    })
+
+    try {
+      // 1. First refresh detects unknown --limit on v0.1.4 and immediately retries ['stats', '--json'].
+      const first = await controller.refresh(true)
+      assert.deepEqual(statsCalls, [
+        { bin: '/legacy/bin/berth', args: ['stats', '--json', '--limit', '200'] },
+        { bin: '/legacy/bin/berth', args: ['stats', '--json'] }
+      ])
+      assert.equal(first.stats?.learnedTotalCount, 240)
+      assert.equal(first.stats?.learned.length, 200)
+
+      // 2. Second refresh on same binary + version uses cache and skips --limit directly.
+      statsCalls.length = 0
+      await controller.refresh(false)
+      assert.deepEqual(statsCalls, [{ bin: '/legacy/bin/berth', args: ['stats', '--json'] }])
+
+      // 3. Doctor/daemon version upgrade resets cache for subsequent refresh.
+      statsCalls.length = 0
+      doctorVersion = '0.1.5'
+      await controller.refresh(true)
+      // During this refresh inspectBinary still saw 0.1.4, doctor returned 0.1.5 -> resets cache;
+      // upgrading binaryVersion / binaryPath re-enables --limit 200 immediately.
+      statsCalls.length = 0
+      binaryVersion = '0.1.5'
+      activeBinaryPath = '/upgraded/bin/berth'
+      controller.onConfigChanged()
+      await controller.refresh(true)
+      assert.ok(
+        statsCalls.some(
+          (c) =>
+            c.bin === '/upgraded/bin/berth' &&
+            c.args[0] === 'stats' &&
+            c.args[1] === '--json' &&
+            c.args[2] === '--limit' &&
+            c.args[3] === '200'
+        )
+      )
+    } finally {
+      controller.dispose()
+    }
   })
 })
 
