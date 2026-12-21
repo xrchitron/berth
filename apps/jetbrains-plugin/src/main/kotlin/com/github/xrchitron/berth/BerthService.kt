@@ -280,10 +280,18 @@ class BerthService : Disposable {
             }
             val nextState = refreshBlocking(forceDoctor = false)
             if (res.exitCode != 0) {
+                val msg = parsed?.message?.takeIf { it.isNotBlank() }
+                    ?: res.stderr.trim().ifEmpty { "Failed to $action queued job [id:$waiterId]." }
+                val isAlreadyFinishedOk = if (parsed?.alreadyFinished == true) {
+                    parsed.terminalState == "completed" && parsed.outcome == "ok"
+                } else {
+                    msg.contains("already finished (ok,", ignoreCase = true)
+                }
                 ActionResult(
                     ok = false,
-                    message = res.stderr.trim().ifEmpty { "Failed to $action queued job [id:$waiterId]." },
-                    state = nextState
+                    message = msg,
+                    state = nextState,
+                    informational = isAlreadyFinishedOk
                 )
             } else {
                 val fallback = if (parsed?.alreadyRunning == true) {
@@ -357,7 +365,7 @@ class BerthService : Disposable {
             }
 
             ApplicationManager.getApplication().invokeLater {
-                notifyBalloon(project, result.message, result.ok)
+                notifyBalloon(project, result.message, result.ok || result.informational)
                 onDone?.invoke(result)
             }
         }

@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -117,5 +118,64 @@ func TestBuildStatsResponseAggregatesShadowAndTelemetryMetrics(t *testing.T) {
 	}
 	if len(sh.Recent) != 3 {
 		t.Fatalf("Recent len = %d, want 3", len(sh.Recent))
+	}
+	if resp.LearnedTotalCount != 1 {
+		t.Fatalf("LearnedTotalCount = %d, want 1", resp.LearnedTotalCount)
+	}
+}
+
+func TestBuildStatsResponseWithLimitTruncatesLearnedAndPreservesTotalCount(t *testing.T) {
+	home := t.TempDir()
+	st, err := store.Open(home, 20, 90)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	now := time.Now().UTC()
+
+	// Seed 5 keys with distinct sample counts (1..5) so sort order is deterministic.
+	for i := 1; i <= 5; i++ {
+		key := fmt.Sprintf("git:/repo/.git\n.\ncmd-%02d", i)
+		for s := 0; s < i; s++ {
+			st.RecordSample(key, fmt.Sprintf("cmd-%02d", i), store.Sample{
+				Timestamp:  now.Add(-time.Minute),
+				PeakMB:     500 + i*100,
+				DurationMs: 1000,
+				Outcome:    "ok",
+			})
+		}
+	}
+	cfg := config.Config{
+		HomeDir:         home,
+		Policy:          config.PolicyLearned,
+		MinSamples:      3,
+		P90SafetyMargin: 1.10,
+	}
+
+	// Unlimited (limit=0) returns all 5 and sets LearnedTotalCount=5.
+	all := BuildStatsResponseWithLimit(cfg, st, 0, 0, now)
+	if all.LearnedTotalCount != 5 || len(all.Learned) != 5 {
+		t.Fatalf("unlimited: total=%d len=%d, want 5 and 5", all.LearnedTotalCount, len(all.Learned))
+	}
+	if all.Learned[0].SampleCount != 5 || all.Learned[4].SampleCount != 1 {
+		t.Fatalf("unexpected sort order: first=%d last=%d", all.Learned[0].SampleCount, all.Learned[4].SampleCount)
+	}
+
+	// Truncated (limit=2) returns top 2 preserving sort order and sets LearnedTotalCount=5.
+	top2 := BuildStatsResponseWithLimit(cfg, st, 0, 2, now)
+	if top2.LearnedTotalCount != 5 || len(top2.Learned) != 2 {
+		t.Fatalf("limit=2: total=%d len=%d, want 5 and 2", top2.LearnedTotalCount, len(top2.Learned))
+	}
+	if top2.Learned[0].Label != "cmd-05" || top2.Learned[1].Label != "cmd-04" {
+		t.Fatalf("limit=2 wrong entries: %+v", top2.Learned)
+	}
+
+	// Limit larger than total or negative returns all 5.
+	over := BuildStatsResponseWithLimit(cfg, st, 0, 20, now)
+	if over.LearnedTotalCount != 5 || len(over.Learned) != 5 {
+		t.Fatalf("limit=20: total=%d len=%d, want 5 and 5", over.LearnedTotalCount, len(over.Learned))
+	}
+	neg := BuildStatsResponseWithLimit(cfg, st, 0, -5, now)
+	if neg.LearnedTotalCount != 5 || len(neg.Learned) != 5 {
+		t.Fatalf("limit=-5: total=%d len=%d, want 5 and 5", neg.LearnedTotalCount, len(neg.Learned))
 	}
 }

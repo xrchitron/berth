@@ -508,4 +508,65 @@ describe('BerthPanel', () => {
     assert.deepEqual(panel.warnings, [])
     assert.deepEqual(panel.refusals, [])
   })
+
+  test('renders learnedTotalCount truncation footer and non-danger Callout for already-finished ok jobs vs danger for failed', async () => {
+    const busy = makeBusyQueueState()
+    const truncated = {
+      ...busy,
+      stats: {
+        ...busy.stats!,
+        learnedTotalCount: 683
+      }
+    }
+    let callCount = 0
+
+    const host = mockHost({
+      capabilities: ['settings:own'],
+      requests: {
+        'berth.view.get': () => truncated,
+        'berth.forceWaiter': () => {
+          callCount++
+          if (callCount === 1) {
+            return {
+              ok: false,
+              tone: 'neutral',
+              message: 'job "acme-api: integration suite" [id:18] already finished (ok, 4s ago)',
+              state: truncated
+            }
+          }
+          return {
+            ok: false,
+            tone: 'danger',
+            message: 'job "acme-api: integration suite" [id:18] already finished (failed, 4s ago)',
+            state: truncated
+          }
+        }
+      }
+    })
+
+    panel = await mount(panelModule, { host, persisted: { plugin: { activeTab: 'weights' } } })
+    assert.ok(panel.find({ text: /Showing top 4 of 683 learned commands/ }))
+
+    await panel.select({ label: 'Berth sections' }, 'live')
+
+    // First Force Run -> finished ok -> non-danger neutral Callout
+    await panel.press(panel.findAll({ role: 'button', text: 'Force Run' })[1])
+    await panel.press({ role: 'button', text: 'Confirm Force' })
+    assert.ok(panel.find({ text: /already finished \(ok, 4s ago\)/ }))
+    const softCallout = panel.find({ type: 'Callout' })
+    assert.ok(softCallout)
+    assert.equal((softCallout as unknown as { props?: { tone?: string; icon?: string } }).props?.tone, 'neutral')
+
+    // Second Force Run -> finished failed -> danger Callout
+    await panel.press(panel.findAll({ role: 'button', text: 'Force Run' })[1])
+    await panel.press({ role: 'button', text: 'Confirm Force' })
+    assert.ok(panel.find({ text: /already finished \(failed, 4s ago\)/ }))
+    const dangerCallout = panel.find({ type: 'Callout' })
+    assert.ok(dangerCallout)
+    assert.equal((dangerCallout as unknown as { props?: { tone?: string; icon?: string } }).props?.tone, 'danger')
+
+    assert.deepEqual(panel.errors, [])
+    assert.deepEqual(panel.warnings, [])
+    assert.deepEqual(panel.refusals, [])
+  })
 })

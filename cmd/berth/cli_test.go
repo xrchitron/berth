@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/xrchitron/berth/internal/gate"
 	"github.com/xrchitron/berth/internal/platform"
 	"github.com/xrchitron/berth/internal/runner"
+	"github.com/xrchitron/berth/internal/store"
 )
 
 func TestParseRunArgsAcceptsHeavyRunCompatibleFlags(t *testing.T) {
@@ -563,5 +565,114 @@ func TestCLIQueueForceAndBumpAlreadyRunningAndTerminalErrors(t *testing.T) {
 	}
 	if code := runCLI([]string{"queue", "force", "web"}); code != runner.ExitError {
 		t.Fatalf("queue force by shared prefix on finished job exited %d, want %d", code, runner.ExitError)
+	}
+
+	// Structured JSON output on terminal ok job still exits 1 and populates alreadyFinished/terminalState/outcome.
+	code, out = captureStdout(t, func() int {
+		return runCLI([]string{"queue", "force", "--id", "1", "--json"})
+	})
+	if code != runner.ExitError {
+		t.Fatalf("queue force --id 1 --json on finished ok job exited %d, want %d", code, runner.ExitError)
+	}
+	var finishedOK queueActionJSON
+	if err := json.Unmarshal([]byte(out), &finishedOK); err != nil {
+		t.Fatalf("unmarshal finishedOK JSON: %v (raw=%q)", err, out)
+	}
+	if finishedOK.OK || !finishedOK.AlreadyFinished || finishedOK.TerminalState != "completed" || finishedOK.Outcome != "ok" || finishedOK.ID != 1 || finishedOK.Label != "web: build" {
+		t.Fatalf("unexpected finishedOK JSON payload: %+v", finishedOK)
+	}
+
+	// Complete a failed job (Token=3) -> queue bump --json exits 1 with outcome="failed".
+	failClient, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial failClient: %v", err)
+	}
+	defer failClient.Close()
+	failGrant, err := failClient.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeExec, Label: "web: broken", ExplicitGB: 1.0, Priority: gate.PriorityBackground, PID: os.Getpid(),
+	})
+	if err != nil || failGrant.Type != "grant" {
+		t.Fatalf("admit failClient: resp=%+v err=%v", failGrant, err)
+	}
+	if ack, err := failClient.Send(daemon.ClientMsg{
+		Type: "done", ID: failGrant.ID, PeakMB: 500, WaitMs: 0, DurationMs: 100, ExitCode: 1, Outcome: "failed",
+	}); err != nil || ack.Type != "ok" {
+		t.Fatalf("done failClient: resp=%+v err=%v", ack, err)
+	}
+	code, out = captureStdout(t, func() int {
+		return runCLI([]string{"queue", "bump", "--id", "3", "--json"})
+	})
+	if code != runner.ExitError {
+		t.Fatalf("queue bump --id 3 --json on failed job exited %d, want %d", code, runner.ExitError)
+	}
+	var finishedFail queueActionJSON
+	if err := json.Unmarshal([]byte(out), &finishedFail); err != nil {
+		t.Fatalf("unmarshal finishedFail JSON: %v (raw=%q)", err, out)
+	}
+	if finishedFail.OK || !finishedFail.AlreadyFinished || finishedFail.TerminalState != "completed" || finishedFail.Outcome != "failed" {
+		t.Fatalf("unexpected finishedFail JSON payload: %+v", finishedFail)
+	}
+}
+
+func TestCLIStatsLimitFlagDaemonAndNoDaemon(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("BERTH_HOME", home)
+
+	st, err := store.Open(home, 20, 90)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	now := time.Now().UTC()
+	for i := 1; i <= 5; i++ {
+		key := fmt.Sprintf("dir:/repo\ncmd-%02d", i)
+		for s := 0; s < i; s++ {
+			st.RecordSample(key, fmt.Sprintf("cmd-%02d", i), store.Sample{
+				Timestamp:  now.Add(-time.Minute),
+				PeakMB:     300 + i*50,
+				DurationMs: 1000,
+				Outcome:    "ok",
+			})
+		}
+	}
+	if err := st.SaveSamples(); err != nil {
+		t.Fatalf("SaveSamples: %v", err)
+	}
+
+	// Invalid --limit rejected with ExitUsage.
+	if code := runCLI([]string{"stats", "--limit", "-1", "--no-daemon"}); code != runner.ExitUsage {
+		t.Fatalf("stats --limit -1 exited %d, want %d", code, runner.ExitUsage)
+	}
+	if code := runCLI([]string{"stats", "--limit=abc", "--no-daemon"}); code != runner.ExitUsage {
+		t.Fatalf("stats --limit=abc exited %d, want %d", code, runner.ExitUsage)
+	}
+
+	// --no-daemon --json --limit 2 truncates learned and reports learnedTotalCount=5.
+	code, out := captureStdout(t, func() int {
+		return runCLI([]string{"stats", "--json", "--limit", "2", "--no-daemon"})
+	})
+	if code != runner.ExitOK {
+		t.Fatalf("stats --json --limit 2 --no-daemon exited %d", code)
+	}
+	var resp daemon.StatsResponse
+	if err := json.Unmarshal([]byte(out), &resp); err != nil {
+		t.Fatalf("unmarshal stats JSON: %v (raw=%q)", err, out)
+	}
+	if resp.LearnedTotalCount != 5 || len(resp.Learned) != 2 {
+		t.Fatalf("no-daemon limit=2: total=%d len=%d, want 5 and 2", resp.LearnedTotalCount, len(resp.Learned))
+	}
+
+	// Omitted --limit returns all 5.
+	code, out = captureStdout(t, func() int {
+		return runCLI([]string{"stats", "--json", "--no-daemon"})
+	})
+	if code != runner.ExitOK {
+		t.Fatalf("stats --json --no-daemon exited %d", code)
+	}
+	var full daemon.StatsResponse
+	if err := json.Unmarshal([]byte(out), &full); err != nil {
+		t.Fatalf("unmarshal full stats JSON: %v", err)
+	}
+	if full.LearnedTotalCount != 5 || len(full.Learned) != 5 {
+		t.Fatalf("no-daemon unlimited: total=%d len=%d, want 5 and 5", full.LearnedTotalCount, len(full.Learned))
 	}
 }

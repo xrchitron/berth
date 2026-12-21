@@ -462,6 +462,10 @@ export function buildPanelViewModel(
   const doctorWarnings = doctorChecks.filter((c) => c.status !== 'ok')
   const telemetry = buildTelemetrySection(state, nowMs)
   const learned = state.stats?.learned ?? []
+  const learnedTotalCount =
+    typeof state.stats?.learnedTotalCount === 'number' && Number.isFinite(state.stats.learnedTotalCount)
+      ? Math.max(Math.trunc(state.stats.learnedTotalCount), learned.length)
+      : learned.length
 
   return {
     nowMs,
@@ -483,7 +487,7 @@ export function buildPanelViewModel(
     leases: (st?.leases ?? []).map(mapLease),
     waiting: (st?.waiting ?? []).map((w) => mapWaiter(w, nowMs)),
     learnedRows: buildLearnedRows(learned, sort),
-    learnedCount: learned.length,
+    learnedCount: learnedTotalCount,
     minSamples: state.stats?.minSamples ?? 3,
     telemetryMode: telemetry.mode,
     telemetryItems: telemetry.items,

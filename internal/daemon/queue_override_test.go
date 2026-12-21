@@ -3,6 +3,8 @@ package daemon_test
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net"
 	"os"
 	"strings"
@@ -835,5 +837,147 @@ func TestQueueOverridesIgnoreAcquireStackLeasesForRunningFinishedAndDirectTarget
 	}
 	if _, err := ctrl.QueueForce(0, "", "standalone-stack"); err == nil || !strings.Contains(err.Error(), `no queued job matching "standalone-stack"`) {
 		t.Fatalf("QueueForce(released lease label) err = %v, want no queued job", err)
+	}
+}
+
+func TestDaemonStatsWithLimitAndStructuredTerminalErrors(t *testing.T) {
+	home := t.TempDir()
+	stStore, err := store.Open(home, 20, 90)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	now := time.Now().UTC()
+	for i := 1; i <= 6; i++ {
+		key := fmt.Sprintf("dir:/repo\ntask-%02d", i)
+		for s := 0; s < i; s++ {
+			stStore.RecordSample(key, fmt.Sprintf("task-%02d", i), store.Sample{
+				Timestamp:  now.Add(-time.Minute),
+				PeakMB:     400 + i*50,
+				DurationMs: 800,
+				Outcome:    "ok",
+			})
+		}
+	}
+	if err := stStore.SaveSamples(); err != nil {
+		t.Fatalf("SaveSamples: %v", err)
+	}
+
+	cfg := config.Config{
+		BudgetGB:        4.3,
+		MinFreePct:      25,
+		SettleSec:       0,
+		PollSec:         60,
+		Policy:          config.PolicyStatic,
+		MinSamples:      3,
+		P90SafetyMargin: 1.10,
+	}
+	_, cancel, doneCh := startTestServer(t, home, cfg, 30*time.Second, func() (platform.MemoryMetrics, error) {
+		return platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal}, nil
+	})
+	defer func() {
+		cancel()
+		<-doneCh
+	}()
+
+	ctrl, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial ctrl: %v", err)
+	}
+	defer ctrl.Close()
+
+	// StatsWithLimit over daemon socket returns top 3 while LearnedTotalCount == 6.
+	limited, err := ctrl.StatsWithLimit(false, 0, 3)
+	if err != nil {
+		t.Fatalf("StatsWithLimit(3): %v", err)
+	}
+	if limited.LearnedTotalCount != 6 || len(limited.Learned) != 3 {
+		t.Fatalf("StatsWithLimit(3): total=%d len=%d, want 6 and 3", limited.LearnedTotalCount, len(limited.Learned))
+	}
+	if limited.Learned[0].Label != "task-06" || limited.Learned[2].Label != "task-04" {
+		t.Fatalf("StatsWithLimit(3) wrong sort order: %+v", limited.Learned)
+	}
+
+	// Unlimited Stats returns all 6.
+	full, err := ctrl.Stats(false, 0)
+	if err != nil {
+		t.Fatalf("Stats(): %v", err)
+	}
+	if full.LearnedTotalCount != 6 || len(full.Learned) != 6 {
+		t.Fatalf("Stats(): total=%d len=%d, want 6 and 6", full.LearnedTotalCount, len(full.Learned))
+	}
+
+	// Job 1 completes with outcome=ok -> QueueForce returns structured QueueOverrideError.
+	okJob, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial okJob: %v", err)
+	}
+	defer okJob.Close()
+	g1, err := okJob.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeExec, Label: "unit-ok", ExplicitGB: 4.0, Priority: gate.PriorityBackground, PID: os.Getpid(),
+	})
+	if err != nil || g1.Type != "grant" {
+		t.Fatalf("admit okJob: %+v %v", g1, err)
+	}
+
+	// Queue a second job and cancel it before admission (token=2).
+	canceledJob, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial canceledJob: %v", err)
+	}
+	if resp, err := canceledJob.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeExec, Label: "unit-canceled", ExplicitGB: 4.0, Priority: gate.PriorityBackground, PID: os.Getpid(),
+	}); err != nil || resp.Type != "wait" {
+		t.Fatalf("admit canceledJob: %+v %v", resp, err)
+	}
+	_ = canceledJob.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st, err := ctrl.Status()
+		if err == nil && len(st.Waiting) == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	if ack, err := okJob.Send(daemon.ClientMsg{
+		Type: "done", ID: g1.ID, PeakMB: 600, WaitMs: 0, DurationMs: 200, ExitCode: 0, Outcome: "ok",
+	}); err != nil || ack.Type != "ok" {
+		t.Fatalf("done okJob: %+v %v", ack, err)
+	}
+
+	// Job 3 completes with failure (exit 1).
+	failJob, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial failJob: %v", err)
+	}
+	defer failJob.Close()
+	g3, err := failJob.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeExec, Label: "unit-fail", ExplicitGB: 1.0, Priority: gate.PriorityBackground, PID: os.Getpid(),
+	})
+	if err != nil || g3.Type != "grant" {
+		t.Fatalf("admit failJob: %+v %v", g3, err)
+	}
+	if ack, err := failJob.Send(daemon.ClientMsg{
+		Type: "done", ID: g3.ID, PeakMB: 600, WaitMs: 0, DurationMs: 200, ExitCode: 1, Outcome: "failed",
+	}); err != nil || ack.Type != "ok" {
+		t.Fatalf("done failJob: %+v %v", ack, err)
+	}
+
+	_, err = ctrl.QueueForce(1, "", "")
+	var qErr *daemon.QueueOverrideError
+	if !errors.As(err, &qErr) || !qErr.AlreadyFinished || qErr.TerminalState != "completed" || qErr.Outcome != "ok" || qErr.ID != 1 || qErr.Label != "unit-ok" {
+		t.Fatalf("QueueForce(ok job) error = %+v, want alreadyFinished completed/ok", qErr)
+	}
+
+	_, err = ctrl.QueueBump(2, "", "")
+	qErr = nil
+	if !errors.As(err, &qErr) || !qErr.AlreadyFinished || qErr.TerminalState != "canceled" || qErr.Outcome != "" || qErr.ID != 2 || qErr.Label != "unit-canceled" {
+		t.Fatalf("QueueBump(canceled job) error = %+v, want alreadyFinished canceled", qErr)
+	}
+
+	_, err = ctrl.QueueForce(3, "", "")
+	qErr = nil
+	if !errors.As(err, &qErr) || !qErr.AlreadyFinished || qErr.TerminalState != "completed" || qErr.Outcome != "failed" || qErr.ID != 3 || qErr.Label != "unit-fail" {
+		t.Fatalf("QueueForce(failed job) error = %+v, want alreadyFinished completed/failed", qErr)
 	}
 }

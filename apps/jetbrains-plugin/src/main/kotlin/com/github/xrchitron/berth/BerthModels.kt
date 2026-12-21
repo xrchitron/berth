@@ -183,7 +183,8 @@ data class StatsResponse(
     val p90SafetyMargin: Double,
     val learned: List<LearnedKeyStat> = emptyList(),
     val telemetry: TelemetrySummary = TelemetrySummary(),
-    val shadow: ShadowSummary = ShadowSummary()
+    val shadow: ShadowSummary = ShadowSummary(),
+    val learnedTotalCount: Int = learned.size
 )
 
 data class VersionInfo(
@@ -271,7 +272,8 @@ data class ActionResult(
     val ok: Boolean,
     val message: String,
     val state: BerthViewState,
-    val setup: SetupResponse? = null
+    val setup: SetupResponse? = null,
+    val informational: Boolean = false
 )
 
 data class QueueActionResponse(
@@ -283,6 +285,9 @@ data class QueueActionResponse(
     val granted: Boolean = false,
     val forced: Boolean = false,
     val alreadyRunning: Boolean = false,
+    val alreadyFinished: Boolean = false,
+    val terminalState: String = "",
+    val outcome: String = "",
     val message: String = ""
 )
 

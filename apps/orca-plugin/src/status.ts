@@ -177,6 +177,7 @@ export interface StatsResponse {
   policy: string
   minSamples: number
   p90SafetyMargin: number
+  learnedTotalCount?: number
   learned: LearnedKeyStat[]
   telemetry: TelemetrySummary
   shadow: ShadowSummary
@@ -274,6 +275,7 @@ export interface BerthViewState {
 
 export interface ActionResult {
   ok: boolean
+  tone?: Tone
   message: string
   state: BerthViewState
   setup?: SetupResponse | null

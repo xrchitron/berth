@@ -245,7 +245,7 @@ class BerthCliClient(
 
     fun fetchStats(binaryPath: String, configuredBerthHome: String = ""): StatsResponse? {
         return try {
-            val res = execFn(binaryPath, listOf("stats", "--json"), buildExecEnv(configuredBerthHome), CLI_TIMEOUT_MS)
+            val res = execFn(binaryPath, listOf("stats", "--json", "--limit", "200"), buildExecEnv(configuredBerthHome), CLI_TIMEOUT_MS)
             if (res.exitCode == 0) BerthJsonParser.parseStatsResponse(res.stdout) else null
         } catch (_: Exception) {
             null

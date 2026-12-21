@@ -4,9 +4,13 @@ import { PLUGIN_VERSION } from './install'
 import {
   candidateBinaryPaths,
   candidateOrcaCliPaths,
+  compactViewStateForPanel,
   createBerthWorker,
   findBerthBinary,
   findOrcaCli,
+  PANEL_STATE_MAX_BYTES,
+  STATS_LEARNED_LIMIT,
+  STATS_REFRESH_INTERVAL_MS,
   type BerthWorkerController,
   type ExecResult,
   type WorkerRuntimeDeps
@@ -540,8 +544,66 @@ describe('agent.tool.before hook delegation', () => {
           if (args[0] === 'queue' && args[1] === 'force' && args[3] === '57') {
             return {
               exitCode: 1,
-              stdout: '',
+              stdout: JSON.stringify({
+                ok: false,
+                action: 'force',
+                id: 57,
+                label: 'api: test',
+                alreadyFinished: true,
+                terminalState: 'completed',
+                outcome: 'ok',
+                message: 'job "api: test" [id:57] already finished (ok, 4s ago)'
+              }),
               stderr: 'berth queue force: job "api: test" [id:57] already finished (ok, 4s ago)\n'
+            }
+          }
+          if (args[0] === 'queue' && args[1] === 'force' && args[3] === '59') {
+            return {
+              exitCode: 1,
+              stdout: '',
+              stderr: 'berth queue force: job "api: legacy" [id:59] already finished (ok, 3s ago)\n'
+            }
+          }
+          if (args[0] === 'queue' && args[1] === 'force' && args[3] === '60') {
+            return {
+              exitCode: 1,
+              stdout: JSON.stringify({
+                ok: false,
+                action: 'force',
+                id: 60,
+                label: 'api: broken',
+                alreadyFinished: true,
+                terminalState: 'completed',
+                outcome: 'failed',
+                message: 'job "api: broken" [id:60] already finished (failed, 2s ago)'
+              }),
+              stderr: 'berth queue force: job "api: broken" [id:60] already finished (failed, 2s ago)\n'
+            }
+          }
+          if (args[0] === 'queue' && args[1] === 'bump' && args[3] === '61') {
+            return {
+              exitCode: 1,
+              stdout: JSON.stringify({
+                ok: false,
+                action: 'bump',
+                id: 61,
+                label: 'api: canceled',
+                alreadyFinished: true,
+                terminalState: 'canceled',
+                message: 'job "api: canceled" [id:61] was canceled before starting (5s ago)'
+              }),
+              stderr: 'berth queue bump: job "api: canceled" [id:61] was canceled before starting (5s ago)\n'
+            }
+          }
+          if (args[0] === 'queue' && args[1] === 'force' && args[3] === '62') {
+            return {
+              exitCode: 1,
+              stdout: JSON.stringify({
+                ok: false,
+                action: 'force',
+                message: 'no queued job with id 62'
+              }),
+              stderr: 'berth queue force: no queued job with id 62\n'
             }
           }
           return { exitCode: 1, stdout: '', stderr: 'unexpected' }
@@ -561,11 +623,205 @@ describe('agent.tool.before hook delegation', () => {
 
     const forceFinished = await worker.request('berth.forceWaiter', { id: 57 })
     assert.equal(forceFinished.ok, false)
+    assert.equal(forceFinished.tone, 'neutral')
     assert.match(forceFinished.message, /already finished/)
+
+    const forceLegacyFinished = await worker.request('berth.forceWaiter', { id: 59 })
+    assert.equal(forceLegacyFinished.ok, false)
+    assert.equal(forceLegacyFinished.tone, 'neutral')
+    assert.match(forceLegacyFinished.message, /already finished/)
+
+    const forceFailed = await worker.request('berth.forceWaiter', { id: 60 })
+    assert.equal(forceFailed.ok, false)
+    assert.equal(forceFailed.tone, 'danger')
+    assert.match(forceFailed.message, /failed/)
+
+    const bumpCanceled = await worker.request('berth.bumpWaiter', { id: 61 })
+    assert.equal(bumpCanceled.ok, false)
+    assert.equal(bumpCanceled.tone, 'danger')
+    assert.match(bumpCanceled.message, /canceled/)
+
+    const forceMissing = await worker.request('berth.forceWaiter', { id: 62 })
+    assert.equal(forceMissing.ok, false)
+    assert.equal(forceMissing.tone, 'danger')
 
     const forceLongAlready = await worker.request('berth.forceWaiter', { id: 58 })
     assert.equal(forceLongAlready.ok, true)
     assert.match(forceLongAlready.message, /already running/i)
     assert.ok(forceLongAlready.message.length <= 400)
+  })
+})
+
+describe('panel state compaction, poll decoupling & view freshness', () => {
+  test('compacts 1,000+ multi-KB UTF-8 learned entries and oversized telemetry under 192 KiB while preserving learnedTotalCount', () => {
+    const busy = makeBusyQueueState()
+    const multiKbCmd = `sh -c set -e\n${'🚀測試ビルド && go test ./... && '.repeat(80)}`
+    const hugeLearned = Array.from({ length: 1100 }, (_, i) => ({
+      key: `git:/repos/monorepo-${i}/.git\n.\n${multiKbCmd}--shard=${i}`,
+      display: `monorepo-${i} · ${multiKbCmd}--shard=${i}`,
+      label: `${multiKbCmd}--shard=${i}`,
+      sampleCount: 1100 - i,
+      estimateMB: 2048,
+      estimateSource: 'learned-p90',
+      lastPeakMB: 1800,
+      avgDurationMs: 12000,
+      lastSeen: new Date().toISOString()
+    }))
+    const hugeTelemetry = Array.from({ length: 30 }, (_, i) => ({
+      timestamp: new Date(Date.now() - i * 1000).toISOString(),
+      label: `run-${i}: ${multiKbCmd}`,
+      key: `key-${i}: ${multiKbCmd}`,
+      policy: 'learned',
+      estimateMB: 2048,
+      estimateSource: 'learned-p90',
+      peakMB: 1700,
+      waitMs: 500,
+      durationMs: 4000,
+      exitCode: 0,
+      outcome: 'ok'
+    }))
+
+    const oversized = {
+      ...busy,
+      status: {
+        ...busy.status!,
+        testProcesses: [{ pid: 100, elapsed: '01:00', command: multiKbCmd }],
+        composeProjects: [{ project: 'stack', containers: 5, oldestStatus: 'Up 1 hour' }]
+      },
+      stats: {
+        ...busy.stats!,
+        learnedTotalCount: 1100,
+        learned: hugeLearned,
+        telemetry: {
+          ...busy.stats!.telemetry,
+          recent: hugeTelemetry
+        }
+      }
+    }
+
+    const rawBytes = Buffer.byteLength(JSON.stringify(oversized), 'utf8')
+    assert.ok(rawBytes > 1024 * 1024, `expected oversized input > 1 MiB, got ${rawBytes}`)
+
+    const compacted = compactViewStateForPanel(oversized)
+    const compactedBytes = Buffer.byteLength(JSON.stringify(compacted), 'utf8')
+    assert.ok(
+      compactedBytes <= PANEL_STATE_MAX_BYTES,
+      `compacted payload ${compactedBytes} bytes exceeds ${PANEL_STATE_MAX_BYTES}`
+    )
+    assert.equal(compacted.stats?.learnedTotalCount, 1100)
+    assert.ok((compacted.stats?.learned.length ?? 0) <= STATS_LEARNED_LIMIT)
+    assert.ok((compacted.stats?.learned.length ?? 0) > 0)
+    assert.equal(compacted.stats?.telemetry.recent.length, 10)
+    assert.equal(compacted.stats?.telemetry.recent[0].key, '')
+    assert.equal(compacted.status?.testProcesses, undefined)
+    assert.equal(compacted.status?.composeProjects, undefined)
+    assert.equal(compacted.status?.running[0].key, undefined)
+    assert.equal(compacted.stats?.learned[0].label, '')
+    assert.ok(!compacted.stats!.learned[0].display.includes('\n'))
+
+    // Tight byte budget forces progressive trimming of learned entries while preserving learnedTotalCount.
+    const tightMax = 8 * 1024
+    const tight = compactViewStateForPanel(oversized, tightMax)
+    const tightBytes = Buffer.byteLength(JSON.stringify(tight), 'utf8')
+    assert.ok(tightBytes <= tightMax, `tight payload ${tightBytes} exceeds ${tightMax}`)
+    assert.equal(tight.stats?.learnedTotalCount, 1100)
+  })
+
+  test('decouples stats from idle 5s polls, refreshes stats on job completion or 60s cadence, and refreshes stale berth.view.get', async () => {
+    const busy = makeBusyQueueState()
+    const idle = {
+      ...busy.status!,
+      heldMB: 0,
+      remainingMB: busy.status!.budgetMB,
+      running: [],
+      waiting: []
+    }
+    let currentTime = 1_700_000_000_000
+    let currentStatus = busy.status!
+    const calls: string[][] = []
+
+    const host = mockHost({
+      capabilities: ['settings:own'],
+      settings: { enableOrcaHook: true, pollIntervalMs: 5000 }
+    })
+
+    worker = await mountWorker(
+      makeWorkerModule({
+        env: { BERTH_HOME: '/tmp/berth-decouple' },
+        platform: 'darwin',
+        arch: 'arm64',
+        homedir: () => '/Users/dev',
+        now: () => currentTime,
+        isExecutable: (p) => p === '/tmp/berth-decouple/bin/berth',
+        exec: async (_bin, args): Promise<ExecResult> => {
+          calls.push([...args])
+          if (args[0] === 'version') {
+            return { exitCode: 0, stdout: JSON.stringify({ version: PLUGIN_VERSION }), stderr: '' }
+          }
+          if (args[0] === 'status') {
+            return { exitCode: 0, stdout: JSON.stringify(currentStatus), stderr: '' }
+          }
+          if (args[0] === 'stats') {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({ ...busy.stats!, learnedTotalCount: 683 }),
+              stderr: ''
+            }
+          }
+          if (args[0] === 'doctor') {
+            return { exitCode: 0, stdout: JSON.stringify(busy.doctor), stderr: '' }
+          }
+          return { exitCode: 1, stdout: '', stderr: 'unexpected' }
+        }
+      }),
+      { host }
+    )
+
+    // Initial load calls status, stats --json --limit 200, and doctor.
+    const initial = await worker.request('berth.view.get')
+    assert.equal(initial.stats?.learnedTotalCount, 683)
+    const statsCallsAfterInit = calls.filter((c) => c[0] === 'stats')
+    assert.equal(statsCallsAfterInit.length, 1)
+    assert.deepEqual(statsCallsAfterInit[0], ['stats', '--json', '--limit', String(STATS_LEARNED_LIMIT)])
+
+    // Fresh berth.view.get (2s later < 5s pollIntervalMs) uses cache with no extra CLI calls.
+    currentTime += 2000
+    const countBeforeFreshGet = calls.length
+    await worker.request('berth.view.get')
+    assert.equal(calls.length, countBeforeFreshGet)
+
+    // Idle/steady 5s poll runs status only — skips stats and doctor.
+    currentTime += 3000
+    const statsBeforeIdlePoll = calls.filter((c) => c[0] === 'stats').length
+    const statusBeforeIdlePoll = calls.filter((c) => c[0] === 'status').length
+    await controller!.refresh(false)
+    assert.equal(calls.filter((c) => c[0] === 'status').length, statusBeforeIdlePoll + 1)
+    assert.equal(calls.filter((c) => c[0] === 'stats').length, statsBeforeIdlePoll)
+
+    // Stale berth.view.get (6s >= 5s pollIntervalMs) triggers refresh(false) (status only when unchanged).
+    currentTime += 6000
+    const statusBeforeStaleGet = calls.filter((c) => c[0] === 'status').length
+    const statsBeforeStaleGet = calls.filter((c) => c[0] === 'stats').length
+    await worker.request('berth.view.get')
+    assert.equal(calls.filter((c) => c[0] === 'status').length, statusBeforeStaleGet + 1)
+    assert.equal(calls.filter((c) => c[0] === 'stats').length, statsBeforeStaleGet)
+
+    // When running job finishes (busy -> idle), next poll triggers stats --json --limit 200.
+    currentTime += 5000
+    currentStatus = idle
+    const statsBeforeFinish = calls.filter((c) => c[0] === 'stats').length
+    await controller!.refresh(false)
+    assert.equal(calls.filter((c) => c[0] === 'stats').length, statsBeforeFinish + 1)
+
+    // Another idle 5s poll skips stats again.
+    currentTime += 5000
+    const statsAfterFinish = calls.filter((c) => c[0] === 'stats').length
+    await controller!.refresh(false)
+    assert.equal(calls.filter((c) => c[0] === 'stats').length, statsAfterFinish)
+
+    // After 60s cadence, stats is refreshed automatically.
+    currentTime += STATS_REFRESH_INTERVAL_MS
+    await controller!.refresh(false)
+    assert.equal(calls.filter((c) => c[0] === 'stats').length, statsAfterFinish + 1)
   })
 })

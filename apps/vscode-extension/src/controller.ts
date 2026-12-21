@@ -246,7 +246,7 @@ export class BerthController {
         .exec(binaryPath, ['status', '--json'], { timeoutMs: CLI_TIMEOUT_MS, env })
         .catch((err: unknown) => ({ error: errorMessage(err) })),
       this.deps
-        .exec(binaryPath, ['stats', '--json'], { timeoutMs: CLI_TIMEOUT_MS, env })
+        .exec(binaryPath, ['stats', '--json', '--limit', '200'], { timeoutMs: CLI_TIMEOUT_MS, env })
         .catch((err: unknown) => ({ error: errorMessage(err) })),
       shouldRunDoctor ? fetchDoctor(this.deps, binaryPath, env) : Promise.resolve(this.state.doctor)
     ])
@@ -593,14 +593,28 @@ export class BerthController {
           env
         })
         const nextState = await this.refresh(false)
+        const parsed = parseJsonSafe<{
+          message?: string
+          alreadyRunning?: boolean
+          alreadyFinished?: boolean
+          terminalState?: string
+          outcome?: string
+          label?: string
+        }>(res.stdout)
         if (res.exitCode !== 0) {
+          const rawMsg =
+            parsed?.message?.trim() || res.stderr.trim() || `Failed to ${action} queued job [id:${id}].`
+          const isAlreadyFinishedOk =
+            parsed?.alreadyFinished === true
+              ? parsed.terminalState === 'completed' && parsed.outcome === 'ok'
+              : /already finished \(ok,/i.test(rawMsg)
           return {
             ok: false,
-            message: res.stderr.trim() || `Failed to ${action} queued job [id:${id}].`,
+            tone: isAlreadyFinishedOk ? 'neutral' : 'danger',
+            message: rawMsg,
             state: nextState
           }
         }
-        const parsed = parseJsonSafe<{ message?: string; alreadyRunning?: boolean; label?: string }>(res.stdout)
         const fallback = parsed?.alreadyRunning
           ? parsed.label
             ? `Job "${parsed.label}" [id:${id}] is already running.`
@@ -713,8 +727,9 @@ export class BerthController {
     this.pushRender()
     try {
       const result = await fn()
-      this.notice = { tone: result.ok ? 'success' : 'danger', text: result.message }
-      if (result.ok) {
+      const noticeTone = result.tone ?? (result.ok ? 'success' : 'danger')
+      this.notice = { tone: noticeTone, text: result.message }
+      if (result.ok || noticeTone !== 'danger') {
         this.host.showInfo(result.message)
       } else {
         this.host.showError(result.message)

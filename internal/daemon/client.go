@@ -215,10 +215,16 @@ func (c *Client) Status() (*StatusResponse, error) {
 
 // Stats queries learned weights and telemetry summaries.
 func (c *Client) Stats(reset bool, window time.Duration) (*StatsResponse, error) {
+	return c.StatsWithLimit(reset, window, 0)
+}
+
+// StatsWithLimit queries learned weights (capped to limit when limit > 0) and telemetry summaries.
+func (c *Client) StatsWithLimit(reset bool, window time.Duration, limit int) (*StatsResponse, error) {
 	resp, err := c.Send(ClientMsg{
 		Type:      "stats",
 		Reset:     reset,
 		WindowSec: int(window.Seconds()),
+		Limit:     limit,
 	})
 	if err != nil {
 		return nil, err
@@ -230,6 +236,21 @@ func (c *Client) Stats(reset bool, window time.Duration) (*StatsResponse, error)
 		return nil, fmt.Errorf("empty stats response")
 	}
 	return resp.Stats, nil
+}
+
+// QueueOverrideError carries structured metadata returned by the daemon when a queue override fails
+// (for example, when targeting a job that already finished or was canceled).
+type QueueOverrideError struct {
+	Message         string
+	ID              uint64
+	Label           string
+	AlreadyFinished bool
+	TerminalState   string
+	Outcome         string
+}
+
+func (e *QueueOverrideError) Error() string {
+	return e.Message
 }
 
 // QueueBump promotes a queued job to the front of the queue (respecting normal admission gates).
@@ -256,7 +277,14 @@ func (c *Client) sendQueueOverride(msgType string, id uint64, label, target stri
 		if strings.Contains(resp.Message, "unknown message type") {
 			return ServerMsg{}, fmt.Errorf("running berth daemon (%s) does not support queue overrides yet; wait for active jobs to drain so it can restart with the newer binary", resp.Version)
 		}
-		return ServerMsg{}, fmt.Errorf("%s", resp.Message)
+		return resp, &QueueOverrideError{
+			Message:         resp.Message,
+			ID:              resp.ID,
+			Label:           resp.Label,
+			AlreadyFinished: resp.AlreadyFinished,
+			TerminalState:   resp.TerminalState,
+			Outcome:         resp.Outcome,
+		}
 	}
 	return resp, nil
 }

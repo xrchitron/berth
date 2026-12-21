@@ -154,6 +154,14 @@ class BerthJsonParserTest {
         assertEquals(false, alreadyParsed.forced)
         assertEquals(true, alreadyParsed.alreadyRunning)
         assertTrue(alreadyParsed.message.contains("already running"))
+
+        val finishedOkRaw = """{"action":"force","ok":false,"id":57,"label":"api: test","alreadyFinished":true,"terminalState":"completed","outcome":"ok","message":"job \"api: test\" [id:57] already finished (ok, 4s ago)"}"""
+        val finishedOkParsed = BerthJsonParser.parseQueueActionResponse(finishedOkRaw)
+        assertNotNull(finishedOkParsed)
+        assertEquals(false, finishedOkParsed!!.ok)
+        assertEquals(true, finishedOkParsed.alreadyFinished)
+        assertEquals("completed", finishedOkParsed.terminalState)
+        assertEquals("ok", finishedOkParsed.outcome)
     }
 
     @Test
@@ -193,6 +201,7 @@ class BerthJsonParserTest {
               "policy": "learned",
               "minSamples": 3,
               "p90SafetyMargin": 1.1,
+              "learnedTotalCount": 683,
               "learned": [
                 {
                   "key": "k1",
@@ -225,7 +234,25 @@ class BerthJsonParserTest {
         val stats = BerthJsonParser.parseStatsResponse(statsRaw)
         assertNotNull(stats)
         assertEquals(1, stats!!.learned.size)
+        assertEquals(683, stats.learnedTotalCount)
         assertEquals(96.5, stats.telemetry.coveragePct, 0.01)
+
+        val statsRecorded = ArrayList<List<String>>()
+        val statsClient = BerthCliClient(
+            env = mapOf("BERTH_HOME" to "/tmp/berth-jb-test"),
+            osName = "Mac OS X",
+            osArch = "aarch64",
+            userHome = "/Users/dev",
+            isExecutableFn = { true },
+            execFn = { _, args, _, _ ->
+                statsRecorded.add(args)
+                ExecResult(stdout = statsRaw, stderr = "", exitCode = 0)
+            }
+        )
+        val fetchedStats = statsClient.fetchStats("/usr/local/bin/berth")
+        assertNotNull(fetchedStats)
+        assertEquals(683, fetchedStats!!.learnedTotalCount)
+        assertEquals(listOf("stats", "--json", "--limit", "200"), statsRecorded[0])
 
         val doctorRaw = """
             {

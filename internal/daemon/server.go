@@ -997,7 +997,7 @@ func (s *Server) handleStats(writer *connWriter, msg ClientMsg) {
 	if msg.Reset {
 		_ = s.store.ResetSamples()
 	}
-	stats := BuildStatsResponse(cfg, s.store, time.Duration(msg.WindowSec)*time.Second, now)
+	stats := BuildStatsResponseWithLimit(cfg, s.store, time.Duration(msg.WindowSec)*time.Second, msg.Limit, now)
 	_ = writer.Send(ServerMsg{
 		Type:    "stats_resp",
 		Version: s.version,
@@ -1361,9 +1361,14 @@ func (s *Server) handleMissingWaiterLocked(msg ClientMsg, resolveErr error, now 
 
 	if rec, ok := s.findTerminalJobLocked(msg.ID, msg.Label, msg.Target); ok {
 		return ServerMsg{
-			Type:    "error",
-			Version: s.version,
-			Message: formatTerminalJobError(rec, now),
+			Type:            "error",
+			Version:         s.version,
+			ID:              rec.token,
+			Label:           rec.label,
+			AlreadyFinished: true,
+			TerminalState:   rec.state,
+			Outcome:         rec.outcome,
+			Message:         formatTerminalJobError(rec, now),
 		}
 	}
 

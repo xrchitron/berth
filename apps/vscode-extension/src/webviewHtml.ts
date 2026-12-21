@@ -241,6 +241,11 @@ function renderWeightsTab(vm: PanelViewModel, sort: LearnedSort, busy: string | 
     )
     .join('')
 
+  const truncationFooter =
+    vm.learnedCount > vm.learnedRows.length
+      ? `<p class="muted xs">Showing top ${escapeHtml(String(vm.learnedRows.length))} of ${escapeHtml(String(vm.learnedCount))} learned commands by sample count.</p>`
+      : ''
+
   return `${header}<div class="table-wrap">
     <table class="data-table">
       <thead>
@@ -254,7 +259,7 @@ function renderWeightsTab(vm: PanelViewModel, sort: LearnedSort, busy: string | 
       </thead>
       <tbody>${rows}</tbody>
     </table>
-  </div>`
+  </div>${truncationFooter}`
 }
 
 function renderTelemetryTab(vm: PanelViewModel): string {
