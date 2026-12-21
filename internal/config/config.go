@@ -19,6 +19,7 @@ const (
 	PolicyStatic  = "static"
 
 	DefaultClass = "build"
+	ClassStack   = "stack"
 
 	DefaultSettleSec       = 30
 	DefaultPollSec         = 60

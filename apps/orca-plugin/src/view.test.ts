@@ -67,6 +67,31 @@ describe('status formatting & statusBar derivation', () => {
     assert.equal(setup.statusBar.tone, 'warning')
   })
 
+  test('shows free memory percent and lease count when only non-blocking stack leases are active', () => {
+    const idle = makeIdleHealthyState()
+    const leaseOnly = {
+      ...idle.status!,
+      heldMB: 0,
+      leases: [
+        {
+          id: 9,
+          label: 'local-compose-stack',
+          source: 'codex',
+          weightMB: 0,
+          since: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 600_000).toISOString(),
+          heldSec: 12,
+          expiresInSec: 588,
+          nonBlocking: true
+        }
+      ]
+    }
+    const bar = deriveStatusBar(idle.binary, leaseOnly, null)
+    assert.equal(bar.text, 'Berth · 54% free · 1 lease')
+    assert.equal(bar.tone, 'neutral')
+    assert.match(bar.tooltip, /non-blocking/)
+  })
+
   test('ignores shadow-only leases when deriving idle status bar text', () => {
     const idle = makeIdleHealthyState()
     const withShadowLease = {
@@ -263,8 +288,8 @@ describe('buildPanelViewModel', () => {
       ...busy,
       status: {
         ...busy.status!,
-        running: [{ ...busy.status!.running[0], forced: true }],
-        leases: [{ ...busy.status!.leases[0], forced: true }],
+        running: [{ ...busy.status!.running[0], forced: true, nonBlocking: true }],
+        leases: [{ ...busy.status!.leases[0], forced: true, nonBlocking: true }],
         waiting: [
           { ...busy.status!.waiting[0], id: 17, position: 1, promoted: true },
           { ...busy.status!.waiting[1], id: undefined, position: 2, promoted: false }
@@ -273,7 +298,9 @@ describe('buildPanelViewModel', () => {
     }
     const vm = buildPanelViewModel(custom)
     assert.equal(vm.running[0].forced, true)
+    assert.equal(vm.running[0].nonBlocking, true)
     assert.equal(vm.leases[0].forced, true)
+    assert.equal(vm.leases[0].nonBlocking, true)
     assert.equal(vm.waiting[0].id, 17)
     assert.equal(vm.waiting[0].promoted, true)
     assert.equal(vm.waiting[0].canBump, false)

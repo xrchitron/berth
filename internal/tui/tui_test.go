@@ -59,7 +59,8 @@ func sampleSnapshot() Snapshot {
 				{
 					ID:           10,
 					Label:        "dev-stack",
-					WeightMB:     2048,
+					WeightMB:     0,
+					NonBlocking:  true,
 					SessionID:    "sess-alpha-01",
 					HeldSec:      600,
 					ExpiresInSec: 2520,
@@ -67,7 +68,8 @@ func sampleSnapshot() Snapshot {
 				{
 					ID:           11,
 					Label:        "redis-cache",
-					WeightMB:     512,
+					WeightMB:     0,
+					NonBlocking:  true,
 					SessionID:    "sess-beta-02",
 					HeldSec:      120,
 					ExpiresInSec: 1680,
@@ -497,5 +499,54 @@ func TestS7QueueNavigationBumpAndForceConfirmFlow(t *testing.T) {
 	executeAction(context.Background(), backend, m, &ConfirmPrompt{Kind: ActionForceWaiter, WaiterID: 22})
 	if len(backend.bumpedIDs) != 1 || backend.bumpedIDs[0] != 22 || len(backend.forcedIDs) != 1 || backend.forcedIDs[0] != 22 {
 		t.Fatalf("unexpected backend calls: bumped=%v forced=%v", backend.bumpedIDs, backend.forcedIDs)
+	}
+}
+
+func TestNonBlockingStackRenderingAndKeyScopingInTUI(t *testing.T) {
+	m := NewModel(100, 28, true)
+	snap := sampleSnapshot()
+	snap.Status.Running = append(snap.Status.Running, daemon.HolderView{
+		ID:             2,
+		Label:          "docker compose up",
+		Source:         "cli",
+		EstimateMB:     1536,
+		CurrentMB:      1024,
+		EstimateSource: "class",
+		PID:            9002,
+		ElapsedSec:     30,
+		NonBlocking:    true,
+	})
+	m.SetSnapshot(snap)
+
+	frame := m.RenderFrame()
+	if !strings.Contains(frame, "non-blocking") {
+		t.Fatalf("expected non-blocking label on stack leases in:\n%s", frame)
+	}
+	if !strings.Contains(frame, "[non-blocking]") {
+		t.Fatalf("expected [non-blocking] tag on stack running job in:\n%s", frame)
+	}
+	if strings.Contains(frame, "0.0 GB") {
+		t.Fatalf("TUI should not display 0.0 GB for stack leases:\n%s", frame)
+	}
+
+	// Row 0 is a STACK LEASE: pressing 'b' or 'f' must be a no-op (only 'x' acts on leases).
+	if m.selectedLeaseIndex() != 0 || m.selectedWaiterIndex() != -1 {
+		t.Fatalf("expected initial selection on lease 0, got lease=%d waiter=%d", m.selectedLeaseIndex(), m.selectedWaiterIndex())
+	}
+	if cmd := m.HandleKey(Key{Kind: KeyRune, Rune: 'b'}); cmd.Action != nil || m.Confirm != nil {
+		t.Fatalf("pressing 'b' on a stack lease should be a no-op, got cmd=%+v confirm=%+v", cmd, m.Confirm)
+	}
+	if cmd := m.HandleKey(Key{Kind: KeyRune, Rune: 'f'}); cmd.Action != nil || m.Confirm != nil {
+		t.Fatalf("pressing 'f' on a stack lease should be a no-op, got cmd=%+v confirm=%+v", cmd, m.Confirm)
+	}
+
+	// Move to WAITING QUEUE row 0 (index 2): pressing 'x' must be a no-op (only 'b'/'f' act on waiters).
+	m.HandleKey(Key{Kind: KeyRune, Rune: 'j'})
+	m.HandleKey(Key{Kind: KeyRune, Rune: 'j'})
+	if m.selectedLeaseIndex() != -1 || m.selectedWaiterIndex() != 0 {
+		t.Fatalf("expected waiter 0 selected, got lease=%d waiter=%d", m.selectedLeaseIndex(), m.selectedWaiterIndex())
+	}
+	if cmd := m.HandleKey(Key{Kind: KeyRune, Rune: 'x'}); cmd.Action != nil || m.Confirm != nil {
+		t.Fatalf("pressing 'x' on a waiting row should be a no-op, got cmd=%+v confirm=%+v", cmd, m.Confirm)
 	}
 }

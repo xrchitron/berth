@@ -64,7 +64,7 @@ func TestS2LoneRunWaitsWhenFreeBelowMinFree(t *testing.T) {
 	}
 }
 
-// Scenario S3 (AC-1): Given stack (1.5 GB) held past 30s settle, normal pressure, free = 45%,
+// Scenario S3 (AC-1): Given a blocking job (1.5 GB) held past 30s settle, normal pressure, free = 45%,
 // integration (2.0 GB, sum 3.5 <= 4.3 GB) is admitted concurrently.
 func TestS3ConcurrentAdmittedWhenAllFourConditionsHold(t *testing.T) {
 	s := testScheduler()
@@ -73,13 +73,13 @@ func TestS3ConcurrentAdmittedWhenAllFourConditionsHold(t *testing.T) {
 
 	first := s.TryAdmitOrEnqueue(gate.Request{
 		Token:      1,
-		Mode:       gate.ModeAcquire,
-		Label:      "dev stack",
+		Mode:       gate.ModeExec,
+		Label:      "first suite",
 		EstimateMB: 1536,
-		TTL:        time.Hour,
+		Priority:   gate.PriorityBackground,
 	}, metrics, t0)
 	if !first.Granted {
-		t.Fatalf("first acquire failed: %s", first.Reason)
+		t.Fatalf("first exec failed: %s", first.Reason)
 	}
 
 	second := s.TryAdmitOrEnqueue(gate.Request{
@@ -95,7 +95,7 @@ func TestS3ConcurrentAdmittedWhenAllFourConditionsHold(t *testing.T) {
 	}
 }
 
-// Scenario S4 (AC-1): Given stack started 5s ago under normal pressure,
+// Scenario S4 (AC-1): Given a blocking job started 5s ago under normal pressure,
 // second job waits until 30s settle window elapses.
 func TestS4ConcurrentWaitsForSettleWindow(t *testing.T) {
 	s := testScheduler()
@@ -104,10 +104,10 @@ func TestS4ConcurrentWaitsForSettleWindow(t *testing.T) {
 
 	s.TryAdmitOrEnqueue(gate.Request{
 		Token:      1,
-		Mode:       gate.ModeAcquire,
-		Label:      "dev stack",
+		Mode:       gate.ModeExec,
+		Label:      "first suite",
 		EstimateMB: 1536,
-		TTL:        time.Hour,
+		Priority:   gate.PriorityBackground,
 	}, metrics, t0)
 
 	dec := s.TryAdmitOrEnqueue(gate.Request{
@@ -139,7 +139,7 @@ func TestS4ConcurrentWaitsForSettleWindow(t *testing.T) {
 	}
 }
 
-// Scenario S5 (AC-1): Given stack past settle, concurrent job waits while pressure is warn,
+// Scenario S5 (AC-1): Given a blocking job past settle, concurrent job waits while pressure is warn,
 // then admits once pressure returns to normal.
 func TestS5ConcurrentBlockedByWarnPressureUntilNormal(t *testing.T) {
 	s := testScheduler()
@@ -147,10 +147,10 @@ func TestS5ConcurrentBlockedByWarnPressureUntilNormal(t *testing.T) {
 
 	s.TryAdmitOrEnqueue(gate.Request{
 		Token:      1,
-		Mode:       gate.ModeAcquire,
-		Label:      "dev stack",
+		Mode:       gate.ModeExec,
+		Label:      "first suite",
 		EstimateMB: 1536,
-		TTL:        time.Hour,
+		Priority:   gate.PriorityBackground,
 	}, platform.MemoryMetrics{FreePct: 45, Pressure: platform.PressureNormal}, t0)
 
 	dec := s.TryAdmitOrEnqueue(gate.Request{
@@ -267,85 +267,247 @@ func TestS7InteractivePriorityAheadOfBackground(t *testing.T) {
 	}
 }
 
-// Scenario S8 (AC-1): Exec in the same session (or same label) inherits an active acquire lease
-// immediately without double-counting budget or waiting for settle/pressure.
-func TestS8SameSessionExecInheritsAcquireLease(t *testing.T) {
-	s := testScheduler()
-	t0 := time.Unix(1000, 0)
+// Non-blocking stack scenarios S1–S7: stack leases (`ModeAcquire`) and `--class stack` runs
+// never consume scheduler budget, never block other jobs, admit immediately without queueing,
+// and never grant same-session admission bypass for non-stack `ModeExec` jobs.
+func TestNonBlockingStackSemanticsS1ThroughS7(t *testing.T) {
+	const mib = uint64(1024 * 1024)
 
-	acq := s.TryAdmitOrEnqueue(gate.Request{
-		Token:      1,
-		Mode:       gate.ModeAcquire,
-		Label:      "verify-live",
-		EstimateMB: 1536,
-		SessionID:  "claude:9001|t0",
-		TTL:        time.Hour,
-	}, platform.MemoryMetrics{FreePct: 45, Pressure: platform.PressureNormal}, t0)
-	if !acq.Granted {
-		t.Fatalf("acquire failed: %s", acq.Reason)
-	}
+	t.Run("S1: stack lease does not block 4.0 GB build under warn pressure, within settle, and 95% CPU", func(t *testing.T) {
+		cfg := config.Config{BudgetGB: 4.3, MinFreePct: 25, SettleSec: 30, MaxCPUPct: 90, PollSec: 60}
+		s := gate.NewScheduler(cfg)
+		t0 := time.Unix(1000, 0)
+		metrics := platform.MemoryMetrics{FreePct: 35, Pressure: platform.PressureWarn, CPUPct: 95, CPUs: 10, CPUSupported: true}
 
-	// 1 second later (inside settle window!) and under warn pressure: same-session exec still runs immediately!
-	child := s.TryAdmitOrEnqueue(gate.Request{
-		Token:      2,
-		Mode:       gate.ModeExec,
-		Label:      "run tests",
-		EstimateMB: 2048,
-		SessionID:  "claude:9001|t0",
-		Priority:   gate.PriorityBackground,
-	}, platform.MemoryMetrics{FreePct: 40, Pressure: platform.PressureWarn}, t0.Add(1*time.Second))
+		acq := s.TryAdmitOrEnqueue(gate.Request{
+			Token:     1,
+			Mode:      gate.ModeAcquire,
+			Class:     config.ClassStack,
+			Label:     "dev-stack",
+			SessionID: "claude:100|t0",
+			TTL:       time.Hour,
+		}, metrics, t0)
+		if !acq.Granted || !acq.Holder.IsNonBlocking() {
+			t.Fatalf("expected non-blocking stack lease grant, got %+v", acq)
+		}
+		if got := s.HeldMB(); got != 0 {
+			t.Fatalf("HeldMB() = %d, want 0", got)
+		}
 
-	if !child.Granted || !child.Inherited {
-		t.Fatalf("expected immediate inherited grant, got granted=%v inherited=%v reason=%q", child.Granted, child.Inherited, child.Reason)
-	}
-	// Effective held budget must remain 1536 MB (not 1536 + 2048).
-	if got := s.HeldMB(); got != 1536 {
-		t.Fatalf("HeldMB() = %d, want 1536 (no double counting)", got)
-	}
+		// 1 second later (inside 30s settle, under warn pressure, CPU 95%, 4.0 GB build):
+		// Lone-run exemption applies because no blocking holder exists.
+		build := s.TryAdmitOrEnqueue(gate.Request{
+			Token:      2,
+			Mode:       gate.ModeExec,
+			Class:      "build",
+			Label:      "web-build",
+			EstimateMB: 4096,
+			SessionID:  "codex:200|t0",
+			Priority:   gate.PriorityBackground,
+		}, metrics, t0.Add(1*time.Second))
+		if !build.Granted || build.Inherited {
+			t.Fatalf("expected 4.0 GB build granted via lone-run alongside stack lease, got %+v", build)
+		}
+		if got := s.HeldMB(); got != 4096 {
+			t.Fatalf("HeldMB() = %d, want 4096", got)
+		}
+	})
 
-	// A second acquire with a DIFFERENT label in the same session still requires its own weight and normal checks.
-	secondAcq := s.TryAdmitOrEnqueue(gate.Request{
-		Token:      3,
-		Mode:       gate.ModeAcquire,
-		Label:      "second-stack",
-		EstimateMB: 1536,
-		SessionID:  "claude:9001|t0",
-		TTL:        time.Hour,
-	}, platform.MemoryMetrics{FreePct: 45, Pressure: platform.PressureNormal}, t0.Add(5*time.Second))
-	if secondAcq.Granted {
-		t.Fatalf("distinct-label second acquire should not inherit lease and must respect settle")
-	}
+	t.Run("S2: ModeExec --class stack with live 2 GB footprint does not block 4.0 GB build", func(t *testing.T) {
+		s := testScheduler()
+		t0 := time.Unix(1100, 0)
+		metrics := platform.MemoryMetrics{FreePct: 40, Pressure: platform.PressureWarn}
+
+		stackRun := s.TryAdmitOrEnqueue(gate.Request{
+			Token:          1,
+			Mode:           gate.ModeExec,
+			Class:          config.ClassStack,
+			Label:          "compose up",
+			EstimateMB:     1536,
+			EstimateSource: "learned-p90",
+			Priority:       gate.PriorityBackground,
+		}, metrics, t0)
+		if !stackRun.Granted || !stackRun.Holder.IsNonBlocking() {
+			t.Fatalf("expected non-blocking stack exec grant, got %+v", stackRun)
+		}
+		s.UpdateUsage(stackRun.Holder.ID, 2048)
+		if got := s.HeldMB(); got != 0 {
+			t.Fatalf("HeldMB() with 2 GB live stack exec = %d, want 0", got)
+		}
+
+		build := s.TryAdmitOrEnqueue(gate.Request{
+			Token:      2,
+			Mode:       gate.ModeExec,
+			Class:      "build",
+			Label:      "full-build",
+			EstimateMB: 4096,
+			Priority:   gate.PriorityBackground,
+		}, metrics, t0.Add(2*time.Second))
+		if !build.Granted {
+			t.Fatalf("expected 4.0 GB build granted alongside --class stack run, got wait: %s", build.Reason)
+		}
+
+		var foundStack *gate.Holder
+		for _, h := range s.Holders() {
+			if h.ID == stackRun.Holder.ID {
+				cp := h
+				foundStack = &cp
+			}
+		}
+		if foundStack == nil || !foundStack.IsNonBlocking() || foundStack.CurrentMB != 2048 {
+			t.Fatalf("expected stack run to remain tracked with CurrentMB=2048, got %+v", foundStack)
+		}
+	})
+
+	t.Run("S3: acquiring stack lease mid-run does not reset settle timer or add unmaterializedMB", func(t *testing.T) {
+		// Part A: 16 GB host — first blocking job at t0, stack lease at t0+25s, second blocking job at t0+31s admits immediately.
+		s16 := testScheduler()
+		t0 := time.Unix(1200, 0)
+		m16 := platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal, TotalBytes: 16384 * mib, TotalMB: 16384}
+
+		if d := s16.TryAdmitOrEnqueue(gate.Request{Token: 1, Mode: gate.ModeExec, Label: "unit-1", EstimateMB: 1536}, m16, t0); !d.Granted {
+			t.Fatalf("unit-1 failed: %s", d.Reason)
+		}
+		if d := s16.TryAdmitOrEnqueue(gate.Request{Token: 2, Mode: gate.ModeAcquire, Class: config.ClassStack, Label: "mid-stack", TTL: time.Hour}, m16, t0.Add(25*time.Second)); !d.Granted {
+			t.Fatalf("mid-stack acquire failed: %s", d.Reason)
+		}
+		if d := s16.TryAdmitOrEnqueue(gate.Request{Token: 3, Mode: gate.ModeExec, Label: "unit-2", EstimateMB: 1536}, m16, t0.Add(31*time.Second)); !d.Granted {
+			t.Fatalf("expected unit-2 admitted at t0+31s (settle not reset by stack lease), got wait: %s", d.Reason)
+		}
+
+		// Part B: 64 GB host — unmaterialized --class stack EstimateMB must not block canBypassSettle.
+		s64 := gate.NewScheduler(config.Config{BudgetGB: 24.5, MinFreePct: 14, SettleSec: 30, PollSec: 60})
+		// floor@14% = 9175 MB; floor+4096 = 13271 MB; free@25% = 16384 MB.
+		// With blocking holder materialized (2048/2048 -> unmaterialized=0) and incoming 2048: 16384 - 2048 = 14336 >= 13271 -> bypasses settle!
+		// If stackRun's unmaterialized 4096 MB were mistakenly counted, 16384 - 4096 - 2048 = 10240 < 13271 -> would falsely block.
+		m64 := platform.MemoryMetrics{FreePct: 25, Pressure: platform.PressureNormal, TotalBytes: 65536 * mib, TotalMB: 65536}
+		first := s64.TryAdmitOrEnqueue(gate.Request{Token: 1, Mode: gate.ModeExec, Label: "job-1", EstimateMB: 2048}, m64, t0)
+		s64.UpdateUsage(first.Holder.ID, 2048)
+		s64.TryAdmitOrEnqueue(gate.Request{Token: 2, Mode: gate.ModeExec, Class: config.ClassStack, Label: "stack-big", EstimateMB: 4096}, m64, t0.Add(1*time.Second))
+
+		second := s64.TryAdmitOrEnqueue(gate.Request{Token: 3, Mode: gate.ModeExec, Label: "job-2", EstimateMB: 2048}, m64, t0.Add(2*time.Second))
+		if !second.Granted {
+			t.Fatalf("expected 64 GB settle bypass to ignore stack unmaterializedMB, got wait: %s", second.Reason)
+		}
+	})
+
+	t.Run("S4: incoming acquire and --class stack admit immediately when budget full, free < minFree, and queue non-empty", func(t *testing.T) {
+		s := testScheduler()
+		t0 := time.Unix(1300, 0)
+		healthy := platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal}
+		stressed := platform.MemoryMetrics{FreePct: 10, Pressure: platform.PressureCritical}
+
+		if d := s.TryAdmitOrEnqueue(gate.Request{Token: 1, Mode: gate.ModeExec, Label: "active-build", EstimateMB: 4096}, healthy, t0); !d.Granted {
+			t.Fatalf("active-build failed: %s", d.Reason)
+		}
+		if w := s.TryAdmitOrEnqueue(gate.Request{Token: 2, Mode: gate.ModeExec, Label: "waiting-build", EstimateMB: 4096}, stressed, t0.Add(time.Second)); w.Granted || w.Position != 1 {
+			t.Fatalf("expected waiting-build at #1, got %+v", w)
+		}
+
+		acq := s.TryAdmitOrEnqueue(gate.Request{Token: 3, Mode: gate.ModeAcquire, Class: config.ClassStack, Label: "dev-stack", TTL: time.Hour}, stressed, t0.Add(2*time.Second))
+		if !acq.Granted {
+			t.Fatalf("expected ModeAcquire immediate grant under stressed+queued state, got %+v", acq)
+		}
+		stackExec := s.TryAdmitOrEnqueue(gate.Request{Token: 4, Mode: gate.ModeExec, Class: config.ClassStack, Label: "compose-up", EstimateMB: 1536}, stressed, t0.Add(3*time.Second))
+		if !stackExec.Granted {
+			t.Fatalf("expected --class stack exec immediate grant under stressed+queued state, got %+v", stackExec)
+		}
+		if waiters := s.Waiters(stressed, t0.Add(4*time.Second)); len(waiters) != 1 || waiters[0].Label != "waiting-build" {
+			t.Fatalf("expected queue untouched with only waiting-build, got %+v", waiters)
+		}
+		if ok, why := s.SimulateAdmit(gate.Request{Mode: gate.ModeExec, Class: config.ClassStack, Label: "sim-stack", EstimateMB: 1536}, stressed, t0.Add(4*time.Second)); !ok || why != "" {
+			t.Fatalf("expected SimulateAdmit(stack) = (true, \"\"), got (%v, %q)", ok, why)
+		}
+	})
+
+	t.Run("S5: live OS free% < minFreePct still gates non-stack jobs with active stack lease", func(t *testing.T) {
+		s := testScheduler()
+		t0 := time.Unix(1400, 0)
+		lowMem := platform.MemoryMetrics{FreePct: 20, Pressure: platform.PressureNormal}
+
+		s.TryAdmitOrEnqueue(gate.Request{Token: 1, Mode: gate.ModeAcquire, Class: config.ClassStack, Label: "dev-stack", SessionID: "s1", TTL: time.Hour}, lowMem, t0)
+
+		dec := s.TryAdmitOrEnqueue(gate.Request{Token: 2, Mode: gate.ModeExec, Label: "unit-tests", EstimateMB: 2560, SessionID: "s1"}, lowMem, t0.Add(time.Second))
+		if dec.Granted || !strings.Contains(dec.Reason, "memory: 20% free, need 25%") {
+			t.Fatalf("expected free%% wait even with same-session stack lease, got granted=%v reason=%q", dec.Granted, dec.Reason)
+		}
+	})
+
+	t.Run("S6: same-session ModeExec cannot bypass another session's blocking build via stack lease", func(t *testing.T) {
+		s := testScheduler()
+		t0 := time.Unix(1500, 0)
+		metrics := platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal}
+
+		// Session A holds a non-blocking stack lease.
+		s.TryAdmitOrEnqueue(gate.Request{Token: 1, Mode: gate.ModeAcquire, Class: config.ClassStack, Label: "stack-a", SessionID: "claude:100|t0", TTL: time.Hour}, metrics, t0)
+		// Session B starts a 4.0 GB build.
+		if b := s.TryAdmitOrEnqueue(gate.Request{Token: 2, Mode: gate.ModeExec, Label: "session-b-build", EstimateMB: 4096, SessionID: "codex:200|t0"}, metrics, t0.Add(time.Second)); !b.Granted {
+			t.Fatalf("session-b-build failed: %s", b.Reason)
+		}
+		// Session A tries to run a 2.0 GB integration suite (same session as stack-a, AND same label test):
+		// Must NOT bypass admission gates! Wait reason must cite only session-b-build, never stack-a.
+		aRun := s.TryAdmitOrEnqueue(gate.Request{Token: 3, Mode: gate.ModeExec, Label: "stack-a", EstimateMB: 2048, SessionID: "claude:100|t0"}, metrics, t0.Add(40*time.Second))
+		if aRun.Granted || aRun.Inherited {
+			t.Fatalf("expected Session A ModeExec to queue behind Session B's 4.0 GB build (no inheritance bypass), got %+v", aRun)
+		}
+		if !strings.Contains(aRun.Reason, "session-b-build") || strings.Contains(aRun.Reason, "stack-a") {
+			t.Fatalf("expected wait reason to cite only non-stack holder, got %q", aRun.Reason)
+		}
+	})
+
+	t.Run("S7: legacy leases.json with weightMB=1536 restores as non-blocking with HeldMB=0", func(t *testing.T) {
+		s := testScheduler()
+		t0 := time.Unix(1600, 0)
+		s.RestoreLeases([]store.Lease{
+			{ID: 7, Label: "legacy-stack", WeightMB: 1536, SessionID: "claude:99|t0", OwnerPID: 99, OwnerPIDStart: "t0", Since: t0, ExpiresAt: t0.Add(time.Hour)},
+		}, t0)
+
+		if got := s.HeldMB(); got != 0 {
+			t.Fatalf("HeldMB() after restoring legacy lease = %d, want 0", got)
+		}
+		holders := s.Holders()
+		if len(holders) != 1 || !holders[0].IsNonBlocking() || holders[0].EffectiveMB() != 0 {
+			t.Fatalf("unexpected restored legacy holder: %+v", holders)
+		}
+		exported := s.ExportLeases(t0.Add(time.Minute))
+		if len(exported) != 1 || exported[0].WeightMB != 0 || exported[0].OwnerPID != 99 {
+			t.Fatalf("unexpected exported legacy lease: %+v", exported)
+		}
+	})
 }
 
-// Scenario S9 (AC-1): Calling acquire again with the same label renews TTL without duplicating weight.
+// Scenario S9 (AC-1): Calling acquire again with the same label renews TTL without duplicating the lease.
 func TestS9SameLabelAcquireRenewsTTL(t *testing.T) {
 	s := testScheduler()
 	t0 := time.Unix(1000, 0)
 	metrics := platform.MemoryMetrics{FreePct: 45, Pressure: platform.PressureNormal}
 
 	first := s.TryAdmitOrEnqueue(gate.Request{
-		Token:      1,
-		Mode:       gate.ModeAcquire,
-		Label:      "stack-a",
-		EstimateMB: 1536,
-		TTL:        10 * time.Minute,
+		Token: 1,
+		Mode:  gate.ModeAcquire,
+		Class: config.ClassStack,
+		Label: "stack-a",
+		TTL:   10 * time.Minute,
 	}, metrics, t0)
 	if !first.Granted || first.Renewed {
 		t.Fatalf("first acquire = %+v", first)
 	}
 
 	renew := s.TryAdmitOrEnqueue(gate.Request{
-		Token:      2,
-		Mode:       gate.ModeAcquire,
-		Label:      "stack-a",
-		EstimateMB: 1536,
-		TTL:        time.Hour,
+		Token: 2,
+		Mode:  gate.ModeAcquire,
+		Class: config.ClassStack,
+		Label: "stack-a",
+		TTL:   time.Hour,
 	}, metrics, t0.Add(5*time.Minute))
 	if !renew.Granted || !renew.Renewed {
 		t.Fatalf("expected renewed=true, got %+v", renew)
 	}
-	if s.HeldMB() != 1536 {
-		t.Fatalf("HeldMB() = %d, want 1536", s.HeldMB())
+	if s.HeldMB() != 0 {
+		t.Fatalf("HeldMB() = %d, want 0 (non-blocking)", s.HeldMB())
+	}
+	if len(s.Holders()) != 1 {
+		t.Fatalf("expected 1 lease after renewal, got %d", len(s.Holders()))
 	}
 	wantExp := t0.Add(5*time.Minute + time.Hour)
 	if !renew.Holder.ExpiresAt.Equal(wantExp) {
@@ -565,151 +727,6 @@ func TestHeadroomAwareSettleBypassAcross16GBAnd64GBHosts(t *testing.T) {
 			if !dec.Granted {
 				t.Fatalf("job #%d should admit immediately on 64 GB host, got wait: %s", i, dec.Reason)
 			}
-		}
-	})
-}
-
-func TestInheritedExecLiveUsageIsCountedForOtherSessions(t *testing.T) {
-	const mib = uint64(1024 * 1024)
-
-	t.Run("16 GB host counts inherited child CurrentMB against other sessions while keeping S8 deadlock-free", func(t *testing.T) {
-		s := testScheduler() // 4.3 GB (4403 MB) budget
-		t0 := time.Unix(4000, 0)
-		metrics := platform.MemoryMetrics{
-			FreePct:    45,
-			Pressure:   platform.PressureNormal,
-			TotalBytes: 16384 * mib,
-			TotalMB:    16384,
-		}
-
-		// Session A acquires a 1.5 GB stack lease.
-		acq := s.TryAdmitOrEnqueue(gate.Request{
-			Token:      1,
-			Mode:       gate.ModeAcquire,
-			Label:      "stack-a",
-			EstimateMB: 1536,
-			SessionID:  "claude:9001|t0",
-			TTL:        time.Hour,
-		}, metrics, t0)
-		if !acq.Granted {
-			t.Fatalf("acquire failed: %s", acq.Reason)
-		}
-
-		// Session A launches an inherited child exec (2.0 GB static estimate) — admitted immediately without double counting.
-		child := s.TryAdmitOrEnqueue(gate.Request{
-			Token:      2,
-			Mode:       gate.ModeExec,
-			Label:      "integration-a",
-			EstimateMB: 2048,
-			SessionID:  "claude:9001|t0",
-			Priority:   gate.PriorityBackground,
-		}, metrics, t0.Add(1*time.Second))
-		if !child.Granted || !child.Inherited {
-			t.Fatalf("expected immediate inherited grant, got %+v", child)
-		}
-		if got := s.HeldMB(); got != 1536 {
-			t.Fatalf("HeldMB() before usage report = %d, want 1536", got)
-		}
-
-		// Child process reports real measured phys_footprint = 2048 MB.
-		s.UpdateUsage(child.Holder.ID, 2048)
-		if got := s.HeldMB(); got != 1536+2048 {
-			t.Fatalf("HeldMB() after usage report = %d, want %d", got, 1536+2048)
-		}
-
-		// Session B tries to start a 1.5 GB job past settle: 3584 + 1536 = 5120 > 4403 -> waits on budget!
-		other := s.TryAdmitOrEnqueue(gate.Request{
-			Token:      3,
-			Mode:       gate.ModeExec,
-			Label:      "other-session-job",
-			EstimateMB: 1536,
-			SessionID:  "claude:9002|t0",
-			Priority:   gate.PriorityBackground,
-		}, metrics, t0.Add(40*time.Second))
-		if other.Granted || !strings.Contains(other.Reason, "budget") {
-			t.Fatalf("expected Session B to wait on budget due to inherited child usage, got granted=%v reason=%q", other.Granted, other.Reason)
-		}
-		if !strings.Contains(other.Reason, "integration-a") {
-			t.Fatalf("expected budget wait reason to cite active inherited child, got %q", other.Reason)
-		}
-
-		// Session A itself can still run another command under its own lease (no deadlock).
-		child2 := s.TryAdmitOrEnqueue(gate.Request{
-			Token:      4,
-			Mode:       gate.ModeExec,
-			Label:      "smoke-a",
-			EstimateMB: 512,
-			SessionID:  "claude:9001|t0",
-			Priority:   gate.PriorityBackground,
-		}, metrics, t0.Add(41*time.Second))
-		if !child2.Granted || !child2.Inherited {
-			t.Fatalf("expected Session A second inherited exec to remain deadlock-free, got %+v", child2)
-		}
-
-		// Once child finishes and is released, Session B fits (1536 + 1536 <= 4403) and is admitted!
-		s.ReleaseHolder(child.Holder.ID)
-		s.ReleaseHolder(child2.Holder.ID)
-		granted := s.EvaluateQueue(metrics, t0.Add(80*time.Second))
-		if len(granted) != 1 || granted[0].Holder.Label != "other-session-job" {
-			t.Fatalf("expected Session B to be admitted after child release, got %+v", granted)
-		}
-	})
-
-	t.Run("64 GB host accounts for heavy inherited build across two worktree sessions", func(t *testing.T) {
-		s := gate.NewScheduler(config.Config{
-			BudgetGB:   24.5, // 25088 MB
-			MinFreePct: 14,
-			SettleSec:  30,
-			PollSec:    60,
-		})
-		t0 := time.Unix(5000, 0)
-		metrics := platform.MemoryMetrics{
-			FreePct:    65,
-			Pressure:   platform.PressureNormal,
-			TotalBytes: 65536 * mib,
-			TotalMB:    65536,
-		}
-
-		acq := s.TryAdmitOrEnqueue(gate.Request{
-			Token:      1,
-			Mode:       gate.ModeAcquire,
-			Label:      "worktree-1-stack",
-			EstimateMB: 4096,
-			SessionID:  "claude:101|t0",
-			TTL:        time.Hour,
-		}, metrics, t0)
-		if !acq.Granted {
-			t.Fatalf("acquire failed: %s", acq.Reason)
-		}
-
-		build := s.TryAdmitOrEnqueue(gate.Request{
-			Token:      2,
-			Mode:       gate.ModeExec,
-			Label:      "worktree-1-build",
-			EstimateMB: 4096,
-			SessionID:  "claude:101|t0",
-			Priority:   gate.PriorityBackground,
-		}, metrics, t0.Add(1*time.Second))
-		if !build.Granted || !build.Inherited {
-			t.Fatalf("expected inherited build grant, got %+v", build)
-		}
-		// Build grows to 18 GB live footprint: total held = 4 + 18 = 22 GB (22528 MB).
-		s.UpdateUsage(build.Holder.ID, 18432)
-		if got := s.HeldMB(); got != 22528 {
-			t.Fatalf("HeldMB() = %d, want 22528", got)
-		}
-
-		// Session 2 requests a 4 GB build: 22528 + 4096 = 26624 > 25088 -> waits on budget!
-		s2 := s.TryAdmitOrEnqueue(gate.Request{
-			Token:      3,
-			Mode:       gate.ModeExec,
-			Label:      "worktree-2-build",
-			EstimateMB: 4096,
-			SessionID:  "claude:202|t0",
-			Priority:   gate.PriorityBackground,
-		}, metrics, t0.Add(5*time.Second))
-		if s2.Granted || !strings.Contains(s2.Reason, "budget") {
-			t.Fatalf("expected worktree-2 to wait on budget (22 + 4 > 24.5 GB), got granted=%v reason=%q", s2.Granted, s2.Reason)
 		}
 	})
 }
@@ -963,8 +980,11 @@ func TestPruneDeadHoldersCoversExecBoundLeasesAndPreservesDetachedAndLegacy(t *t
 		t.Fatalf("unexpected legacy-lease export: %+v", byLabel["legacy-lease"])
 	}
 
-	// Detached lease still grants same-session exec inheritance!
-	inh := s.TryAdmitOrEnqueue(gate.Request{
+	// All surviving leases are non-blocking (HeldMB == 0), and same-session exec admits via normal gates (not inherited).
+	if got := s.HeldMB(); got != 0 {
+		t.Fatalf("HeldMB() = %d, want 0", got)
+	}
+	run := s.TryAdmitOrEnqueue(gate.Request{
 		Token:      99,
 		Mode:       gate.ModeExec,
 		Label:      "verify-under-detached",
@@ -972,8 +992,8 @@ func TestPruneDeadHoldersCoversExecBoundLeasesAndPreservesDetachedAndLegacy(t *t
 		SessionID:  "claude:303|t2",
 		Priority:   gate.PriorityBackground,
 	}, metrics, t0.Add(2*time.Second))
-	if !inh.Granted || !inh.Inherited || inh.Holder.InheritedFrom != "detached-lease" {
-		t.Fatalf("expected detached lease to grant same-session inheritance, got %+v", inh)
+	if !run.Granted || run.Inherited || run.Holder.InheritedFrom != "" {
+		t.Fatalf("expected normal non-inherited grant alongside detached lease, got %+v", run)
 	}
 }
 

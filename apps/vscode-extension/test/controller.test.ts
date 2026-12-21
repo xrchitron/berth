@@ -107,8 +107,8 @@ describe('BerthController with mock VS Code host', () => {
               mode: 'daemon',
               policy: 'learned',
               budgetMB: 4096,
-              heldMB: 1024,
-              remainingMB: 3072,
+              heldMB: 0,
+              remainingMB: 4096,
               minFreePct: 25,
               settleSec: 30,
               memory: {
@@ -123,11 +123,12 @@ describe('BerthController with mock VS Code host', () => {
                 {
                   id: 7,
                   label: 'dev-stack',
-                  weightMB: 1024,
+                  weightMB: 0,
                   since: '2026-01-01T00:00:00Z',
                   expiresAt: '2026-01-01T00:30:00Z',
                   heldSec: 30,
-                  expiresInSec: 1770
+                  expiresInSec: 1770,
+                  nonBlocking: true
                 }
               ],
               waiting: []
@@ -185,7 +186,7 @@ describe('BerthController with mock VS Code host', () => {
     try {
       const state = await controller.refresh(true)
       assert.equal(state.binary.status, 'ready')
-      assert.equal(host.statusBars.at(-1)?.text, '$(pulse) Berth 1.0/4.0 GB · 1 lease')
+      assert.equal(host.statusBars.at(-1)?.text, '$(pulse) Berth · 55% free · 1 lease')
 
       // Release lease via QuickPick
       const releaseRes = await controller.releaseLeaseInteractive()

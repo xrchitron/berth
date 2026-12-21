@@ -32,36 +32,54 @@ memory footprint. Until then, `--class` sets the initial estimate:
 |---|---|---|
 | `small` | Small test target or check | 0.5 GB |
 | `browser` | Playwright / Cypress browser run | 1.0 GB |
-| `stack` | Local `docker compose up` stack | 1.5 GB |
+| `stack` | Local `docker compose up` stack (non-blocking) | Non-blocking (telemetry est 1.5 GB) |
 | `integration` | Integration / e2e test suite | 2.0 GB |
 | `unit` | Full unit test suite | 2.5 GB |
 | `build` | Full build (`tsc`, `docker build`, `cargo build`, default) | 4.0 GB |
+
+`--class stack` runs are **non-blocking**: they admit immediately without
+queueing and never consume shared scheduler budget or block other jobs, while
+keeping process-tree footprint sampling, `--max-memory` / `--timeout` guards,
+and `berth stats` telemetry.
 
 Use `--gb <N>` only when you need to override both P90 and `--class`. Do not
 pass `--class` and `--gb` together.
 
 ## Long-Lived Local Stacks (`berth acquire` / `berth release`)
 
-When starting a persistent local stack (such as `docker compose up`), acquire a
-TTL-backed lease before starting it and release the lease after tearing it down:
+When starting a persistent local stack (such as `docker compose up`), register
+a non-blocking TTL-backed stack lease before starting it and release the lease
+after tearing it down:
 
 ```sh
 berth acquire --label "dev-stack" --class stack --ttl 7200
 docker compose up -d
-# Run verification commands in the same agent session:
+# Verification commands still use normal berth scheduling gates:
 berth run --label "verify-live" --class integration -- npm run test:integration
 docker compose down
 berth release --label "dev-stack"
 ```
 
-### Session-Bound Auto-Release & `--detached`
+### Non-Blocking Stack Leases, Auto-Release & `--detached`
+
+Stack leases (`berth acquire`) are **non-blocking lifecycle and visibility
+registrations**:
+- They admit immediately without queueing and reserve `0 GB` of scheduler
+  budget, so other sessions' builds and tests can still start normally (guarded
+  by real OS free RAM %, kernel memory pressure, CPU busy %, and `--max-memory`
+  OOM ceilings).
+- They do **not** bypass admission gates for `berth run` / `berth exec` calls
+  in the same session — heavy builds and tests always go through normal
+  scheduling so a free stack lease cannot skip ahead of another session's build.
+- Running `berth acquire` again with the same `--label` renews its TTL in place
+  (and updates its session binding or `--detached` mode).
 
 By default, `berth acquire` binds the lease to the owning coding agent (or
 interactive shell / `tmux` pane) process. If the session closes or crashes
 without running `berth release`, Berth automatically releases the lease so
-queued builds and tests are not stranded until `--ttl` expires. (Note: Berth
-only releases its budget lease — stop background containers or dev servers
-explicitly when tearing down.)
+stale stack entries disappear from `berth status` and dashboards. (Note: Berth
+only releases its lease registration — stop background containers or dev
+servers explicitly when tearing down.)
 
 For stacks intentionally meant to keep running after the current session exits
 (such as a background service handed off to the user), pass `--detached`:
@@ -71,17 +89,7 @@ berth acquire --label "shared-dev-stack" --class stack --ttl 7200 --detached
 ```
 
 Detached leases remain active until `berth release --label <name>` or `--ttl`
-expiry, while still allowing same-session `berth run` calls to inherit them
-while the session is open.
-
-### Same-Session Stack Inheritance
-
-While your agent or interactive terminal session holds an active `acquire`
-lease, subsequent `berth run` (or `berth exec`) calls from the same session —
-or with the same `--label` — are admitted immediately without queueing or
-double-counting memory budget. Running `berth acquire` again with the same
-`--label` renews its TTL in place (and updates its session binding or
-`--detached` mode).
+expiry.
 
 ## Handling Special Exit Codes
 

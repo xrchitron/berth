@@ -46,21 +46,23 @@ class BerthJsonParserTest {
                   "pid": 9001,
                   "since": "2026-01-01T00:00:00Z",
                   "elapsedSec": 45,
-                  "forced": true
+                  "forced": true,
+                  "nonBlocking": true
                 }
               ],
               "leases": [
                 {
                   "id": 2,
                   "label": "dev-stack",
-                  "weightMB": 1024,
+                  "weightMB": 0,
                   "sessionId": "sess-1",
                   "since": "2026-01-01T00:00:00Z",
                   "expiresAt": "2026-01-01T00:30:00Z",
                   "heldSec": 60,
                   "expiresInSec": 1740,
                   "shadow": false,
-                  "forced": true
+                  "forced": true,
+                  "nonBlocking": true
                 }
               ],
               "waiting": [
@@ -94,9 +96,12 @@ class BerthJsonParserTest {
         assertEquals(1, status.running.size)
         assertEquals("repo \"core\" \u00b7 go test", status.running[0].label)
         assertEquals(true, status.running[0].forced)
+        assertEquals(true, status.running[0].nonBlocking)
         assertEquals(1, status.leases.size)
         assertEquals("dev-stack", status.leases[0].label)
+        assertEquals(0, status.leases[0].weightMB)
         assertEquals(true, status.leases[0].forced)
+        assertEquals(true, status.leases[0].nonBlocking)
         assertEquals(1, status.waiting.size)
         assertEquals(19L, status.waiting[0].id)
         assertEquals("exec", status.waiting[0].mode)

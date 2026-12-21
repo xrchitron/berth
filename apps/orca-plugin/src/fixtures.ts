@@ -67,12 +67,13 @@ export function makeBusyQueueState(): BerthViewState {
         id: 9,
         label: 'local-compose-stack',
         source: 'codex',
-        weightMB: 1536,
+        weightMB: 0,
         sessionId: 'codex:33104',
         since: isoAgo(1080),
         expiresAt: isoAhead(6120),
         heldSec: 1080,
-        expiresInSec: 6120
+        expiresInSec: 6120,
+        nonBlocking: true
       }
     ],
     waiting: [

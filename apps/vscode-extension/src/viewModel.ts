@@ -24,6 +24,7 @@ export interface RunningItemView {
   etaLabel: string | null
   inheritedFrom: string | null
   forced: boolean
+  nonBlocking: boolean
 }
 
 export interface LeaseItemView {
@@ -35,6 +36,7 @@ export interface LeaseItemView {
   heldLabel: string
   shadow: boolean
   forced: boolean
+  nonBlocking: boolean
 }
 
 export interface WaiterItemView {
@@ -169,7 +171,8 @@ function mapRunning(r: HolderView, nowMs: number): RunningItemView {
     startedAtMs,
     etaLabel,
     inheritedFrom: r.inheritedFrom || null,
-    forced: Boolean(r.forced)
+    forced: Boolean(r.forced),
+    nonBlocking: Boolean(r.nonBlocking)
   }
 }
 
@@ -182,7 +185,8 @@ function mapLease(l: LeaseView): LeaseItemView {
     expiresInLabel: formatDurationShort(l.expiresInSec),
     heldLabel: formatDurationShort(l.heldSec),
     shadow: Boolean(l.shadow),
-    forced: Boolean(l.forced)
+    forced: Boolean(l.forced),
+    nonBlocking: l.nonBlocking ?? true
   }
 }
 

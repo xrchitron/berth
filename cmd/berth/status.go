@@ -209,9 +209,9 @@ func formatShortStatus(st *daemon.StatusResponse) string {
 			unit = "lease"
 		}
 		if hasCPU {
-			return fmt.Sprintf("Berth %s/%sG%s · %d %s", held, budget, cpuSeg, leases, unit)
+			return fmt.Sprintf("Berth %d%% free%s · %d %s", freePct, cpuSeg, leases, unit)
 		}
-		return fmt.Sprintf("Berth %s/%sG (%d %s)", held, budget, leases, unit)
+		return fmt.Sprintf("Berth %d%% free (%d %s)", freePct, leases, unit)
 	}
 	if hasCPU {
 		return fmt.Sprintf("Berth %d%% free%s", freePct, cpuSeg)
@@ -247,7 +247,7 @@ func formatTmuxStatus(st *daemon.StatusResponse) string {
 		if leases == 1 {
 			unit = "lease"
 		}
-		return fmt.Sprintf("#[fg=cyan]●#[default] Berth %s/%sG%s · %d %s", held, budget, cpuSeg, leases, unit)
+		return fmt.Sprintf("#[fg=cyan]●#[default] Berth %d%% free%s · %d %s", freePct, cpuSeg, leases, unit)
 	}
 	idleBody := fmt.Sprintf("Berth %d%%", freePct)
 	if hasCPU {
@@ -273,15 +273,18 @@ func printHumanStatus(st *daemon.StatusResponse, composeNotInstalled bool) {
 		if l.Forced {
 			lifecycle += ", forced"
 		}
-		fmt.Printf("  %q (%s GB, acquire%s, held %s, expires in %s)\n",
-			l.Label, config.FormatGB(l.WeightMB), lifecycle,
+		fmt.Printf("  %q (acquire, non-blocking%s, held %s, expires in %s)\n",
+			l.Label, lifecycle,
 			gate.FormatDurationShort(time.Duration(l.HeldSec)*time.Second),
 			gate.FormatDurationShort(time.Duration(l.ExpiresInSec)*time.Second))
 	}
 	for _, r := range st.Running {
 		extra := ""
+		if r.NonBlocking {
+			extra += ", non-blocking"
+		}
 		if r.CurrentMB > 0 {
-			extra = fmt.Sprintf(", live %s GB", config.FormatGB(r.CurrentMB))
+			extra += fmt.Sprintf(", live %s GB", config.FormatGB(r.CurrentMB))
 		}
 		if r.InheritedFrom != "" {
 			extra += fmt.Sprintf(", inherited from %q", r.InheritedFrom)

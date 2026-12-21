@@ -505,7 +505,7 @@ export class BerthController {
     }
     const items: QuickPickItemLike[] = leases.map((l) => ({
       label: l.label,
-      description: `${(l.weightMB / 1024).toFixed(1)} GB${l.shadow ? ' (shadow)' : ''}`,
+      description: `non-blocking${l.shadow ? ' (shadow)' : ''}`,
       detail: l.sessionId ? `session ${l.sessionId}` : undefined,
       shadow: Boolean(l.shadow)
     }))

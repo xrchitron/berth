@@ -319,12 +319,15 @@ func (m *Model) renderQueueTab(p palette, w, maxLines int) []string {
 			if r.InheritedFrom != "" {
 				memStr = fmt.Sprintf("under %s", r.InheritedFrom)
 			}
-			forcedTag := ""
+			tags := ""
+			if r.NonBlocking {
+				tags += " [non-blocking]"
+			}
 			if r.Forced {
-				forcedTag = " [forced]"
+				tags += " [forced]"
 			}
 			elapsed := gate.FormatDurationShort(time.Duration(maxInt(0, r.ElapsedSec)) * time.Second)
-			right := fmt.Sprintf("%-6s  %14s%s  %5s", truncatePlain(src, 6), memStr, forcedTag, elapsed)
+			right := fmt.Sprintf("%-6s  %14s%s  %5s", truncatePlain(src, 6), memStr, tags, elapsed)
 			labelMax := w - visibleLen(right) - 4
 			if labelMax < 12 {
 				labelMax = 12
@@ -363,7 +366,7 @@ func (m *Model) renderQueueTab(p palette, w, maxLines int) []string {
 			if l.Forced {
 				tag += " [forced]"
 			}
-			right := fmt.Sprintf("%s GB%s  exp %s%s", config.FormatGB(l.WeightMB), sess, exp, tag)
+			right := fmt.Sprintf("non-blocking%s  exp %s%s", sess, exp, tag)
 			labelMax := w - visibleLen(right) - 4
 			if labelMax < 12 {
 				labelMax = 12

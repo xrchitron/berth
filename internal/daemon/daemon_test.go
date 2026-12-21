@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -227,11 +228,11 @@ func TestS13AcquireLeasePersistsAcrossDaemonIdleRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Status #2: %v", err)
 	}
-	if len(st.Leases) != 1 || st.Leases[0].Label != "dev-stack" {
-		t.Fatalf("restored leases = %+v, want dev-stack", st.Leases)
+	if len(st.Leases) != 1 || st.Leases[0].Label != "dev-stack" || !st.Leases[0].NonBlocking || st.Leases[0].WeightMB != 0 {
+		t.Fatalf("restored leases = %+v, want non-blocking dev-stack", st.Leases)
 	}
-	if st.HeldMB != 1536 {
-		t.Fatalf("HeldMB after restart = %d, want 1536", st.HeldMB)
+	if st.HeldMB != 0 {
+		t.Fatalf("HeldMB after restart = %d, want 0", st.HeldMB)
 	}
 }
 
@@ -418,7 +419,7 @@ func TestIdleOlderDaemonRetiresAndHandsOffPreservingLeases(t *testing.T) {
 	if st.DaemonVersion != "0.2.0" {
 		t.Fatalf("DaemonVersion = %q, want 0.2.0", st.DaemonVersion)
 	}
-	if len(st.Leases) != 1 || st.Leases[0].Label != "dev-stack" || st.HeldMB != 1536 {
+	if len(st.Leases) != 1 || st.Leases[0].Label != "dev-stack" || !st.Leases[0].NonBlocking || st.HeldMB != 0 {
 		t.Fatalf("leases not preserved across retire handoff: leases=%+v heldMB=%d", st.Leases, st.HeldMB)
 	}
 
@@ -744,44 +745,53 @@ func TestSessionBoundLeaseAutoReleasesWithinOneSecondAndUnblocksQueue(t *testing
 		t.Fatalf("acquire failed: resp=%+v err=%v", grant, err)
 	}
 
-	// Queue a 4.0 GB build job from another session; it must wait on budget.
-	waiter, err := daemon.Dial(home)
+	// A 4.0 GB build job from another session must admit immediately alongside the non-blocking stack lease!
+	buildClient, err := daemon.Dial(home)
 	if err != nil {
-		t.Fatalf("Dial waiter: %v", err)
+		t.Fatalf("Dial buildClient: %v", err)
 	}
-	defer waiter.Close()
-	waitResp, err := waiter.Send(daemon.ClientMsg{
-		Type:       "admit",
-		Mode:       gate.ModeExec,
-		Label:      "web-build",
-		Key:        "dir:/tmp\nbuild",
-		Class:      "build",
-		Priority:   gate.PriorityBackground,
-		SessionID:  "claude:session-b",
-		PID:        os.Getpid(),
+	defer buildClient.Close()
+	buildResp, err := buildClient.Send(daemon.ClientMsg{
+		Type:      "admit",
+		Mode:      gate.ModeExec,
+		Label:     "web-build",
+		Key:       "dir:/tmp\nbuild",
+		Class:     "build",
+		Priority:  gate.PriorityBackground,
+		SessionID: "claude:session-b",
+		PID:       os.Getpid(),
 	})
-	if err != nil || waitResp.Type != "wait" {
-		t.Fatalf("expected build to wait behind stack lease, got resp=%+v err=%v", waitResp, err)
+	if err != nil || buildResp.Type != "grant" {
+		t.Fatalf("expected build to admit immediately alongside stack lease, got resp=%+v err=%v", buildResp, err)
 	}
 
-	// Kill the session owner process and verify daemon prunes the lease and grants the queued build within 1s.
+	// Kill the session owner process and verify daemon prunes the lease within 1s from Status() and leases.json.
 	killAt := time.Now()
 	if err := ownerCmd.Process.Kill(); err != nil {
 		t.Fatalf("kill owner: %v", err)
 	}
 	_ = ownerCmd.Wait()
 
-	for {
-		msg, err := waiter.ReadWithTimeout(1 * time.Second)
+	ctrl, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial ctrl: %v", err)
+	}
+	defer ctrl.Close()
+
+	pruned := false
+	for time.Since(killAt) <= time.Second {
+		status, err := ctrl.Status()
 		if err != nil {
-			t.Fatalf("queued build did not receive grant within 1s after owner exit: %v", err)
+			t.Fatalf("Status: %v", err)
 		}
-		if msg.Type == "grant" {
-			if elapsed := time.Since(killAt); elapsed > time.Second {
-				t.Fatalf("grant took %v after owner exit, want <= 1s", elapsed)
-			}
+		if len(status.Leases) == 0 {
+			pruned = true
 			break
 		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !pruned {
+		t.Fatalf("session-bound lease was not auto-released within 1s after owner exit")
 	}
 
 	// Verify leases.json was updated on disk to drop the dead lease.
@@ -866,8 +876,8 @@ func TestDetachedAndLegacyLeasesSurviveOwnerExitAndRestartWhileDeadBoundLeaseIsP
 		t.Fatalf("bound acquire failed: resp=%+v err=%v", resp, err)
 	}
 
-	// Same-session exec inherits the detached lease cleanly.
-	inhResp, err := c1.Send(daemon.ClientMsg{
+	// Same-session exec admits via normal gates (not inherited) when no blocking job holds budget.
+	runResp, err := c1.Send(daemon.ClientMsg{
 		Type:      "admit",
 		Mode:      gate.ModeExec,
 		Label:     "verify-under-detached",
@@ -876,10 +886,10 @@ func TestDetachedAndLegacyLeasesSurviveOwnerExitAndRestartWhileDeadBoundLeaseIsP
 		SessionID: "sess-detached",
 		PID:       os.Getpid(),
 	})
-	if err != nil || inhResp.Type != "grant" || !inhResp.Inherited || inhResp.InheritedFrom != "detached-stack" {
-		t.Fatalf("expected detached lease inheritance, got resp=%+v err=%v", inhResp, err)
+	if err != nil || runResp.Type != "grant" || runResp.Inherited || runResp.InheritedFrom != "" {
+		t.Fatalf("expected normal non-inherited grant alongside detached lease, got resp=%+v err=%v", runResp, err)
 	}
-	_, _ = c1.Send(daemon.ClientMsg{Type: "done", ID: inhResp.ID, Outcome: "ok"})
+	_, _ = c1.Send(daemon.ClientMsg{Type: "done", ID: runResp.ID, Outcome: "ok"})
 	_ = c1.Close()
 
 	// Stop daemon #1, then kill ownerCmd while no daemon is running.
@@ -915,11 +925,14 @@ func TestDetachedAndLegacyLeasesSurviveOwnerExitAndRestartWhileDeadBoundLeaseIsP
 	if _, ok := byLabel["bound-stack"]; ok {
 		t.Fatalf("expected bound-stack to be pruned on daemon restart, got %+v", st.Leases)
 	}
-	if _, ok := byLabel["legacy-stack"]; !ok {
-		t.Fatalf("expected legacy-stack to survive restart, got %+v", st.Leases)
+	if st.HeldMB != 0 {
+		t.Fatalf("expected HeldMB == 0 after restart, got %d", st.HeldMB)
 	}
-	if det, ok := byLabel["detached-stack"]; !ok || !det.Detached || det.OwnerPID != 0 {
-		t.Fatalf("expected detached-stack to survive restart with Detached=true OwnerPID=0, got %+v", st.Leases)
+	if leg, ok := byLabel["legacy-stack"]; !ok || !leg.NonBlocking || leg.WeightMB != 0 {
+		t.Fatalf("expected legacy-stack to survive restart as non-blocking (WeightMB=0), got %+v", st.Leases)
+	}
+	if det, ok := byLabel["detached-stack"]; !ok || !det.Detached || det.OwnerPID != 0 || !det.NonBlocking {
+		t.Fatalf("expected detached-stack to survive restart with Detached=true OwnerPID=0 NonBlocking=true, got %+v", st.Leases)
 	}
 
 	// Verify leases.json on disk also dropped bound-stack.
@@ -930,5 +943,131 @@ func TestDetachedAndLegacyLeasesSurviveOwnerExitAndRestartWhileDeadBoundLeaseIsP
 	diskLeases, err := diskStore.LoadLiveLeases(time.Now().UTC())
 	if err != nil || len(diskLeases) != 2 {
 		t.Fatalf("expected 2 persisted leases on disk after startup prune, got (%+v, %v)", diskLeases, err)
+	}
+}
+
+func TestDaemonNonBlockingStackExecAndNoSameSessionBypass(t *testing.T) {
+	home := t.TempDir()
+	cfg := config.Config{
+		BudgetGB:        4.3,
+		MinFreePct:      25,
+		SettleSec:       30,
+		MaxCPUPct:       90,
+		PollSec:         1,
+		Policy:          config.PolicyLearned,
+		MinSamples:      3,
+		P90SafetyMargin: 1.10,
+	}
+	metricsFn := func() (platform.MemoryMetrics, error) {
+		return platform.MemoryMetrics{FreePct: 40, Pressure: platform.PressureWarn, CPUPct: 95, CPUs: 8, CPUSupported: true}, nil
+	}
+	_, cancel, doneCh := startTestServer(t, home, cfg, 30*time.Second, metricsFn)
+	defer func() {
+		cancel()
+		<-doneCh
+	}()
+
+	// Session A acquires a stack lease and starts a --class stack exec.
+	cAcq, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial acquire: %v", err)
+	}
+	acqResp, err := cAcq.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeAcquire, Label: "dev-stack", Class: "stack", SessionID: "sess-a", Detached: true, TTLSec: 3600,
+	})
+	_ = cAcq.Close()
+	if err != nil || acqResp.Type != "grant" || !acqResp.NonBlocking || acqResp.EstimateMB != 0 {
+		t.Fatalf("acquire resp = (%+v, %v)", acqResp, err)
+	}
+
+	cStack, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial stack exec: %v", err)
+	}
+	defer cStack.Close()
+	stackGrant, err := cStack.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeExec, Label: "compose up", Key: "dir:/repo\ncompose", NormalizedCmd: "docker compose up",
+		Class: "stack", SessionID: "sess-a", PID: os.Getpid(),
+	})
+	if err != nil || stackGrant.Type != "grant" || !stackGrant.NonBlocking || stackGrant.EstimateMB != 1536 {
+		t.Fatalf("stack exec grant = (%+v, %v)", stackGrant, err)
+	}
+	if err := cStack.Write(daemon.ClientMsg{Type: "usage", ID: stackGrant.ID, CurrentMB: 2048}); err != nil {
+		t.Fatalf("write usage: %v", err)
+	}
+
+	// Session B starts a 4.0 GB build immediately (lone-run preserved despite stack lease + 2 GB live stack exec).
+	cBuild, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial build: %v", err)
+	}
+	defer cBuild.Close()
+	buildGrant, err := cBuild.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeExec, Label: "sess-b-build", Key: "dir:/repo\nbuild",
+		Class: "build", SessionID: "sess-b", PID: os.Getpid(),
+	})
+	if err != nil || buildGrant.Type != "grant" || buildGrant.NonBlocking {
+		t.Fatalf("expected Session B 4.0 GB build granted alongside stack lease & stack exec, got (%+v, %v)", buildGrant, err)
+	}
+
+	// Session A tries to start a 2.0 GB integration job (same session as dev-stack):
+	// Must NOT bypass Session B's 4.0 GB build!
+	cSameSess, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial same-session exec: %v", err)
+	}
+	defer cSameSess.Close()
+	sameWait, err := cSameSess.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeExec, Label: "sess-a-int", Key: "dir:/repo\nint",
+		Class: "integration", SessionID: "sess-a", PID: os.Getpid(),
+	})
+	if err != nil || sameWait.Type != "wait" {
+		t.Fatalf("expected Session A integration to wait behind Session B build (no inheritance bypass), got (%+v, %v)", sameWait, err)
+	}
+	if strings.Contains(sameWait.Reason, "dev-stack") || strings.Contains(sameWait.Reason, "compose up") {
+		t.Fatalf("wait reason should not cite non-blocking stack holders, got %q", sameWait.Reason)
+	}
+
+	// Status reports HeldMB == 4096 (only Session B's build), stack exec with NonBlocking=true & CurrentMB=2048, and lease NonBlocking=true & WeightMB=0.
+	ctrl, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial ctrl: %v", err)
+	}
+	defer ctrl.Close()
+	st, err := ctrl.Status()
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if st.HeldMB != 4096 {
+		t.Fatalf("HeldMB = %d, want 4096", st.HeldMB)
+	}
+	if len(st.Leases) != 1 || !st.Leases[0].NonBlocking || st.Leases[0].WeightMB != 0 {
+		t.Fatalf("unexpected Leases: %+v", st.Leases)
+	}
+	foundStackRun := false
+	for _, r := range st.Running {
+		if r.Label == "compose up" {
+			foundStackRun = r.NonBlocking && r.CurrentMB == 2048 && r.EstimateMB == 1536
+		}
+	}
+	if !foundStackRun {
+		t.Fatalf("expected non-blocking stack run with CurrentMB=2048 in Running, got %+v", st.Running)
+	}
+
+	// Completing the --class stack exec records its sample and telemetry cleanly.
+	if ack, err := cStack.Send(daemon.ClientMsg{
+		Type: "done", ID: stackGrant.ID, PeakMB: 2100, WaitMs: 0, DurationMs: 500, ExitCode: 0, Outcome: "ok",
+	}); err != nil || ack.Type != "ok" {
+		t.Fatalf("done stack exec = (%+v, %v)", ack, err)
+	}
+	stStore, err := store.Open(home, 20, 90)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	if rec, ok := stStore.Records()["dir:/repo\ncompose"]; !ok || len(rec.Samples) != 1 || rec.Samples[0].PeakMB != 2100 {
+		t.Fatalf("expected learned sample for --class stack exec, got %+v", stStore.Records())
+	}
+	if tel, err := stStore.ReadTelemetry(); err != nil || len(tel) != 1 || tel[0].Class != "stack" || tel[0].PeakMB != 2100 {
+		t.Fatalf("expected telemetry entry for --class stack exec, got (%+v, %v)", tel, err)
 	}
 }

@@ -176,6 +176,7 @@ func TestS3AndS5QueueForceOversubscriptionTelemetryAndAmbiguity(t *testing.T) {
 		t.Fatalf("admit w2: resp=%+v err=%v", resp, err)
 	}
 
+	// Acquire lease admits immediately (non-blocking) even while initial-4g is running under stress.
 	wLease, err := daemon.Dial(home)
 	if err != nil {
 		t.Fatalf("Dial wLease: %v", err)
@@ -183,8 +184,8 @@ func TestS3AndS5QueueForceOversubscriptionTelemetryAndAmbiguity(t *testing.T) {
 	defer wLease.Close()
 	if resp, err := wLease.Send(daemon.ClientMsg{
 		Type: "admit", Mode: gate.ModeAcquire, Label: "dev-stack", ExplicitGB: 1.5, TTLSec: 600, Detached: true,
-	}); err != nil || resp.Type != "wait" {
-		t.Fatalf("admit wLease: resp=%+v err=%v", resp, err)
+	}); err != nil || resp.Type != "grant" || !resp.NonBlocking || resp.EstimateMB != 0 {
+		t.Fatalf("admit wLease expected immediate non-blocking grant, got resp=%+v err=%v", resp, err)
 	}
 
 	ctrl, err := daemon.Dial(home)
@@ -214,22 +215,13 @@ func TestS3AndS5QueueForceOversubscriptionTelemetryAndAmbiguity(t *testing.T) {
 		t.Fatalf("w2 expected forced grant, got resp=%+v", grant2)
 	}
 
-	// Force acquire lease too.
-	if lResp, err := ctrl.QueueForce(0, "dev-stack", ""); err != nil || !lResp.Granted || !lResp.Forced {
-		t.Fatalf("QueueForce(acquire) = (%+v, %v)", lResp, err)
-	}
-	grantLease := readUntilGrant(t, wLease, 2*time.Second)
-	if !grantLease.Forced {
-		t.Fatalf("wLease expected forced grant, got resp=%+v", grantLease)
-	}
-
-	// Verify oversubscribed status: 4.0 + 2.5 + 1.5 = 8.0 GB held > 4.3 GB budget; RemainingMB == 0.
+	// Verify oversubscribed status: 4.0 + 2.5 = 6.5 GB held > 4.3 GB budget (dev-stack contributes 0); RemainingMB == 0.
 	st, err := ctrl.Status()
 	if err != nil {
 		t.Fatalf("Status: %v", err)
 	}
-	if st.HeldMB != 4096+2560+1536 || st.RemainingMB != 0 {
-		t.Fatalf("HeldMB=%d RemainingMB=%d, want 8192 and 0", st.HeldMB, st.RemainingMB)
+	if st.HeldMB != 4096+2560 || st.RemainingMB != 0 {
+		t.Fatalf("HeldMB=%d RemainingMB=%d, want 6656 and 0", st.HeldMB, st.RemainingMB)
 	}
 	foundForcedRun := false
 	for _, r := range st.Running {
@@ -240,11 +232,11 @@ func TestS3AndS5QueueForceOversubscriptionTelemetryAndAmbiguity(t *testing.T) {
 	if !foundForcedRun {
 		t.Fatalf("expected forced background running holder, got %+v", st.Running)
 	}
-	if len(st.Leases) != 1 || !st.Leases[0].Forced {
-		t.Fatalf("expected forced acquire lease, got %+v", st.Leases)
+	if len(st.Leases) != 1 || !st.Leases[0].NonBlocking || st.Leases[0].WeightMB != 0 {
+		t.Fatalf("expected non-blocking acquire lease, got %+v", st.Leases)
 	}
-	if len(st.Waiting) != 1 || !strings.Contains(st.Waiting[0].Reason, "8.0 of 4.3 GB held") {
-		t.Fatalf("expected remaining waiter to see 8.0 of 4.3 GB held, got %+v", st.Waiting)
+	if len(st.Waiting) != 1 || !strings.Contains(st.Waiting[0].Reason, "6.5 of 4.3 GB held") || strings.Contains(st.Waiting[0].Reason, "dev-stack") {
+		t.Fatalf("expected remaining waiter to see 6.5 of 4.3 GB held (without dev-stack), got %+v", st.Waiting)
 	}
 
 	// Complete forced exec job and confirm PeakMB sample + TelemetryEntry.Forced=true are persisted.
