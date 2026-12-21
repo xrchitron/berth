@@ -20,6 +20,7 @@ import {
   type BerthSettingsState,
   type BerthViewState,
   type BinaryState,
+  type DoctorCheck,
   type DoctorResponse,
   type HolderView,
   type HookOrcaRequest,
@@ -296,6 +297,35 @@ function jsonUtf8Bytes(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value), 'utf8')
 }
 
+/**
+ * Recursively strips own properties with `undefined` (or function/symbol) values and normalizes
+ * non-finite numbers (`NaN`, `±Infinity`) so every worker RPC response and panel post satisfies
+ * Orca's strict recursive `JsonValue` validator (which rejects `{ key: undefined }` even though
+ * `JSON.stringify` silently omits it).
+ */
+export function sanitizeStrictJson<T>(value: T): T {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') {
+    return value
+  }
+  if (typeof value === 'number') {
+    return (Number.isFinite(value) ? value : 0) as T
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => (item === undefined ? null : sanitizeStrictJson(item))) as T
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v === undefined || typeof v === 'function' || typeof v === 'symbol') {
+        continue
+      }
+      out[k] = sanitizeStrictJson(v)
+    }
+    return out as T
+  }
+  return null as T
+}
+
 function compactHolder(r: HolderView): HolderView {
   const out: HolderView = {
     id: r.id,
@@ -353,6 +383,22 @@ function compactWaiter(w: WaiterSnapshot): WaiterSnapshot {
   return out
 }
 
+function compactMemory(m: StatusResponse['memory']): StatusResponse['memory'] {
+  const out: StatusResponse['memory'] = {
+    freePct: Number.isFinite(m.freePct) ? m.freePct : 0,
+    pressure: m.pressure,
+    totalBytes: Number.isFinite(m.totalBytes) ? m.totalBytes : 0,
+    freeSource: sanitizeLabel(m.freeSource, 48),
+    pressureSource: sanitizeLabel(m.pressureSource, 48)
+  }
+  if (typeof m.totalMB === 'number' && Number.isFinite(m.totalMB)) out.totalMB = m.totalMB
+  if (typeof m.cpuPct === 'number' && Number.isFinite(m.cpuPct)) out.cpuPct = m.cpuPct
+  if (typeof m.cpus === 'number' && Number.isFinite(m.cpus)) out.cpus = m.cpus
+  if (typeof m.cpuSupported === 'boolean') out.cpuSupported = m.cpuSupported
+  if (m.cpuSource) out.cpuSource = sanitizeLabel(m.cpuSource, 48)
+  return out
+}
+
 function compactStatus(status: StatusResponse): StatusResponse {
   const out: StatusResponse = {
     daemonVersion: sanitizeLabel(status.daemonVersion, 64),
@@ -363,7 +409,7 @@ function compactStatus(status: StatusResponse): StatusResponse {
     remainingMB: status.remainingMB,
     minFreePct: status.minFreePct,
     settleSec: status.settleSec,
-    memory: status.memory,
+    memory: compactMemory(status.memory),
     running: status.running.map(compactHolder),
     leases: status.leases.map(compactLease),
     waiting: status.waiting.map(compactWaiter)
@@ -466,14 +512,21 @@ function compactStats(stats: StatsResponse): StatsResponse {
 
 function compactDoctor(doctor: DoctorResponse): DoctorResponse {
   return {
-    ...doctor,
+    ok: Boolean(doctor.ok),
+    version: sanitizeLabel(doctor.version, 80),
+    os: sanitizeLabel(doctor.os, 32),
+    arch: sanitizeLabel(doctor.arch, 32),
     berthHome: sanitizeLabel(doctor.berthHome, 240),
-    checks: doctor.checks.map((c) => ({
-      ...c,
-      id: sanitizeLabel(c.id, 80),
-      path: c.path ? sanitizeLabel(c.path, 240) : undefined,
-      summary: sanitizeLabel(c.summary, COMPACT_LABEL_MAX_CHARS)
-    }))
+    checks: doctor.checks.map((c) => {
+      const out: DoctorCheck = {
+        id: sanitizeLabel(c.id, 80),
+        status: c.status,
+        summary: sanitizeLabel(c.summary, COMPACT_LABEL_MAX_CHARS)
+      }
+      if (typeof c.installed === 'boolean') out.installed = c.installed
+      if (c.path) out.path = sanitizeLabel(c.path, 240)
+      return out
+    })
   }
 }
 
@@ -510,7 +563,7 @@ export function compactViewStateForPanel(
   raw: BerthViewState,
   maxBytes = PANEL_STATE_MAX_BYTES
 ): BerthViewState {
-  const compacted: BerthViewState = {
+  const compacted: BerthViewState = sanitizeStrictJson({
     binary: {
       ...raw.binary,
       path: raw.binary.path ? sanitizeLabel(raw.binary.path, 300) : null,
@@ -528,7 +581,7 @@ export function compactViewStateForPanel(
     },
     lastUpdatedAt: raw.lastUpdatedAt,
     error: raw.error ? sanitizeLabel(raw.error, 500) : null
-  }
+  })
 
   const fits = (): boolean => jsonUtf8Bytes(compacted) <= maxBytes
   if (fits()) {
@@ -778,13 +831,17 @@ export function createBerthWorker(
       const pollIntervalMs = clampPollInterval(raw.pollIntervalMs)
       const pollChanged = pollIntervalMs !== settings.pollIntervalMs
       settings = { enableOrcaHook, pollIntervalMs }
-      state = { ...state, settings: { ...settings } }
+      state = sanitizeStrictJson({ ...state, settings: { ...settings } })
       if (pollChanged && !deps.disablePolling) {
         restartPollTimer()
       }
     } catch (err) {
       orca.log(`settings read failed: ${errorMessage(err)}`)
     }
+  }
+
+  function postPanelState(next: BerthViewState): void {
+    orca.panels.post('berth.state', sanitizeStrictJson(next))
   }
 
   async function updateStatusBar(next: BerthViewState): Promise<void> {
@@ -1001,7 +1058,7 @@ export function createBerthWorker(
       if (!disposed) {
         await updateStatusBar(next)
         if (!disposed) {
-          orca.panels.post('berth.state', next)
+          postPanelState(next)
         }
       }
       return next
@@ -1036,15 +1093,24 @@ export function createBerthWorker(
       const parsed = parseJsonSafe<StatusResponse>(statusResult.stdout)
       if (parsed && parsed.memory && typeof parsed.memory.freePct === 'number') {
         const cpu = extractCpuMetrics(parsed)
-        nextStatus = {
+        const normalizedStatus: StatusResponse = {
           ...parsed,
           cpuPct: cpu.cpuPct,
-          cpus: cpu.cpus ?? undefined,
-          maxCpuPct: cpu.maxCpuPct ?? undefined,
           running: Array.isArray(parsed.running) ? parsed.running : [],
           leases: Array.isArray(parsed.leases) ? parsed.leases : [],
           waiting: Array.isArray(parsed.waiting) ? parsed.waiting : []
         }
+        if (cpu.cpus !== null) {
+          normalizedStatus.cpus = cpu.cpus
+        } else {
+          delete normalizedStatus.cpus
+        }
+        if (cpu.maxCpuPct !== null) {
+          normalizedStatus.maxCpuPct = cpu.maxCpuPct
+        } else {
+          delete normalizedStatus.maxCpuPct
+        }
+        nextStatus = normalizedStatus
       } else {
         refreshError = 'berth status returned invalid JSON'
       }
@@ -1098,7 +1164,7 @@ export function createBerthWorker(
     if (!disposed) {
       await updateStatusBar(next)
       if (!disposed) {
-        orca.panels.post('berth.state', next)
+        postPanelState(next)
       }
     }
     return next
@@ -1256,22 +1322,25 @@ export function createBerthWorker(
     })
   )
 
-  // Register panel request handlers.
+  // Register panel request handlers (every RPC response passes through sanitizeStrictJson so Orca's
+  // strict recursive JsonValue check never rejects optional undefined properties).
   disposables.push(
     orca.panels.handle('berth.view.get', async () => {
       if (state.lastUpdatedAt === null) {
-        return refresh(true, { mustRunAfterInFlight: false })
+        return sanitizeStrictJson(await refresh(true, { mustRunAfterInFlight: false }))
       }
       if (deps.now() - state.lastUpdatedAt >= settings.pollIntervalMs) {
-        return refresh(false, { mustRunAfterInFlight: false })
+        return sanitizeStrictJson(await refresh(false, { mustRunAfterInFlight: false }))
       }
-      return state
+      return sanitizeStrictJson(state)
     })
   )
 
   disposables.push(
     orca.panels.handle('berth.refresh', async (input) => {
-      return refresh(Boolean(input?.includeDoctor), { forceStats: true, mustRunAfterInFlight: true })
+      return sanitizeStrictJson(
+        await refresh(Boolean(input?.includeDoctor), { forceStats: true, mustRunAfterInFlight: true })
+      )
     })
   )
 
@@ -1286,18 +1355,18 @@ export function createBerthWorker(
           homedir: deps.homedir()
         })
         const nextState = await refresh(true, { mustRunAfterInFlight: true })
-        return {
+        return sanitizeStrictJson({
           ok: true,
           message: `Installed berth v${result.version} to ${result.binaryPath} (SHA-256 verified).`,
           state: nextState
-        }
+        })
       } catch (err) {
         const nextState = await refresh(false, { mustRunAfterInFlight: true })
-        return {
+        return sanitizeStrictJson({
           ok: false,
           message: errorMessage(err),
           state: nextState
-        }
+        })
       }
     })
   )
@@ -1306,11 +1375,11 @@ export function createBerthWorker(
     orca.panels.handle('berth.setupHooks', async (input): Promise<ActionResult> => {
       const binaryPath = state.binary.path ?? findBerthBinary(deps)
       if (!binaryPath) {
-        return {
+        return sanitizeStrictJson({
           ok: false,
           message: 'Install the berth binary before setting up agent hooks.',
           state
-        }
+        })
       }
       const args = ['setup']
       if (input?.agents && input.agents.length > 0) {
@@ -1322,12 +1391,12 @@ export function createBerthWorker(
         const parsed = parseJsonSafe<SetupResponse>(res.stdout)
         const nextState = await refresh(true, { mustRunAfterInFlight: true })
         if (res.exitCode !== 0 || (parsed && !parsed.ok)) {
-          return {
+          return sanitizeStrictJson({
             ok: false,
             message: res.stderr.trim() || `berth setup failed (exit ${res.exitCode}).`,
             setup: parsed,
             state: nextState
-          }
+          })
         }
         const activeAgents = (parsed?.agents ?? []).filter((a) => !a.skipped)
         const skippedAgents = (parsed?.agents ?? []).filter((a) => a.skipped)
@@ -1344,18 +1413,18 @@ export function createBerthWorker(
         } else {
           summary = 'Agent hooks and skills configured.'
         }
-        return {
+        return sanitizeStrictJson({
           ok: true,
           message: summary,
           setup: parsed,
           state: nextState
-        }
+        })
       } catch (err) {
-        return {
+        return sanitizeStrictJson({
           ok: false,
           message: errorMessage(err),
           state: await refresh(true, { mustRunAfterInFlight: true })
-        }
+        })
       }
     })
   )
@@ -1364,11 +1433,11 @@ export function createBerthWorker(
     orca.panels.handle('berth.removeHooks', async (input): Promise<ActionResult> => {
       const binaryPath = state.binary.path ?? findBerthBinary(deps)
       if (!binaryPath) {
-        return {
+        return sanitizeStrictJson({
           ok: false,
           message: 'berth binary not found.',
           state
-        }
+        })
       }
       const args = ['setup', '--remove']
       if (input?.agents && input.agents.length > 0) {
@@ -1380,25 +1449,25 @@ export function createBerthWorker(
         const parsed = parseJsonSafe<SetupResponse>(res.stdout)
         const nextState = await refresh(true, { mustRunAfterInFlight: true })
         if (res.exitCode !== 0 || (parsed && !parsed.ok)) {
-          return {
+          return sanitizeStrictJson({
             ok: false,
             message: res.stderr.trim() || `berth setup --remove failed (exit ${res.exitCode}).`,
             setup: parsed,
             state: nextState
-          }
+          })
         }
-        return {
+        return sanitizeStrictJson({
           ok: true,
           message: 'Removed Berth hooks and skills cleanly.',
           setup: parsed,
           state: nextState
-        }
+        })
       } catch (err) {
-        return {
+        return sanitizeStrictJson({
           ok: false,
           message: errorMessage(err),
           state: await refresh(true, { mustRunAfterInFlight: true })
-        }
+        })
       }
     })
   )
@@ -1407,11 +1476,11 @@ export function createBerthWorker(
     orca.panels.handle('berth.releaseLease', async (input): Promise<ActionResult> => {
       const label = input?.label?.trim()
       if (!label) {
-        return { ok: false, message: 'Lease label is required.', state }
+        return sanitizeStrictJson({ ok: false, message: 'Lease label is required.', state })
       }
       const binaryPath = state.binary.path ?? findBerthBinary(deps)
       if (!binaryPath) {
-        return { ok: false, message: 'berth binary not found.', state }
+        return sanitizeStrictJson({ ok: false, message: 'berth binary not found.', state })
       }
       const isShadow = Boolean(input?.shadow)
       const releaseArgs = isShadow
@@ -1421,23 +1490,23 @@ export function createBerthWorker(
         const res = await runCli(binaryPath, releaseArgs, { timeoutMs: ACTION_TIMEOUT_MS })
         const nextState = await refresh(false, { mustRunAfterInFlight: true })
         if (res.exitCode !== 0) {
-          return {
+          return sanitizeStrictJson({
             ok: false,
             message: res.stderr.trim() || `Failed to release lease "${label}".`,
             state: nextState
-          }
+          })
         }
-        return {
+        return sanitizeStrictJson({
           ok: true,
           message: `Released lease "${label}".`,
           state: nextState
-        }
+        })
       } catch (err) {
-        return {
+        return sanitizeStrictJson({
           ok: false,
           message: errorMessage(err),
           state: await refresh(false, { mustRunAfterInFlight: true })
-        }
+        })
       }
     })
   )
@@ -1445,11 +1514,11 @@ export function createBerthWorker(
   async function runQueueAction(action: 'bump' | 'force', rawId: unknown): Promise<ActionResult> {
     const id = typeof rawId === 'number' && Number.isInteger(rawId) && rawId > 0 ? rawId : null
     if (id === null) {
-      return { ok: false, message: 'Valid queued job id is required.', state }
+      return sanitizeStrictJson({ ok: false, message: 'Valid queued job id is required.', state })
     }
     const binaryPath = state.binary.path ?? findBerthBinary(deps)
     if (!binaryPath) {
-      return { ok: false, message: 'berth binary not found.', state }
+      return sanitizeStrictJson({ ok: false, message: 'berth binary not found.', state })
     }
     try {
       const res = await runCli(binaryPath, ['queue', action, '--id', String(id), '--json'], {
@@ -1471,12 +1540,12 @@ export function createBerthWorker(
           parsed?.alreadyFinished === true
             ? parsed.terminalState === 'completed' && parsed.outcome === 'ok'
             : /already finished \(ok,/i.test(rawMsg)
-        return {
+        return sanitizeStrictJson({
           ok: false,
           tone: isAlreadyFinishedOk ? 'neutral' : 'danger',
           message: sanitizeLabel(rawMsg, 400),
           state: nextState
-        }
+        })
       }
       const fallback = parsed?.alreadyRunning
         ? parsed.label
@@ -1490,17 +1559,17 @@ export function createBerthWorker(
         parsed?.alreadyRunning && rawMsg.length > 400
           ? fallback
           : rawMsg || fallback
-      return {
+      return sanitizeStrictJson({
         ok: true,
         message,
         state: nextState
-      }
+      })
     } catch (err) {
-      return {
+      return sanitizeStrictJson({
         ok: false,
         message: errorMessage(err),
         state: await refresh(false, { mustRunAfterInFlight: true })
-      }
+      })
     }
   }
 
@@ -1520,29 +1589,29 @@ export function createBerthWorker(
     orca.panels.handle('berth.resetStats', async (): Promise<ActionResult> => {
       const binaryPath = state.binary.path ?? findBerthBinary(deps)
       if (!binaryPath) {
-        return { ok: false, message: 'berth binary not found.', state }
+        return sanitizeStrictJson({ ok: false, message: 'berth binary not found.', state })
       }
       try {
         const res = await runCli(binaryPath, ['stats', '--reset', '--json'], { timeoutMs: ACTION_TIMEOUT_MS })
         const nextState = await refresh(false, { forceStats: true, mustRunAfterInFlight: true })
         if (res.exitCode !== 0) {
-          return {
+          return sanitizeStrictJson({
             ok: false,
             message: res.stderr.trim() || 'Failed to reset learned samples.',
             state: nextState
-          }
+          })
         }
-        return {
+        return sanitizeStrictJson({
           ok: true,
           message: 'Learned memory samples reset.',
           state: nextState
-        }
+        })
       } catch (err) {
-        return {
+        return sanitizeStrictJson({
           ok: false,
           message: errorMessage(err),
           state: await refresh(false, { mustRunAfterInFlight: true })
-        }
+        })
       }
     })
   )
@@ -1637,7 +1706,7 @@ export function createBerthWorker(
     orca.settings.onDidChange(() => {
       void syncSettings().then(() => {
         if (!disposed) {
-          orca.panels.post('berth.state', state)
+          postPanelState(state)
         }
       })
     })
