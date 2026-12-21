@@ -144,11 +144,11 @@ func TestRunnerPreservesChildExitCode(t *testing.T) {
 	}
 }
 
-// AC-3: --no-daemon file-lock fallback supports acquire, same-session exec inheritance, release, and sample learning.
-func TestNoDaemonFallbackSupportsAcquireInheritExecAndRelease(t *testing.T) {
+// S8: --no-daemon file-lock fallback parity for non-blocking stack acquire, --class stack exec, normal exec, and release.
+func TestNoDaemonFallbackSupportsNonBlockingStackAcquireExecAndRelease(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("BERTH_FAKE_FREE", "50")
-	t.Setenv("BERTH_FAKE_PRESSURE", "normal")
+	t.Setenv("BERTH_FAKE_PRESSURE", "warn")
 	t.Setenv("BERTH_SESSION", "claude:555|fallback")
 
 	cfg := baseCfg(home)
@@ -169,13 +169,41 @@ func TestNoDaemonFallbackSupportsAcquireInheritExecAndRelease(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("fallback acquire failed (code %d): %s", code, stderr.String())
 	}
+	if !strings.Contains(stdout.String(), "(non-blocking)") {
+		t.Fatalf("fallback acquire stdout = %q, want '(non-blocking)'", stdout.String())
+	}
 
-	// Same-session exec immediately inherits even inside 30s settle window!
+	st, err := runner.StatusFallback(cfg)
+	if err != nil {
+		t.Fatalf("StatusFallback: %v", err)
+	}
+	if st.HeldMB != 0 || len(st.Leases) != 1 || !st.Leases[0].NonBlocking || st.Leases[0].WeightMB != 0 {
+		t.Fatalf("unexpected fallback status with stack lease: held=%d leases=%+v", st.HeldMB, st.Leases)
+	}
+
+	// Non-blocking --class stack exec admits immediately and reports (non-blocking, est ...).
+	stdout.Reset()
+	stderr.Reset()
+	code = runner.Exec(cfg, runner.ExecOptions{
+		Label:    "stack-exec",
+		Class:    "stack",
+		Wait:     2 * time.Second,
+		NoDaemon: true,
+		Argv:     []string{"echo", "stack-ok"},
+		Cwd:      home,
+		Stdout:   &stdout,
+		Stderr:   &stderr,
+	})
+	if code != 0 || strings.TrimSpace(stdout.String()) != "stack-ok" || !strings.Contains(stderr.String(), "started (non-blocking") {
+		t.Fatalf("fallback stack exec = (code=%d, stdout=%q, stderr=%q)", code, stdout.String(), stderr.String())
+	}
+
+	// Regular build admits via lone-run (even inside 30s settle and under warn pressure!) because stack lease is non-blocking.
 	stdout.Reset()
 	stderr.Reset()
 	code = runner.Exec(cfg, runner.ExecOptions{
 		Label:    "child-in-stack",
-		Class:    "integration",
+		Class:    "build",
 		Wait:     2 * time.Second,
 		NoDaemon: true,
 		Argv:     []string{"echo", "fallback-ok"},
@@ -184,10 +212,13 @@ func TestNoDaemonFallbackSupportsAcquireInheritExecAndRelease(t *testing.T) {
 		Stderr:   &stderr,
 	})
 	if code != 0 {
-		t.Fatalf("fallback inherited exec failed (code %d): %s", code, stderr.String())
+		t.Fatalf("fallback build exec failed (code %d): %s", code, stderr.String())
 	}
 	if strings.TrimSpace(stdout.String()) != "fallback-ok" {
 		t.Fatalf("stdout = %q, want fallback-ok", stdout.String())
+	}
+	if strings.Contains(stderr.String(), "runs under acquire") {
+		t.Fatalf("unexpected inheritance banner in stderr: %q", stderr.String())
 	}
 
 	// Release succeeds and removes the lease.
@@ -331,11 +362,11 @@ func TestNoDaemonFallbackPrunesDeadOwnerLeaseAndKeepsDetached(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StatusFallback: %v", err)
 	}
-	if len(status.Leases) != 1 || status.Leases[0].Label != "detached-stack" || !status.Leases[0].Detached {
-		t.Fatalf("StatusFallback leases = %+v, want only detached-stack", status.Leases)
+	if len(status.Leases) != 1 || status.Leases[0].Label != "detached-stack" || !status.Leases[0].Detached || !status.Leases[0].NonBlocking || status.Leases[0].WeightMB != 0 {
+		t.Fatalf("StatusFallback leases = %+v, want only non-blocking detached-stack", status.Leases)
 	}
-	if status.HeldMB != 256 {
-		t.Fatalf("HeldMB = %d, want 256 after pruning dead-stack", status.HeldMB)
+	if status.HeldMB != 0 {
+		t.Fatalf("HeldMB = %d, want 0 after pruning dead-stack", status.HeldMB)
 	}
 
 	// Re-seed dead-stack (1.5 GB) and verify a 4.0 GB build in fallback mode prunes it and succeeds immediately!
@@ -361,7 +392,7 @@ func TestNoDaemonFallbackPrunesDeadOwnerLeaseAndKeepsDetached(t *testing.T) {
 	}
 }
 
-func TestRunnerAcquireDetachedFlagSetsDetachedAndPreservesSameSessionInheritance(t *testing.T) {
+func TestRunnerAcquireDetachedFlagSetsDetachedAndNormalExecGating(t *testing.T) {
 	home := t.TempDir()
 	cfg := baseCfg(home)
 	cfg.Session = "sess-detached-runner"
@@ -380,8 +411,8 @@ func TestRunnerAcquireDetachedFlagSetsDetachedAndPreservesSameSessionInheritance
 	if code != 0 {
 		t.Fatalf("Acquire(--detached) exited %d: %s", code, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "detached; TTL-only") {
-		t.Fatalf("stdout = %q, want detached lifecycle note", stdout.String())
+	if !strings.Contains(stdout.String(), "stack lease (non-blocking)") || !strings.Contains(stdout.String(), "detached; TTL-only") {
+		t.Fatalf("stdout = %q, want non-blocking + detached lifecycle note", stdout.String())
 	}
 
 	c, err := daemon.Dial(home)
@@ -394,23 +425,42 @@ func TestRunnerAcquireDetachedFlagSetsDetachedAndPreservesSameSessionInheritance
 	if err != nil {
 		t.Fatalf("Status: %v", err)
 	}
-	if len(st.Leases) != 1 || !st.Leases[0].Detached || st.Leases[0].OwnerPID != 0 || st.Leases[0].SessionID != "sess-detached-runner" {
+	if len(st.Leases) != 1 || !st.Leases[0].Detached || st.Leases[0].OwnerPID != 0 || st.Leases[0].SessionID != "sess-detached-runner" || !st.Leases[0].NonBlocking || st.Leases[0].WeightMB != 0 {
 		t.Fatalf("unexpected detached lease status: %+v", st.Leases)
 	}
+	if st.HeldMB != 0 {
+		t.Fatalf("HeldMB = %d, want 0", st.HeldMB)
+	}
 
-	// Same-session exec still inherits the detached lease.
+	// Same-session exec runs via normal gates (no inheritance bypass banner).
 	stdout.Reset()
 	stderr.Reset()
 	code = runner.Exec(cfg, runner.ExecOptions{
 		Label:  "verify-under-detached",
 		Class:  "build",
 		Wait:   2 * time.Second,
-		Argv:   []string{"echo", "inherited-ok"},
+		Argv:   []string{"echo", "normal-ok"},
 		Cwd:    home,
 		Stdout: &stdout,
 		Stderr: &stderr,
 	})
-	if code != 0 || !strings.Contains(stderr.String(), `runs under acquire "bg-stack"`) {
-		t.Fatalf("Exec under detached lease = (code=%d, stderr=%q)", code, stderr.String())
+	if code != 0 || strings.TrimSpace(stdout.String()) != "normal-ok" || strings.Contains(stderr.String(), "runs under acquire") {
+		t.Fatalf("Exec under detached lease = (code=%d, stdout=%q, stderr=%q)", code, stdout.String(), stderr.String())
+	}
+
+	// --class stack exec reports (non-blocking, est ...) and records telemetry.
+	stdout.Reset()
+	stderr.Reset()
+	code = runner.Exec(cfg, runner.ExecOptions{
+		Label:  "compose-up",
+		Class:  "stack",
+		Wait:   2 * time.Second,
+		Argv:   []string{"echo", "stack-run-ok"},
+		Cwd:    home,
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+	if code != 0 || strings.TrimSpace(stdout.String()) != "stack-run-ok" || !strings.Contains(stderr.String(), "started (non-blocking, est 1.5 GB") {
+		t.Fatalf("Exec --class stack = (code=%d, stdout=%q, stderr=%q)", code, stdout.String(), stderr.String())
 	}
 }

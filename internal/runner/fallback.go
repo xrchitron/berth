@@ -199,6 +199,7 @@ func execFallback(cfg config.Config, opts ExecOptions, label, key, normCmd, sess
 			dec = sched.TryAdmitOrEnqueue(gate.Request{
 				Token:          1,
 				Mode:           gate.ModeExec,
+				Class:          opts.Class,
 				Label:          label,
 				Key:            key,
 				EstimateMB:     est.EstimateMB,
@@ -251,6 +252,9 @@ func execFallback(cfg config.Config, opts ExecOptions, label, key, normCmd, sess
 	if inherited {
 		fmt.Fprintf(opts.Stderr, "berth: %q runs under acquire %q; running: %s\n",
 			label, grantedHolder.InheritedFrom, strings.Join(opts.Argv, " "))
+	} else if grantedHolder.IsNonBlocking() {
+		fmt.Fprintf(opts.Stderr, "berth: %q started (non-blocking, est %s GB %s); running: %s\n",
+			label, config.FormatGB(grantedHolder.EstimateMB), est.Source, strings.Join(opts.Argv, " "))
 	} else {
 		fmt.Fprintf(opts.Stderr, "berth: %q started with %s GB (%s); running: %s\n",
 			label, config.FormatGB(grantedHolder.EstimateMB), est.Source, strings.Join(opts.Argv, " "))
@@ -328,18 +332,13 @@ func acquireFallback(cfg config.Config, opts AcquireOptions, sessionID string, o
 			if err != nil {
 				return err
 			}
-			est := st.Estimate(store.EstimateRequest{
-				Label:      opts.Label,
-				Class:      opts.Class,
-				ExplicitGB: opts.ExplicitGB,
-				Policy:     config.PolicyStatic,
-			}, now)
 			dec = sched.TryAdmitOrEnqueue(gate.Request{
 				Token:          1,
 				Mode:           gate.ModeAcquire,
+				Class:          opts.Class,
 				Label:          opts.Label,
-				EstimateMB:     est.EstimateMB,
-				EstimateSource: est.Source,
+				EstimateMB:     0,
+				EstimateSource: "non-blocking",
 				Priority:       gate.PriorityBackground,
 				Source:         opts.Source,
 				SessionID:      sessionID,
@@ -366,8 +365,8 @@ func acquireFallback(cfg config.Config, opts AcquireOptions, sessionID string, o
 			if dec.Renewed {
 				verb = "renewed"
 			}
-			fmt.Fprintf(opts.Stdout, "berth: %q %s %s GB for %s%s. After stopping your stack: berth release --label %q\n",
-				opts.Label, verb, config.FormatGB(dec.Holder.EstimateMB), gate.FormatDurationShort(opts.TTL),
+			fmt.Fprintf(opts.Stdout, "berth: %q %s stack lease (non-blocking) for %s%s. After stopping your stack: berth release --label %q\n",
+				opts.Label, verb, gate.FormatDurationShort(opts.TTL),
 				formatAcquireLifecycleNote(opts.Detached, ownerPID), opts.Label)
 			return ExitOK
 		}
@@ -452,7 +451,7 @@ func StatusFallback(cfg config.Config) (*daemon.StatusResponse, error) {
 					ID:           h.ID,
 					Label:        h.Label,
 					Source:       h.Source,
-					WeightMB:     h.EstimateMB,
+					WeightMB:     h.EffectiveMB(),
 					SessionID:    h.SessionID,
 					OwnerPID:     h.PID,
 					Detached:     h.Detached,
@@ -461,6 +460,8 @@ func StatusFallback(cfg config.Config) (*daemon.StatusResponse, error) {
 					HeldSec:      int(now.Sub(h.Since).Seconds()),
 					ExpiresInSec: expIn,
 					Shadow:       h.Shadow,
+					Forced:       h.Forced,
+					NonBlocking:  h.IsNonBlocking(),
 				})
 			} else {
 				running = append(running, daemon.HolderView{
@@ -476,6 +477,8 @@ func StatusFallback(cfg config.Config) (*daemon.StatusResponse, error) {
 					Since:          h.Since,
 					ElapsedSec:     int(now.Sub(h.Since).Seconds()),
 					InheritedFrom:  h.InheritedFrom,
+					Forced:         h.Forced,
+					NonBlocking:    h.IsNonBlocking(),
 				})
 			}
 		}

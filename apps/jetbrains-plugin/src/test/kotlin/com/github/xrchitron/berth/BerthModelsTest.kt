@@ -67,6 +67,18 @@ class BerthModelsTest {
         assertEquals("Berth 2.1/4.3 GB · 1 run", running.text)
         assertEquals(StatusBarTone.NORMAL, running.tone)
 
+        val leaseOnly = deriveStatusBar(
+            readyBinary(),
+            sampleStatus(
+                heldMB = 0,
+                leases = listOf(LeaseView(id = 2, label = "dev-stack", weightMB = 0, nonBlocking = true))
+            ),
+            null
+        )
+        assertEquals("Berth · 46% free · 1 lease", leaseOnly.text)
+        assertEquals(StatusBarTone.NORMAL, leaseOnly.tone)
+        assertEquals(true, leaseOnly.tooltip.contains("non-blocking"))
+
         val waiting = deriveStatusBar(
             readyBinary(),
             sampleStatus(

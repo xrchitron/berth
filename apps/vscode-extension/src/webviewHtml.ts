@@ -126,6 +126,7 @@ function renderQueueTab(state: BerthViewState, vm: PanelViewModel, busy: string 
               <div class="item-sub muted small">${escapeHtml(mem)}</div>
               <div class="item-meta">
                 ${renderBadge(job.source, 'accent')}
+                ${job.nonBlocking ? renderBadge('non-blocking', 'neutral') : ''}
                 ${job.forced ? renderBadge('forced', 'warning') : ''}
                 ${job.inheritedFrom ? renderBadge(`inherited: ${job.inheritedFrom}`, 'success') : ''}
                 <span class="muted xs">started ${escapeHtml(started)}${job.etaLabel ? ` · ${escapeHtml(job.etaLabel)}` : ''}</span>
@@ -145,7 +146,7 @@ function renderQueueTab(state: BerthViewState, vm: PanelViewModel, busy: string 
       ? '<p class="muted small">No active stack leases.</p>'
       : `<ul class="item-list">${vm.leases
           .map((lease) => {
-            const desc = `${lease.weightGB} GB · expires in ${lease.expiresInLabel}${lease.sessionId ? ` · ${lease.sessionId}` : ''}`
+            const desc = `non-blocking · expires in ${lease.expiresInLabel}${lease.sessionId ? ` · ${lease.sessionId}` : ''}`
             return `<li class="list-item">
               <div class="item-title">${escapeHtml(lease.label)}</div>
               <div class="item-sub muted small">${escapeHtml(desc)}</div>

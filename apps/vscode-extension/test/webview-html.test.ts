@@ -148,10 +148,12 @@ describe('webview HTML rendering and security', () => {
     assert.ok(setupBody.includes('proc_pid_rusage'))
   })
 
-  it('renders Waiting Queue Bump and Force Run buttons, promoted/forced badges, and hides buttons when waiter id is absent', () => {
+  it('renders Waiting Queue Bump and Force Run buttons, promoted/forced/non-blocking badges, and hides buttons when waiter id is absent', () => {
     const state = sampleState()
     state.status!.running[0].forced = true
+    state.status!.running[0].nonBlocking = true
     state.status!.leases[0].forced = true
+    state.status!.leases[0].nonBlocking = true
     state.status!.waiting = [
       {
         id: 11,
@@ -185,6 +187,8 @@ describe('webview HTML rendering and security', () => {
 
     const html = renderPanelBody(state, 'queue', { column: 'samples', direction: 'desc' }, null, null)
     assert.ok(html.includes('>forced</span>'))
+    assert.ok(html.includes('>non-blocking</span>'))
+    assert.ok(html.includes('non-blocking · expires in'))
     assert.ok(html.includes('>promoted</span>'))
     assert.ok(html.includes('data-action="bumpWaiter" data-id="11" disabled'))
     assert.ok(html.includes('data-action="bumpWaiter" data-id="12">Bump</button>'))

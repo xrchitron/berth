@@ -157,17 +157,12 @@ func ObserveShadowAcquire(cfg config.Config, label, class string, explicitGB flo
 			sched.RestoreLeases(live, now)
 			sched.PruneDeadHolders(platform.IsProcessAlive)
 		}
-		est := st.Estimate(store.EstimateRequest{
-			Label:      label,
-			Class:      class,
-			ExplicitGB: explicitGB,
-			Policy:     config.PolicyStatic,
-		}, now)
 		sched.UpsertShadowLease(gate.Request{
 			Mode:           gate.ModeAcquire,
+			Class:          class,
 			Label:          label,
-			EstimateMB:     est.EstimateMB,
-			EstimateSource: est.Source,
+			EstimateMB:     0,
+			EstimateSource: "non-blocking",
 			Source:         source,
 			SessionID:      sessionID,
 			PID:            sessInfo.OwnerPID,
@@ -274,6 +269,7 @@ func queryObserveCounterfactual(cfg config.Config, label, key, normCmd, sessionI
 	if metrics, err := platform.ReadMemoryMetrics(); err == nil {
 		wouldAdmit, waitReason = sched.SimulateAdmit(gate.Request{
 			Mode:       gate.ModeExec,
+			Class:      opts.Class,
 			Label:      label,
 			Key:        key,
 			EstimateMB: estMB,

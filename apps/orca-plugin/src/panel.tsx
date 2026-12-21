@@ -238,6 +238,7 @@ function renderLiveTab(state: BerthViewState, vm: PanelViewModel, busy: string |
               >
                 <Row gap="xs" align="center" wrap>
                   <Badge tone="accent">{job.source}</Badge>
+                  {job.nonBlocking ? <Badge tone="neutral">non-blocking</Badge> : null}
                   {job.forced ? <Badge tone="warning">forced</Badge> : null}
                   {job.inheritedFrom ? (
                     <Badge tone="success">inherited: {job.inheritedFrom}</Badge>
@@ -265,7 +266,7 @@ function renderLiveTab(state: BerthViewState, vm: PanelViewModel, busy: string |
                 key={lease.key}
                 title={lease.label}
                 icon="layers"
-                description={`${lease.weightGB} GB · expires in ${lease.expiresInLabel}${lease.sessionId ? ` · ${lease.sessionId}` : ''}`}
+                description={`non-blocking · expires in ${lease.expiresInLabel}${lease.sessionId ? ` · ${lease.sessionId}` : ''}`}
               >
                 <Row gap="xs" align="center" justify="between" wrap>
                   <Row gap="xs" align="center">

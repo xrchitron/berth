@@ -52,6 +52,7 @@ type ServerMsg struct {
 	ETASec         int             `json:"etaSec,omitempty"`
 	Granted        bool            `json:"granted,omitempty"`
 	Forced         bool            `json:"forced,omitempty"`
+	NonBlocking    bool            `json:"nonBlocking,omitempty"`
 	Inherited      bool            `json:"inherited,omitempty"`
 	InheritedFrom  string          `json:"inheritedFrom,omitempty"`
 	Renewed        bool            `json:"renewed,omitempty"`
@@ -80,6 +81,7 @@ type HolderView struct {
 	AvgDurationMs  int64         `json:"avgDurationMs,omitempty"`
 	InheritedFrom  string        `json:"inheritedFrom,omitempty"`
 	Forced         bool          `json:"forced,omitempty"`
+	NonBlocking    bool          `json:"nonBlocking,omitempty"`
 }
 
 // LeaseView describes an active acquire stack lease in status JSON.
@@ -97,6 +99,7 @@ type LeaseView struct {
 	ExpiresInSec int       `json:"expiresInSec"`
 	Shadow       bool      `json:"shadow,omitempty"`
 	Forced       bool      `json:"forced,omitempty"`
+	NonBlocking  bool      `json:"nonBlocking,omitempty"`
 }
 
 // StatusResponse is the JSON schema returned by `berth status --json` and consumed by the Orca plugin.

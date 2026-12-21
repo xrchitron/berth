@@ -8,6 +8,7 @@ import (
 	"github.com/xrchitron/berth/internal/config"
 	"github.com/xrchitron/berth/internal/gate"
 	"github.com/xrchitron/berth/internal/platform"
+	"github.com/xrchitron/berth/internal/store"
 )
 
 // Scenario S1 (AC-1, AC-2): Background jobs bumped ahead of interactive in LIFO order;
@@ -217,35 +218,34 @@ func TestS3ForceAdmitBypassesAllGatesAndAccountsOversubscription(t *testing.T) {
 	}
 }
 
-func TestForceAdmitAcquireLeasePersistsForcedFlag(t *testing.T) {
+func TestAcquireAdmitsImmediatelyAndRestoreRoundTripsForcedFlag(t *testing.T) {
 	s := testScheduler()
 	t0 := time.Unix(1000, 0)
 	metrics := platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal}
 
 	s.TryAdmitOrEnqueue(gate.Request{Token: 1, Mode: gate.ModeExec, Label: "holder", EstimateMB: 4096}, metrics, t0)
-	s.TryAdmitOrEnqueue(gate.Request{
-		Token:      2,
-		Mode:       gate.ModeAcquire,
-		Label:      "dev-stack",
-		EstimateMB: 1536,
-		TTL:        time.Hour,
+	dec := s.TryAdmitOrEnqueue(gate.Request{
+		Token: 2,
+		Mode:  gate.ModeAcquire,
+		Class: config.ClassStack,
+		Label: "dev-stack",
+		TTL:   time.Hour,
 	}, metrics, t0.Add(time.Second))
-
-	dec, ok := s.ForceAdmitWaiter(2, t0.Add(2*time.Second))
-	if !ok || !dec.Forced || !dec.Holder.Forced {
-		t.Fatalf("ForceAdmitWaiter(acquire) = (%+v, %v)", dec, ok)
+	if !dec.Granted || dec.Forced || !dec.Holder.IsNonBlocking() {
+		t.Fatalf("expected immediate non-blocking acquire grant without queueing, got %+v", dec)
 	}
 
-	exported := s.ExportLeases(t0.Add(3 * time.Second))
-	if len(exported) != 1 || !exported[0].Forced {
-		t.Fatalf("exported leases = %+v, want Forced=true", exported)
-	}
-
+	// Legacy leases.json with Forced=true still round-trips Forced cleanly while remaining non-blocking (WeightMB=0).
 	s2 := testScheduler()
-	s2.RestoreLeases(exported, t0.Add(4*time.Second))
-	holders := s2.Holders()
-	if len(holders) != 1 || !holders[0].Forced {
-		t.Fatalf("restored holders = %+v, want Forced=true", holders)
+	s2.RestoreLeases([]store.Lease{
+		{ID: 2, Label: "dev-stack", WeightMB: 1536, Since: t0, ExpiresAt: t0.Add(time.Hour), Forced: true},
+	}, t0.Add(2*time.Second))
+	if got := s2.HeldMB(); got != 0 {
+		t.Fatalf("HeldMB() = %d, want 0", got)
+	}
+	exported := s2.ExportLeases(t0.Add(3 * time.Second))
+	if len(exported) != 1 || !exported[0].Forced || exported[0].WeightMB != 0 {
+		t.Fatalf("exported leases = %+v, want Forced=true WeightMB=0", exported)
 	}
 }
 

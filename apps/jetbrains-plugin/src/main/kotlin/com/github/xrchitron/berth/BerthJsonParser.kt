@@ -196,7 +196,8 @@ object BerthJsonParser {
             elapsedSec = obj.int("elapsedSec"),
             avgDurationMs = obj.long("avgDurationMs"),
             inheritedFrom = obj.str("inheritedFrom"),
-            forced = obj.bool("forced")
+            forced = obj.bool("forced"),
+            nonBlocking = obj.bool("nonBlocking")
         )
     }
 
@@ -213,7 +214,8 @@ object BerthJsonParser {
             heldSec = obj.int("heldSec"),
             expiresInSec = obj.int("expiresInSec"),
             shadow = obj.bool("shadow"),
-            forced = obj.bool("forced")
+            forced = obj.bool("forced"),
+            nonBlocking = obj.bool("nonBlocking")
         )
     }
 

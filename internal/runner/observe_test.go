@@ -236,12 +236,12 @@ func TestShadowLeasesVisibleToObserveQueryWithoutBlockingLiveJobs(t *testing.T) 
 		<-srvDone
 	})
 
-	// Register a 1.5 GB shadow lease in another session.
+	// Register a non-blocking shadow stack lease in another session.
 	cfgOtherSession := cfg
 	cfgOtherSession.Session = "session-stack"
 	ObserveShadowAcquire(cfgOtherSession, "local-stack", "stack", 0, time.Hour, "cli")
 
-	// A 1.0 GB observe run in a different session sees the 1.5 GB shadow lease (1.5 + 1.0 > 2.0 -> wouldAdmit=false).
+	// Shadow stack leases are non-blocking: neither counterfactual observe_query nor live exec is blocked by them.
 	cfgRunSession := cfg
 	cfgRunSession.Session = "session-worker"
 	var out bytes.Buffer
@@ -258,18 +258,15 @@ func TestShadowLeasesVisibleToObserveQueryWithoutBlockingLiveJobs(t *testing.T) 
 
 	st, _ := store.Open(home, 20, 90)
 	shadows, _ := st.ReadShadow()
-	if len(shadows) != 1 || shadows[0].BerthWouldAdmit {
-		t.Fatalf("expected counterfactual wouldAdmit=false due to shadow lease, got %+v", shadows)
-	}
-	if !strings.Contains(shadows[0].BerthWaitReason, "1.5 GB") {
-		t.Fatalf("expected shadow wait reason to show 1.5 GB weight, got %q", shadows[0].BerthWaitReason)
+	if len(shadows) != 1 || !shadows[0].BerthWouldAdmit {
+		t.Fatalf("expected counterfactual wouldAdmit=true alongside non-blocking shadow stack lease, got %+v", shadows)
 	}
 
 	// Real `berth release --label local-stack` must NOT remove a shadow lease.
 	var relOut, relErr bytes.Buffer
 	_ = Release(cfgOtherSession, "local-stack", false, &relOut, &relErr)
-	if leases, err := st.LoadLiveLeases(time.Now().UTC()); err != nil || len(leases) != 1 || !leases[0].Shadow {
-		t.Fatalf("expected real release to leave shadow lease intact, got leases=%+v err=%v", leases, err)
+	if leases, err := st.LoadLiveLeases(time.Now().UTC()); err != nil || len(leases) != 1 || !leases[0].Shadow || leases[0].WeightMB != 0 {
+		t.Fatalf("expected real release to leave non-blocking shadow lease intact, got leases=%+v err=%v", leases, err)
 	}
 
 	// Meanwhile, a REAL scheduled exec of 1.0 GB must NOT be blocked by the shadow lease!
@@ -287,21 +284,45 @@ func TestShadowLeasesVisibleToObserveQueryWithoutBlockingLiveJobs(t *testing.T) 
 		t.Fatalf("expected real exec to ignore shadow lease, got code=%d out=%q err=%q", execCode, execOut.String(), execErr.String())
 	}
 
-	// Releasing the shadow lease makes subsequent observe_query see wouldAdmit=true.
+	// Releasing the shadow lease removes it cleanly from leases.json.
 	ObserveShadowRelease(cfgOtherSession, "local-stack")
-	code = Observe(cfgRunSession, ObserveOptions{
-		Label:  "browser-job-2",
-		Class:  "browser",
-		Argv:   []string{"sh", "-c", "echo ok2"},
+	if leases, err := st.LoadLiveLeases(time.Now().UTC()); err != nil || len(leases) != 0 {
+		t.Fatalf("expected 0 leases after ObserveShadowRelease, got leases=%+v err=%v", leases, err)
+	}
+
+	// Also verify `--class stack` observe returns wouldAdmit=true even when a live blocking holder fills budget.
+	holderClient, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial holderClient: %v", err)
+	}
+	defer holderClient.Close()
+	if resp, err := holderClient.Send(daemon.ClientMsg{
+		Type: "admit", Mode: "exec", Label: "busy-holder", ExplicitGB: 1.8, PID: os.Getpid(),
+	}); err != nil || resp.Type != "grant" {
+		t.Fatalf("admit busy-holder: resp=%+v err=%v", resp, err)
+	}
+
+	if code := Observe(cfgRunSession, ObserveOptions{
+		Label:  "observe-blocked-unit",
+		Class:  "unit",
+		Argv:   []string{"sh", "-c", "echo unit"},
 		Cwd:    home,
 		Stdout: &out,
-	})
-	if code != 0 {
-		t.Fatalf("second Observe exit = %d", code)
+	}); code != 0 {
+		t.Fatalf("Observe(unit) exit = %d", code)
+	}
+	if code := Observe(cfgRunSession, ObserveOptions{
+		Label:  "observe-stack-run",
+		Class:  "stack",
+		Argv:   []string{"sh", "-c", "echo stack"},
+		Cwd:    home,
+		Stdout: &out,
+	}); code != 0 {
+		t.Fatalf("Observe(stack) exit = %d", code)
 	}
 	shadows, _ = st.ReadShadow()
-	if len(shadows) != 2 || !shadows[1].BerthWouldAdmit {
-		t.Fatalf("expected wouldAdmit=true after shadow lease release, got %+v", shadows)
+	if len(shadows) != 3 || shadows[1].BerthWouldAdmit || !shadows[2].BerthWouldAdmit {
+		t.Fatalf("expected unit wouldAdmit=false and stack wouldAdmit=true under full budget, got %+v", shadows)
 	}
 }
 

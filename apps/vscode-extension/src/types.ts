@@ -32,6 +32,7 @@ export interface HolderView {
   avgDurationMs?: number
   inheritedFrom?: string
   forced?: boolean
+  nonBlocking?: boolean
 }
 
 export interface LeaseView {
@@ -46,6 +47,7 @@ export interface LeaseView {
   expiresInSec: number
   shadow?: boolean
   forced?: boolean
+  nonBlocking?: boolean
 }
 
 export interface WaiterSnapshot {
@@ -439,9 +441,9 @@ export function deriveStatusBar(
   if (leaseCount > 0) {
     const label = leaseCount === 1 ? '1 lease' : `${leaseCount} leases`
     return {
-      text: `$(pulse) Berth ${held}/${budget} GB · ${label}`,
+      text: `$(pulse) Berth · ${freePct}% free · ${label}`,
       severity: 'normal',
-      tooltip: `${held}/${budget} GB held by stack leases · ${freePct}% free${cpuTip} (pressure ${status.memory.pressure}).`
+      tooltip: `${label} active (non-blocking) · ${budget} GB budget available · ${freePct}% free${cpuTip} (pressure ${status.memory.pressure}).`
     }
   }
 

@@ -141,6 +141,9 @@ func Exec(cfg config.Config, opts ExecOptions) int {
 	if grant.Inherited {
 		fmt.Fprintf(opts.Stderr, "berth: %q runs under acquire %q; running: %s\n",
 			label, grant.InheritedFrom, strings.Join(opts.Argv, " "))
+	} else if grant.NonBlocking || opts.Class == config.ClassStack {
+		fmt.Fprintf(opts.Stderr, "berth: %q started (non-blocking, est %s GB %s); running: %s\n",
+			label, config.FormatGB(grant.EstimateMB), grant.EstimateSource, strings.Join(opts.Argv, " "))
 	} else if grant.Forced {
 		fmt.Fprintf(opts.Stderr, "berth: %q force-started with %s GB (%s); running: %s\n",
 			label, config.FormatGB(grant.EstimateMB), grant.EstimateSource, strings.Join(opts.Argv, " "))
@@ -243,8 +246,8 @@ func Acquire(cfg config.Config, opts AcquireOptions) int {
 	} else if grant.Forced {
 		verb = "force-acquired"
 	}
-	fmt.Fprintf(opts.Stdout, "berth: %q %s %s GB for %s%s. After stopping your stack: berth release --label %q\n",
-		opts.Label, verb, config.FormatGB(grant.EstimateMB), gate.FormatDurationShort(opts.TTL),
+	fmt.Fprintf(opts.Stdout, "berth: %q %s stack lease (non-blocking) for %s%s. After stopping your stack: berth release --label %q\n",
+		opts.Label, verb, gate.FormatDurationShort(opts.TTL),
 		formatAcquireLifecycleNote(opts.Detached, ownerPID), opts.Label)
 	return ExitOK
 }

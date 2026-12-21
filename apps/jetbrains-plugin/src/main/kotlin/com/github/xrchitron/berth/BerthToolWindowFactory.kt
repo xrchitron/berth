@@ -289,7 +289,7 @@ class BerthToolWindowPanel(private val project: Project) : JBPanel<BerthToolWind
             val lease = currentLeases[row]
             val answer = Messages.showYesNoDialog(
                 project,
-                "Release stack lease \"${lease.label}\" (${formatGB(lease.weightMB)} GB)?",
+                "Release stack lease \"${lease.label}\" (non-blocking)?",
                 "Release Berth Stack Lease",
                 "Release",
                 "Cancel",
@@ -488,6 +488,7 @@ class BerthToolWindowPanel(private val project: Project) : JBPanel<BerthToolWind
             }
             val baseSrc = job.source.ifBlank { "cli" }
             val tags = ArrayList<String>()
+            if (job.nonBlocking) tags.add("non-blocking")
             if (job.forced) tags.add("forced")
             if (job.inheritedFrom.isNotBlank()) tags.add("inherited: ${job.inheritedFrom}")
             val src = if (tags.isNotEmpty()) "$baseSrc (${tags.joinToString(", ")})" else baseSrc
@@ -503,7 +504,7 @@ class BerthToolWindowPanel(private val project: Project) : JBPanel<BerthToolWind
             leasesModel.addRow(
                 arrayOf(
                     lease.label,
-                    "${formatGB(lease.weightMB)} GB",
+                    "non-blocking",
                     kind,
                     "held ${formatDurationShort(lease.heldSec)} / exp ${formatDurationShort(lease.expiresInSec)}"
                 )

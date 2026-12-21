@@ -226,6 +226,31 @@ describe('deriveStatusBar and formatting helpers', () => {
     assert.equal(snap.severity, 'normal')
   })
 
+  it('shows free percentage and lease count when only non-blocking stack leases are active', () => {
+    const snap = deriveStatusBar(
+      readyBinary(),
+      sampleStatus({
+        heldMB: 0,
+        leases: [
+          {
+            id: 7,
+            label: 'dev-stack',
+            weightMB: 0,
+            since: '2026-01-01T00:00:00Z',
+            expiresAt: '2026-01-01T00:30:00Z',
+            heldSec: 30,
+            expiresInSec: 1770,
+            nonBlocking: true
+          }
+        ]
+      }),
+      null
+    )
+    assert.equal(snap.text, '$(pulse) Berth · 46% free · 1 lease')
+    assert.equal(snap.severity, 'normal')
+    assert.match(snap.tooltip, /non-blocking/)
+  })
+
   it('uses warning severity when jobs are waiting in queue', () => {
     const snap = deriveStatusBar(
       readyBinary(),
@@ -379,8 +404,30 @@ describe('buildPanelViewModel', () => {
     const state: BerthViewState = {
       binary: readyBinary(),
       status: sampleStatus({
-        running: [{ id: 1, label: 'run-forced', estimateMB: 1024, since: '2026-01-01T00:00:00Z', elapsedSec: 5, forced: true }],
-        leases: [{ id: 2, label: 'lease-forced', weightMB: 1024, since: '2026-01-01T00:00:00Z', expiresAt: '2026-01-01T01:00:00Z', heldSec: 10, expiresInSec: 3590, forced: true }],
+        running: [
+          {
+            id: 1,
+            label: 'run-forced',
+            estimateMB: 1024,
+            since: '2026-01-01T00:00:00Z',
+            elapsedSec: 5,
+            forced: true,
+            nonBlocking: true
+          }
+        ],
+        leases: [
+          {
+            id: 2,
+            label: 'lease-forced',
+            weightMB: 0,
+            since: '2026-01-01T00:00:00Z',
+            expiresAt: '2026-01-01T01:00:00Z',
+            heldSec: 10,
+            expiresInSec: 3590,
+            forced: true,
+            nonBlocking: true
+          }
+        ],
         waiting: [
           { id: 10, position: 1, label: 'head-promoted', priority: 'background', promoted: true, estimateMB: 1024, queuedAt: '2026-01-01T00:00:00Z', reason: 'budget' },
           { id: 11, position: 2, label: 'tail', priority: 'background', promoted: false, estimateMB: 1024, queuedAt: '2026-01-01T00:00:01Z', reason: 'behind #1' }
@@ -394,7 +441,9 @@ describe('buildPanelViewModel', () => {
     }
     const vm = buildPanelViewModel(state)
     assert.equal(vm.running[0].forced, true)
+    assert.equal(vm.running[0].nonBlocking, true)
     assert.equal(vm.leases[0].forced, true)
+    assert.equal(vm.leases[0].nonBlocking, true)
     assert.equal(vm.waiting[0].id, 10)
     assert.equal(vm.waiting[0].promoted, true)
     assert.equal(vm.waiting[0].canBump, false)

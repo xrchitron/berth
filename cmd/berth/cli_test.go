@@ -190,18 +190,33 @@ func TestFormatShortAndTmuxStatusAcrossStates(t *testing.T) {
 			wantTmux:  "#[fg=yellow]●#[default] Berth 24%",
 		},
 		{
-			name: "active lease ignores shadow leases",
+			name: "active lease ignores shadow leases and shows free% without CPU",
 			status: daemon.StatusResponse{
 				BudgetMB: 4403,
-				HeldMB:   2048,
+				HeldMB:   0,
 				Memory:   platform.MemoryMetrics{FreePct: 42, Pressure: platform.PressureNormal},
 				Leases: []daemon.LeaseView{
-					{Label: "dev-stack", WeightMB: 2048},
-					{Label: "shadow-stack", WeightMB: 1024, Shadow: true},
+					{Label: "dev-stack", WeightMB: 0, NonBlocking: true},
+					{Label: "shadow-stack", WeightMB: 0, Shadow: true, NonBlocking: true},
 				},
 			},
-			wantShort: "Berth 2.0/4.3G (1 lease)",
-			wantTmux:  "#[fg=cyan]●#[default] Berth 2.0/4.3G · 1 lease",
+			wantShort: "Berth 42% free (1 lease)",
+			wantTmux:  "#[fg=cyan]●#[default] Berth 42% free · 1 lease",
+		},
+		{
+			name: "active lease with CPU shows free% + CPU + lease count",
+			status: daemon.StatusResponse{
+				BudgetMB: 4403,
+				HeldMB:   0,
+				CPUPct:   intPtr(20),
+				CPUs:     10,
+				Memory:   platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal, CPUPct: 20, CPUs: 10, CPUSupported: true},
+				Leases: []daemon.LeaseView{
+					{Label: "dev-stack", WeightMB: 0, NonBlocking: true},
+				},
+			},
+			wantShort: "Berth 50% free · CPU 20% · 1 lease",
+			wantTmux:  "#[fg=cyan]●#[default] Berth 50% free · CPU 20% · 1 lease",
 		},
 		{
 			name: "running jobs with CPU",
@@ -396,10 +411,11 @@ func TestPrintHumanStatusDisplaysIDPromotedAndForcedMarkers(t *testing.T) {
 		Memory:      platform.MemoryMetrics{FreePct: 30, Pressure: platform.PressureWarn},
 		Swap:        "none",
 		Leases: []daemon.LeaseView{
-			{ID: 2, Label: "dev-stack", WeightMB: 1536, Detached: true, Forced: true, HeldSec: 12, ExpiresInSec: 3600},
+			{ID: 2, Label: "dev-stack", WeightMB: 0, NonBlocking: true, Detached: true, Forced: true, HeldSec: 12, ExpiresInSec: 3600},
 		},
 		Running: []daemon.HolderView{
 			{ID: 3, Label: "api: int", EstimateMB: 2560, EstimateSource: "class", PID: 1234, ElapsedSec: 5, Forced: true},
+			{ID: 4, Label: "compose up", EstimateMB: 1536, CurrentMB: 1024, EstimateSource: "class", PID: 5678, ElapsedSec: 20, NonBlocking: true},
 		},
 		Waiting: []gate.WaiterSnapshot{
 			{ID: 9, Position: 1, Label: "acme-api: integration", Priority: gate.PriorityBackground, Promoted: true, EstimateMB: 2048, Reason: "budget: full"},
@@ -412,13 +428,17 @@ func TestPrintHumanStatusDisplaysIDPromotedAndForcedMarkers(t *testing.T) {
 		return 0
 	})
 	for _, want := range []string{
-		`acquire, detached, forced`,
+		`"dev-stack" (acquire, non-blocking, detached, forced, held 12s, expires in 1h0m)`,
 		`class, forced, exec pid 1234`,
+		`"compose up" (1.5 GB class, non-blocking, live 1.0 GB, exec pid 5678, running 20s)`,
 		`#1 [id:9, promoted] "acme-api: integration"`,
 		`#2 [id:7] "acme-web: build"`,
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("human status missing %q in:\n%s", want, out)
 		}
+	}
+	if strings.Contains(out, "0.0 GB, acquire") {
+		t.Errorf("human status should never display 0.0 GB for acquire lease:\n%s", out)
 	}
 }

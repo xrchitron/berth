@@ -34,7 +34,8 @@ data class HolderView(
     val elapsedSec: Int = 0,
     val avgDurationMs: Long = 0,
     val inheritedFrom: String = "",
-    val forced: Boolean = false
+    val forced: Boolean = false,
+    val nonBlocking: Boolean = false
 )
 
 data class LeaseView(
@@ -48,7 +49,8 @@ data class LeaseView(
     val heldSec: Int = 0,
     val expiresInSec: Int = 0,
     val shadow: Boolean = false,
-    val forced: Boolean = false
+    val forced: Boolean = false,
+    val nonBlocking: Boolean = false
 )
 
 data class WaiterSnapshot(
@@ -406,9 +408,9 @@ fun deriveStatusBar(
     if (leaseCount > 0) {
         val leaseLabel = if (leaseCount == 1) "1 lease" else "$leaseCount leases"
         return StatusBarSnapshot(
-            text = "Berth $held/$budget GB · $leaseLabel",
+            text = "Berth · $freePct% free · $leaseLabel",
             tone = StatusBarTone.NORMAL,
-            tooltip = "$held/$budget GB held by stack leases · $freePct% free$cpuTip (pressure ${status.memory.pressure})."
+            tooltip = "$leaseLabel active (non-blocking) · $budget GB budget available · $freePct% free$cpuTip (pressure ${status.memory.pressure})."
         )
     }
     return StatusBarSnapshot(

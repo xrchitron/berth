@@ -392,7 +392,10 @@ describe('real Go binary <-> Orca plugin worker E2E integration', () => {
     const withLease = await worker.request('berth.refresh', { includeDoctor: false })
     assert.equal(withLease.status?.leases.length, 1)
     assert.equal(withLease.status?.leases[0].label, 'e2e-stack')
-    assert.equal(withLease.statusBar.text, 'Berth 1.5/4.0 GB · 1 lease')
+    assert.equal(withLease.status?.leases[0].weightMB, 0)
+    assert.equal(withLease.status?.leases[0].nonBlocking, true)
+    assert.equal(withLease.status?.heldMB, 0)
+    assert.equal(withLease.statusBar.text, 'Berth · 60% free · 1 lease')
 
     const relActive = await worker.request('berth.releaseLease', { label: 'e2e-stack' })
     assert.equal(relActive.ok, true)

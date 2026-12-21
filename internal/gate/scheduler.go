@@ -32,6 +32,7 @@ const (
 type Holder struct {
 	ID             uint64    `json:"id"`
 	Mode           Mode      `json:"mode"`
+	Class          string    `json:"class,omitempty"`
 	Label          string    `json:"label"`
 	Key            string    `json:"key,omitempty"`
 	EstimateMB     int       `json:"estimateMB"`
@@ -53,19 +54,17 @@ type Holder struct {
 
 const settleBypassMarginMB = 4096
 
+// IsNonBlocking reports whether the holder is a non-blocking stack lease or --class stack run.
+// Non-blocking holders do not reserve scheduler memory budget, trigger settle windows, or block other jobs.
+func (h Holder) IsNonBlocking() bool {
+	return h.Mode == ModeAcquire || h.Class == config.ClassStack
+}
+
 // EffectiveMB returns the holder's memory budget contribution in MB.
-// Shadow holders contribute 0. Inherited exec holders contribute only their live measured
-// CurrentMB (0 until reported via usage) so same-session commands are never double-charged
-// against their parent lease while other sessions still observe actual RAM consumption.
+// Shadow and non-blocking (stack/acquire) holders contribute 0.
 // Regular holders contribute max(EstimateMB, CurrentMB) so growing jobs cannot oversubscribe.
 func (h Holder) EffectiveMB() int {
-	if h.Shadow {
-		return 0
-	}
-	if h.InheritedFrom != "" {
-		if h.CurrentMB > 0 {
-			return h.CurrentMB
-		}
+	if h.Shadow || h.IsNonBlocking() {
 		return 0
 	}
 	if h.CurrentMB > h.EstimateMB {
@@ -78,6 +77,7 @@ func (h Holder) EffectiveMB() int {
 type Request struct {
 	Token          uint64
 	Mode           Mode
+	Class          string
 	Label          string
 	Key            string
 	EstimateMB     int
@@ -92,6 +92,11 @@ type Request struct {
 	AvgDurationMs  int64
 	QueuedAt       time.Time
 	PromoteSeq     uint64
+}
+
+// IsNonBlocking reports whether the request is a non-blocking stack lease or --class stack run.
+func (r Request) IsNonBlocking() bool {
+	return r.Mode == ModeAcquire || r.Class == config.ClassStack
 }
 
 // Decision is the result of evaluating a Request against the scheduler state.
@@ -175,9 +180,10 @@ func (s *Scheduler) RestoreLeases(leases []store.Lease, now time.Time) {
 		s.holders = append(s.holders, &Holder{
 			ID:             id,
 			Mode:           ModeAcquire,
+			Class:          config.ClassStack,
 			Label:          l.Label,
-			EstimateMB:     l.WeightMB,
-			EstimateSource: "lease",
+			EstimateMB:     0,
+			EstimateSource: "non-blocking",
 			Source:         l.Source,
 			SessionID:      l.SessionID,
 			PID:            ownerPID,
@@ -220,7 +226,7 @@ func (s *Scheduler) ExportLeases(now time.Time) []store.Lease {
 		out = append(out, store.Lease{
 			ID:            h.ID,
 			Label:         h.Label,
-			WeightMB:      h.EstimateMB,
+			WeightMB:      h.EffectiveMB(),
 			Source:        h.Source,
 			SessionID:     h.SessionID,
 			OwnerPID:      ownerPID,
@@ -284,8 +290,9 @@ func (s *Scheduler) PruneDeadExecHolders(isAlive func(pid int, start string) boo
 	return removed
 }
 
-// TryAdmitOrEnqueue checks lease inheritance/renewal first, otherwise enqueues and evaluates
-// head-of-line admission against budget, settle, pressure, and free %.
+// TryAdmitOrEnqueue handles same-label acquire renewal and immediate non-blocking stack
+// admission first, otherwise enqueues and evaluates head-of-line admission against budget,
+// settle, pressure, free %, and CPU gates.
 func (s *Scheduler) TryAdmitOrEnqueue(req Request, metrics platform.MemoryMetrics, now time.Time) Decision {
 	s.PruneExpired(now)
 	if req.Priority == "" {
@@ -295,43 +302,46 @@ func (s *Scheduler) TryAdmitOrEnqueue(req Request, metrics platform.MemoryMetric
 		req.QueuedAt = now
 	}
 
-	// 1. Check active acquire lease inheritance (same label or same session) and same-label renewal.
-	if lease := s.matchingLease(req); lease != nil {
-		if req.Mode == ModeExec {
-			h := s.addHolder(req, now, lease.Label)
-			return Decision{
-				Token:     req.Token,
-				Granted:   true,
-				Holder:    h,
-				Inherited: true,
+	// 1. Same-label acquire renews TTL and owner binding while keeping original Since.
+	if req.Mode == ModeAcquire {
+		if lease := s.matchingAcquireLease(req.Label); lease != nil {
+			lease.ExpiresAt = now.Add(req.TTL)
+			if req.SessionID != "" {
+				lease.SessionID = req.SessionID
 			}
-		}
-		// Same-label acquire renews TTL while keeping original Since and weight.
-		lease.ExpiresAt = now.Add(req.TTL)
-		if req.SessionID != "" {
-			lease.SessionID = req.SessionID
-		}
-		if req.Detached {
-			lease.Detached = true
-			lease.PID = 0
-			lease.PIDStart = ""
-		} else {
-			lease.Detached = false
-			lease.PID = req.PID
-			lease.PIDStart = req.PIDStart
-		}
-		return Decision{
-			Token:   req.Token,
-			Granted: true,
-			Holder:  *lease,
-			Renewed: true,
+			if req.Detached {
+				lease.Detached = true
+				lease.PID = 0
+				lease.PIDStart = ""
+			} else {
+				lease.Detached = false
+				lease.PID = req.PID
+				lease.PIDStart = req.PIDStart
+			}
+			return Decision{
+				Token:   req.Token,
+				Granted: true,
+				Holder:  *lease,
+				Renewed: true,
+			}
 		}
 	}
 
-	// 2. Insert into priority queue: interactive > background, then FIFO by QueuedAt / Token.
+	// 2. Non-blocking requests (stack leases and --class stack runs) admit immediately
+	// without entering the queue or waiting on admission gates.
+	if req.IsNonBlocking() {
+		h := s.addHolder(req, now, "")
+		return Decision{
+			Token:   req.Token,
+			Granted: true,
+			Holder:  h,
+		}
+	}
+
+	// 3. Insert into priority queue: interactive > background, then FIFO by QueuedAt / Token.
 	s.enqueue(req)
 
-	// 3. Head-of-line evaluation: only the front waiter can be admitted so large jobs never starve.
+	// 4. Head-of-line evaluation: only the front waiter can be admitted so large jobs never starve.
 	if len(s.queue) > 0 && s.queue[0].Token == req.Token {
 		ok, reason, retry := s.canAdmit(req, metrics, now)
 		if ok {
@@ -386,11 +396,11 @@ func (s *Scheduler) EvaluateQueue(metrics platform.MemoryMetrics, now time.Time)
 }
 
 // SimulateAdmit evaluates whether req would be admitted right now without mutating scheduler state
-// (used by Shadow Mode observe_query). Unlike live scheduling, it also considers shadow leases
-// so counterfactual telemetry reflects active legacy stacks without affecting real jobs.
+// (used by Shadow Mode observe_query). Non-blocking requests always admit immediately; blocking
+// requests are evaluated against blocking holders using the same rules as live scheduling.
 func (s *Scheduler) SimulateAdmit(req Request, metrics platform.MemoryMetrics, now time.Time) (wouldAdmit bool, reason string) {
 	s.PruneExpired(now)
-	if s.matchingLeaseIncludeShadow(req) != nil {
+	if req.IsNonBlocking() {
 		return true, ""
 	}
 	if len(s.queue) > 0 {
@@ -403,16 +413,13 @@ func (s *Scheduler) SimulateAdmit(req Request, metrics platform.MemoryMetrics, n
 	return ok, why
 }
 
-// UpsertShadowLease records or renews a shadow stack lease (marked Shadow=true) so observe_query
-// sees stack occupancy without interfering with live scheduled jobs.
+// UpsertShadowLease records or renews a shadow stack lease (marked Shadow=true) so shadow
+// stack lifecycles remain visible without interfering with live scheduled jobs.
 func (s *Scheduler) UpsertShadowLease(req Request, now time.Time) Holder {
 	s.PruneExpired(now)
 	for _, h := range s.holders {
 		if h.Mode == ModeAcquire && h.Shadow && h.Label == req.Label {
 			h.ExpiresAt = now.Add(req.TTL)
-			if req.EstimateMB > 0 {
-				h.EstimateMB = req.EstimateMB
-			}
 			if req.SessionID != "" {
 				h.SessionID = req.SessionID
 			}
@@ -439,9 +446,10 @@ func (s *Scheduler) UpsertShadowLease(req Request, now time.Time) Holder {
 	h := &Holder{
 		ID:             id,
 		Mode:           ModeAcquire,
+		Class:          config.ClassStack,
 		Label:          req.Label,
-		EstimateMB:     req.EstimateMB,
-		EstimateSource: req.EstimateSource,
+		EstimateMB:     0,
+		EstimateSource: "non-blocking",
 		Source:         req.Source,
 		SessionID:      req.SessionID,
 		PID:            pid,
@@ -688,8 +696,7 @@ func (s *Scheduler) ForceAdmitWaiter(token uint64, now time.Time) (Decision, boo
 	}, true
 }
 
-// HeldMB returns the total effective MB held by non-shadow holders,
-// including live measured CurrentMB of inherited exec runs.
+// HeldMB returns the total effective MB held by blocking, non-shadow holders.
 func (s *Scheduler) HeldMB() int {
 	total := 0
 	for _, h := range s.holders {
@@ -786,30 +793,12 @@ func (s *Scheduler) LargestBackgroundExecHolder() (Holder, bool) {
 	return *best, true
 }
 
-func (s *Scheduler) matchingLease(req Request) *Holder {
+func (s *Scheduler) matchingAcquireLease(label string) *Holder {
 	for _, h := range s.holders {
 		if h.Mode != ModeAcquire || h.Shadow {
 			continue
 		}
-		if h.Label == req.Label {
-			return h
-		}
-		if req.Mode == ModeExec && req.SessionID != "" && h.SessionID == req.SessionID {
-			return h
-		}
-	}
-	return nil
-}
-
-func (s *Scheduler) matchingLeaseIncludeShadow(req Request) *Holder {
-	for _, h := range s.holders {
-		if h.Mode != ModeAcquire {
-			continue
-		}
-		if h.Label == req.Label {
-			return h
-		}
-		if req.Mode == ModeExec && req.SessionID != "" && h.SessionID == req.SessionID {
+		if h.Label == label {
 			return h
 		}
 	}
@@ -829,6 +818,7 @@ func (s *Scheduler) addHolder(req Request, now time.Time, inheritedFrom string) 
 	h := &Holder{
 		ID:             id,
 		Mode:           req.Mode,
+		Class:          req.Class,
 		Label:          req.Label,
 		Key:            req.Key,
 		EstimateMB:     req.EstimateMB,
@@ -910,6 +900,9 @@ func (s *Scheduler) canAdmitWithShadow(req Request, metrics platform.MemoryMetri
 	var heldDescs []string
 
 	for _, h := range s.holders {
+		if h.IsNonBlocking() {
+			continue
+		}
 		if h.Shadow && !includeShadow {
 			continue
 		}
@@ -918,13 +911,6 @@ func (s *Scheduler) canAdmitWithShadow(req Request, metrics platform.MemoryMetri
 		}
 		if h.Since.After(newest) {
 			newest = h.Since
-		}
-		if h.InheritedFrom != "" {
-			if w := h.EffectiveMB(); w > 0 {
-				heldMB += w
-				heldDescs = append(heldDescs, describeHolder(*h, now))
-			}
-			continue
 		}
 		weight := h.EffectiveMB()
 		if h.Shadow && includeShadow {
@@ -1005,7 +991,7 @@ func (s *Scheduler) estimateWaitETA(now time.Time, retry time.Duration) int {
 	}
 	var bestRem int64
 	for _, h := range s.holders {
-		if h.Mode != ModeExec || h.AvgDurationMs <= 0 || h.InheritedFrom != "" {
+		if h.Mode != ModeExec || h.IsNonBlocking() || h.Shadow || h.AvgDurationMs <= 0 {
 			continue
 		}
 		elapsed := now.Sub(h.Since).Milliseconds()
@@ -1022,15 +1008,18 @@ func (s *Scheduler) estimateWaitETA(now time.Time, retry time.Duration) int {
 
 func describeHolder(h Holder, now time.Time) string {
 	age := FormatDurationShort(now.Sub(h.Since))
+	if h.Mode == ModeAcquire {
+		rem := FormatDurationShort(h.ExpiresAt.Sub(now))
+		return fmt.Sprintf("\"%s\" (acquire, non-blocking, held %s, expires in %s)", h.Label, age, rem)
+	}
+	if h.IsNonBlocking() {
+		return fmt.Sprintf("\"%s\" (non-blocking, exec pid %d, running %s)", h.Label, h.PID, age)
+	}
 	weightMB := h.EffectiveMB()
 	if h.Shadow {
 		weightMB = h.EstimateMB
 	}
 	weight := config.FormatGB(weightMB)
-	if h.Mode == ModeAcquire {
-		rem := FormatDurationShort(h.ExpiresAt.Sub(now))
-		return fmt.Sprintf("\"%s\" (%s GB, acquire, held %s, expires in %s)", h.Label, weight, age, rem)
-	}
 	return fmt.Sprintf("\"%s\" (%s GB, exec pid %d, running %s)", h.Label, weight, h.PID, age)
 }
 

@@ -130,6 +130,7 @@ func acquireUsageErr(msg string) (runner.AcquireOptions, int) {
 
 func printAcquireUsage() {
 	fmt.Fprintln(os.Stderr, "Usage: berth acquire --label <name> [--class <class> | --gb <GB>] [--ttl <dur>] [--wait <dur>] [--source <agent>] [--detached] [--no-daemon]")
+	fmt.Fprintln(os.Stderr, "  Stack leases are non-blocking lifecycle registrations (--class and --gb are accepted for compatibility).")
 	fmt.Fprintln(os.Stderr, "  By default, the lease auto-releases if the owning agent or interactive shell exits.")
 	fmt.Fprintln(os.Stderr, "  Pass --detached for long-lived stacks meant to outlive the current session (TTL-only).")
 }

@@ -528,14 +528,12 @@ func (s *Server) handleAdmit(writer *connWriter, msg ClientMsg) (waiterToken uin
 
 	var est store.EstimateResult
 	if mode == gate.ModeAcquire {
-		// Acquire leases represent explicit stack reservations; use explicit --gb or --class/default.
-		est = s.store.Estimate(store.EstimateRequest{
-			Key:        msg.Key,
-			Label:      msg.Label,
-			Class:      msg.Class,
-			ExplicitGB: msg.ExplicitGB,
-			Policy:     config.PolicyStatic,
-		}, now)
+		// Stack leases are non-blocking lifecycle/visibility registrations; they reserve 0 MB
+		// of scheduler budget while still accepting --class/--gb flags for CLI compatibility.
+		est = store.EstimateResult{
+			EstimateMB: 0,
+			Source:     "non-blocking",
+		}
 	} else {
 		est = s.store.Estimate(store.EstimateRequest{
 			Key:          msg.Key,
@@ -568,6 +566,7 @@ func (s *Server) handleAdmit(writer *connWriter, msg ClientMsg) (waiterToken uin
 	req := gate.Request{
 		Token:          token,
 		Mode:           mode,
+		Class:          msg.Class,
 		Label:          msg.Label,
 		Key:            msg.Key,
 		EstimateMB:     est.EstimateMB,
@@ -616,6 +615,7 @@ func (s *Server) handleAdmit(writer *connWriter, msg ClientMsg) (waiterToken uin
 			ID:             dec.Holder.ID,
 			EstimateMB:     dec.Holder.EstimateMB,
 			EstimateSource: est.Source,
+			NonBlocking:    dec.Holder.IsNonBlocking(),
 			Inherited:      dec.Inherited,
 			InheritedFrom:  dec.Holder.InheritedFrom,
 			Renewed:        dec.Renewed,
@@ -857,7 +857,7 @@ func (s *Server) handleStatus(writer *connWriter) {
 				ID:           h.ID,
 				Label:        h.Label,
 				Source:       h.Source,
-				WeightMB:     h.EstimateMB,
+				WeightMB:     h.EffectiveMB(),
 				SessionID:    h.SessionID,
 				OwnerPID:     h.PID,
 				Detached:     h.Detached,
@@ -867,6 +867,7 @@ func (s *Server) handleStatus(writer *connWriter) {
 				ExpiresInSec: expIn,
 				Shadow:       h.Shadow,
 				Forced:       h.Forced,
+				NonBlocking:  h.IsNonBlocking(),
 			})
 		} else {
 			running = append(running, HolderView{
@@ -884,6 +885,7 @@ func (s *Server) handleStatus(writer *connWriter) {
 				AvgDurationMs:  h.AvgDurationMs,
 				InheritedFrom:  h.InheritedFrom,
 				Forced:         h.Forced,
+				NonBlocking:    h.IsNonBlocking(),
 			})
 		}
 	}
@@ -969,6 +971,7 @@ func (s *Server) handleObserveQuery(writer *connWriter, msg ClientMsg) {
 	}, now)
 	wouldAdmit, reason := s.scheduler.SimulateAdmit(gate.Request{
 		Mode:       gate.ModeExec,
+		Class:      msg.Class,
 		Label:      msg.Label,
 		Key:        msg.Key,
 		EstimateMB: est.EstimateMB,
@@ -1024,17 +1027,12 @@ func (s *Server) handleShadowAcquire(writer *connWriter, msg ClientMsg) {
 		s.cleanupOrphanedMetaLocked()
 		s.evaluateQueueLocked(now)
 	}
-	est := s.store.Estimate(store.EstimateRequest{
-		Label:      msg.Label,
-		Class:      msg.Class,
-		ExplicitGB: msg.ExplicitGB,
-		Policy:     config.PolicyStatic,
-	}, now)
 	s.scheduler.UpsertShadowLease(gate.Request{
 		Mode:           gate.ModeAcquire,
+		Class:          msg.Class,
 		Label:          msg.Label,
-		EstimateMB:     est.EstimateMB,
-		EstimateSource: est.Source,
+		EstimateMB:     0,
+		EstimateSource: "non-blocking",
 		Source:         msg.Source,
 		SessionID:      msg.SessionID,
 		PID:            msg.PID,
@@ -1132,6 +1130,7 @@ func (s *Server) commitGrantLocked(dec gate.Decision, now time.Time) (committed 
 		ID:             dec.Holder.ID,
 		EstimateMB:     dec.Holder.EstimateMB,
 		EstimateSource: w.est.Source,
+		NonBlocking:    dec.Holder.IsNonBlocking(),
 		Inherited:      dec.Inherited,
 		InheritedFrom:  dec.Holder.InheritedFrom,
 		Renewed:        dec.Renewed,

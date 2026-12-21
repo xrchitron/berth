@@ -40,6 +40,7 @@ describe('BerthPanel', () => {
     assert.ok(panel.find({ text: /CPU 68% · 10 cores \(gate ≤ 90%\)/ }))
     assert.ok(panel.find({ text: /acme-api: unit tests/ }))
     assert.ok(panel.find({ text: /local-compose-stack/ }))
+    assert.ok(panel.find({ text: /non-blocking · expires in/ }))
     assert.ok(panel.find({ text: /#1 acme-web: production build/ }))
     assert.ok(panel.find({ text: /budget: 3.2 of 4.3 GB held/ }))
 
@@ -398,6 +399,35 @@ describe('BerthPanel', () => {
     await panel.press({ role: 'button', text: 'Confirm Force' })
     assert.deepEqual(forcedIds, [18])
     assert.ok(panel.find({ text: 'forced' }))
+    assert.deepEqual(panel.errors, [])
+    assert.deepEqual(panel.warnings, [])
+    assert.deepEqual(panel.refusals, [])
+  })
+
+  test('renders non-blocking badge for running stack jobs without warnings', async () => {
+    const busy = makeBusyQueueState()
+    const withStackRun = {
+      ...busy,
+      status: {
+        ...busy.status!,
+        running: [
+          {
+            ...busy.status!.running[0],
+            id: 25,
+            label: 'dev-server-stack',
+            nonBlocking: true
+          }
+        ]
+      }
+    }
+    const host = mockHost({
+      capabilities: ['settings:own'],
+      requests: { 'berth.view.get': () => withStackRun }
+    })
+
+    panel = await mount(panelModule, { host, persisted: { plugin: { activeTab: 'live' } } })
+    assert.ok(panel.find({ text: /dev-server-stack/ }))
+    assert.ok(panel.find({ text: 'non-blocking' }))
     assert.deepEqual(panel.errors, [])
     assert.deepEqual(panel.warnings, [])
     assert.deepEqual(panel.refusals, [])
