@@ -517,7 +517,42 @@ func TestCLIQueueForceAndBumpAlreadyRunningAndTerminalErrors(t *testing.T) {
 		t.Fatalf("queue bump 1 = (code=%d, out=%q), want exit 0 with 'already running'", code, out)
 	}
 
-	// Complete job -> queue force exits 1.
+	// Admit an active ModeAcquire stack lease sharing the "web:" prefix (Token=2).
+	leaseClient, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial leaseClient: %v", err)
+	}
+	defer leaseClient.Close()
+	if leaseResp, err := leaseClient.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeAcquire, Class: config.ClassStack, Label: "web: stack", TTLSec: 600, Detached: true,
+	}); err != nil || leaseResp.Type != "grant" {
+		t.Fatalf("admit stack lease: resp=%+v err=%v", leaseResp, err)
+	}
+
+	// Shared prefix "web" resolves cleanly to running ModeExec job (exit 0, alreadyRunning: true), ignoring ModeAcquire lease.
+	code, out = captureStdout(t, func() int {
+		return runCLI([]string{"queue", "force", "web", "--json"})
+	})
+	if code != runner.ExitOK {
+		t.Fatalf("queue force web --json exited %d, want 0 (out=%q)", code, out)
+	}
+	var prefixPayload queueActionJSON
+	if err := json.Unmarshal([]byte(out), &prefixPayload); err != nil {
+		t.Fatalf("unmarshal prefixPayload: %v (raw=%q)", err, out)
+	}
+	if !prefixPayload.AlreadyRunning || prefixPayload.ID != 1 || prefixPayload.Label != "web: build" {
+		t.Fatalf("unexpected prefix alreadyRunning payload: %+v", prefixPayload)
+	}
+
+	// Targeting ModeAcquire lease token (2) or label ("web: stack") directly exits 1.
+	if code := runCLI([]string{"queue", "force", "--id", "2"}); code != runner.ExitError {
+		t.Fatalf("queue force on acquire lease token exited %d, want %d", code, runner.ExitError)
+	}
+	if code := runCLI([]string{"queue", "bump", "web: stack"}); code != runner.ExitError {
+		t.Fatalf("queue bump on acquire lease label exited %d, want %d", code, runner.ExitError)
+	}
+
+	// Complete job -> queue force by ID or shared prefix exits 1 even while ModeAcquire lease "web: stack" remains open.
 	if ack, err := runClient.Send(daemon.ClientMsg{
 		Type: "done", ID: grantResp.ID, PeakMB: 1200, WaitMs: 0, DurationMs: 500, ExitCode: 0, Outcome: "ok",
 	}); err != nil || ack.Type != "ok" {
@@ -525,5 +560,8 @@ func TestCLIQueueForceAndBumpAlreadyRunningAndTerminalErrors(t *testing.T) {
 	}
 	if code := runCLI([]string{"queue", "force", "--id", "1"}); code != runner.ExitError {
 		t.Fatalf("queue force on finished job exited %d, want %d", code, runner.ExitError)
+	}
+	if code := runCLI([]string{"queue", "force", "web"}); code != runner.ExitError {
+		t.Fatalf("queue force by shared prefix on finished job exited %d, want %d", code, runner.ExitError)
 	}
 }

@@ -410,7 +410,7 @@ func (s *Server) handleConn(conn net.Conn) {
 		now := time.Now().UTC()
 		s.mu.Lock()
 		if ownedWaiterToken != 0 {
-			if w, ok := s.waiters[ownedWaiterToken]; ok {
+			if w, ok := s.waiters[ownedWaiterToken]; ok && w.req.Mode == gate.ModeExec {
 				s.recordTerminalLocked(terminalJobRecord{
 					token:      ownedWaiterToken,
 					label:      w.req.Label,

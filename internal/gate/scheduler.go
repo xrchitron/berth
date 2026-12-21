@@ -631,13 +631,14 @@ func (s *Scheduler) resolveWaiterByLabel(query string) (Request, error) {
 	return Request{}, fmt.Errorf("%w matching %q%s", ErrWaiterNotFound, query, s.formatQueuedHint())
 }
 
-// ResolveActiveHolder resolves a currently running non-shadow holder by waiter token ID
+// ResolveActiveHolder resolves a currently running non-shadow exec holder by waiter token ID
 // (strictly matching Token > 0, never Holder.ID, so diverged counters or restored leases
-// with Token == 0 cannot collide) or by exact/prefix label match.
+// with Token == 0 cannot collide) or by exact/prefix label match. ModeAcquire stack leases
+// are never running queue jobs and are excluded.
 func (s *Scheduler) ResolveActiveHolder(id uint64, label, target string) (Holder, bool, error) {
 	if id > 0 {
 		for _, h := range s.holders {
-			if h.Shadow || h.Token == 0 {
+			if h.Shadow || h.Mode != ModeExec || h.Token == 0 {
 				continue
 			}
 			if h.Token == id {
@@ -658,7 +659,7 @@ func (s *Scheduler) ResolveActiveHolder(id uint64, label, target string) (Holder
 
 	if parsed, err := strconv.ParseUint(trimmed, 10, 64); err == nil && parsed > 0 {
 		for _, h := range s.holders {
-			if h.Shadow || h.Token == 0 {
+			if h.Shadow || h.Mode != ModeExec || h.Token == 0 {
 				continue
 			}
 			if h.Token == parsed {
@@ -676,7 +677,7 @@ func (s *Scheduler) resolveActiveHolderByLabel(query string) (Holder, bool, erro
 	collect := func(pred func(*Holder) bool) []*Holder {
 		var out []*Holder
 		for _, h := range s.holders {
-			if h.Shadow {
+			if h.Shadow || h.Mode != ModeExec {
 				continue
 			}
 			if pred(h) {

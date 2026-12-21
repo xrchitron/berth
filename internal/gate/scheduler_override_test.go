@@ -356,3 +356,71 @@ func TestResolveActiveHolderPreservesTokenAcrossCounterDivergence(t *testing.T) 
 		t.Fatalf("ResolveActiveHolder(target='1') = (%+v, %v, %v), want Token=1", h, ok, err)
 	}
 }
+
+func TestResolveActiveHolderIgnoresAcquireStackLeases(t *testing.T) {
+	s := testScheduler()
+	t0 := time.Unix(1000, 0)
+	metrics := platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal}
+
+	// Restored ModeAcquire stack lease (Token == 0) sharing the "verify-209:" prefix.
+	s.RestoreLeases([]store.Lease{
+		{ID: 7, Label: "verify-209: restored-stack", Detached: true, Since: t0, ExpiresAt: t0.Add(time.Hour)},
+	}, t0)
+
+	// Active ModeAcquire stack lease (Token == 1) sharing the "verify-209:" prefix.
+	acqDec := s.TryAdmitOrEnqueue(gate.Request{
+		Token: 1,
+		Mode:  gate.ModeAcquire,
+		Class: config.ClassStack,
+		Label: "verify-209: dev-stack",
+		TTL:   time.Hour,
+	}, metrics, t0.Add(time.Second))
+	if !acqDec.Granted || acqDec.Holder.Token != 1 {
+		t.Fatalf("expected active acquire lease granted with Token=1, got %+v", acqDec)
+	}
+
+	// Active ModeExec job (Token == 2) sharing the "verify-209:" prefix.
+	execDec := s.TryAdmitOrEnqueue(gate.Request{
+		Token:      2,
+		Mode:       gate.ModeExec,
+		Label:      "verify-209: unit tests",
+		EstimateMB: 2048,
+		Priority:   gate.PriorityBackground,
+	}, metrics, t0.Add(2*time.Second))
+	if !execDec.Granted || execDec.Holder.Token != 2 {
+		t.Fatalf("expected active exec job granted with Token=2, got %+v", execDec)
+	}
+
+	// 1. Prefix lookup resolves cleanly to the ModeExec job (no false ambiguity with ModeAcquire leases).
+	if h, ok, err := s.ResolveActiveHolder(0, "", "verify-209"); err != nil || !ok || h.Token != 2 || h.Label != "verify-209: unit tests" {
+		t.Fatalf("ResolveActiveHolder(prefix 'verify-209') = (%+v, %v, %v), want ModeExec Token=2", h, ok, err)
+	}
+	if h, ok, err := s.ResolveActiveHolder(0, "VERIFY-209", ""); err != nil || !ok || h.Token != 2 {
+		t.Fatalf("ResolveActiveHolder(ci prefix 'VERIFY-209') = (%+v, %v, %v), want ModeExec Token=2", h, ok, err)
+	}
+
+	// 2. Targeting an active or restored ModeAcquire lease's token/ID or label directly must NOT match.
+	if h, ok, err := s.ResolveActiveHolder(1, "", ""); err != nil || ok {
+		t.Fatalf("ResolveActiveHolder(active lease token=1) = (%+v, %v, %v), want no match", h, ok, err)
+	}
+	if h, ok, err := s.ResolveActiveHolder(0, "", "1"); err != nil || ok {
+		t.Fatalf("ResolveActiveHolder(positional lease token='1') = (%+v, %v, %v), want no match", h, ok, err)
+	}
+	if h, ok, err := s.ResolveActiveHolder(7, "", ""); err != nil || ok {
+		t.Fatalf("ResolveActiveHolder(restored lease id=7) = (%+v, %v, %v), want no match", h, ok, err)
+	}
+	if h, ok, err := s.ResolveActiveHolder(0, "", "verify-209: dev-stack"); err != nil || ok {
+		t.Fatalf("ResolveActiveHolder(active lease label) = (%+v, %v, %v), want no match", h, ok, err)
+	}
+	if h, ok, err := s.ResolveActiveHolder(0, "verify-209: restored-stack", ""); err != nil || ok {
+		t.Fatalf("ResolveActiveHolder(restored lease label) = (%+v, %v, %v), want no match", h, ok, err)
+	}
+
+	// 3. Once the ModeExec job finishes, prefix lookup returns no active holder even while stack leases remain open.
+	if !s.ReleaseHolder(execDec.Holder.ID) {
+		t.Fatalf("expected exec holder %d to be released", execDec.Holder.ID)
+	}
+	if h, ok, err := s.ResolveActiveHolder(0, "", "verify-209"); err != nil || ok {
+		t.Fatalf("ResolveActiveHolder(prefix after exec finished) = (%+v, %v, %v), want no match", h, ok, err)
+	}
+}

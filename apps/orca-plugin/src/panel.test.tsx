@@ -419,6 +419,7 @@ describe('BerthPanel', () => {
       capabilities: ['settings:own'],
       requests: {
         'berth.view.get': () => busy,
+        'berth.refresh': () => clearedState,
         'berth.forceWaiter': () => ({
           ok: true,
           message: `Job [id:18] is already running: "${longLabel}"`,
@@ -440,6 +441,13 @@ describe('BerthPanel', () => {
     // If waiter 18 reappears later (e.g. after daemon restart reusing IDs), Confirm Force must NOT auto-open.
     await panel.post('berth.state', busy)
     assert.equal(panel.find({ role: 'button', text: 'Confirm Force' }), null)
+
+    // Manual Refresh icon button setting state directly also prunes stale Confirm Force.
+    await panel.press(panel.findAll({ role: 'button', text: 'Force Run' })[1])
+    assert.ok(panel.find({ role: 'button', text: 'Confirm Force' }))
+    await panel.press({ label: 'Refresh Berth status' })
+    assert.equal(panel.find({ role: 'button', text: 'Confirm Force' }), null)
+    await panel.post('berth.state', busy)
 
     // Clicking Force Run -> Confirm Force when daemon returns alreadyRunning shows non-error notice safely under ADR-22.
     await panel.press(panel.findAll({ role: 'button', text: 'Force Run' })[1])

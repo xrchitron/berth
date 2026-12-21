@@ -688,3 +688,152 @@ func TestTerminalHistoryIsBoundedAndEvictsOldestEntries(t *testing.T) {
 		t.Fatalf("QueueForce(recent token=260) err = %v, want already finished", err)
 	}
 }
+
+func TestQueueOverridesIgnoreAcquireStackLeasesForRunningFinishedAndDirectTargets(t *testing.T) {
+	home := t.TempDir()
+	cfg := config.Config{
+		BudgetGB:        4.3,
+		MinFreePct:      25,
+		SettleSec:       0,
+		PollSec:         60,
+		Policy:          config.PolicyStatic,
+		MinSamples:      3,
+		P90SafetyMargin: 1.10,
+	}
+
+	// Pre-seed a restored ModeAcquire stack lease sharing the "verify-209:" prefix.
+	stStore, err := store.Open(home, 20, 30)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	now := time.Now().UTC()
+	if err := stStore.SaveLeases([]store.Lease{{
+		ID:        10,
+		Label:     "verify-209: restored-stack",
+		Detached:  true,
+		Since:     now,
+		ExpiresAt: now.Add(time.Hour),
+	}}); err != nil {
+		t.Fatalf("SaveLeases: %v", err)
+	}
+
+	_, cancel, doneCh := startTestServer(t, home, cfg, 30*time.Second, func() (platform.MemoryMetrics, error) {
+		return platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal}, nil
+	})
+	defer func() {
+		cancel()
+		<-doneCh
+	}()
+
+	// Token=1 -> active ModeAcquire stack lease sharing the "verify-209:" prefix.
+	lease1, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial lease1: %v", err)
+	}
+	defer lease1.Close()
+	if resp, err := lease1.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeAcquire, Class: config.ClassStack, Label: "verify-209: live-stack", TTLSec: 600, Detached: true,
+	}); err != nil || resp.Type != "grant" || !resp.NonBlocking {
+		t.Fatalf("admit lease1: resp=%+v err=%v", resp, err)
+	}
+	_ = lease1.Close()
+
+	// Token=2 -> standalone active ModeAcquire stack lease (no ModeExec job shares its prefix).
+	lease2, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial lease2: %v", err)
+	}
+	defer lease2.Close()
+	if resp, err := lease2.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeAcquire, Class: config.ClassStack, Label: "standalone-stack", TTLSec: 600, Detached: true,
+	}); err != nil || resp.Type != "grant" || !resp.NonBlocking {
+		t.Fatalf("admit lease2: resp=%+v err=%v", resp, err)
+	}
+	_ = lease2.Close()
+
+	// Token=3 -> running ModeExec job sharing the "verify-209:" prefix.
+	execJob, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial execJob: %v", err)
+	}
+	defer execJob.Close()
+	execGrant, err := execJob.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeExec, Label: "verify-209: integration", ExplicitGB: 2.0, Priority: gate.PriorityBackground, PID: os.Getpid(),
+	})
+	if err != nil || execGrant.Type != "grant" {
+		t.Fatalf("admit execJob: resp=%+v err=%v", execGrant, err)
+	}
+
+	ctrl, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial ctrl: %v", err)
+	}
+	defer ctrl.Close()
+
+	// 1. Shared prefix alongside active + restored ModeAcquire leases resolves cleanly to the running ModeExec job.
+	forceRunning, err := ctrl.QueueForce(0, "", "verify-209")
+	if err != nil || !forceRunning.AlreadyRunning || !forceRunning.Granted || forceRunning.ID != 3 || forceRunning.Label != "verify-209: integration" {
+		t.Fatalf("QueueForce(prefix 'verify-209') = (%+v, %v), want AlreadyRunning=true ID=3", forceRunning, err)
+	}
+	bumpRunning, err := ctrl.QueueBump(0, "verify-209", "")
+	if err != nil || !bumpRunning.AlreadyRunning || !bumpRunning.Granted || bumpRunning.ID != 3 || bumpRunning.Label != "verify-209: integration" {
+		t.Fatalf("QueueBump(prefix 'verify-209') = (%+v, %v), want AlreadyRunning=true ID=3", bumpRunning, err)
+	}
+
+	// 2. Targeting a ModeAcquire lease's token or label directly returns "no queued job ..." (never alreadyRunning).
+	if _, err := ctrl.QueueForce(1, "", ""); err == nil || !strings.Contains(err.Error(), "no queued job with id 1") {
+		t.Fatalf("QueueForce(lease token=1) err = %v, want no queued job with id 1", err)
+	}
+	if _, err := ctrl.QueueBump(0, "", "2"); err == nil || !strings.Contains(err.Error(), "no queued job with id 2") {
+		t.Fatalf("QueueBump(positional lease token='2') err = %v, want no queued job with id 2", err)
+	}
+	if _, err := ctrl.QueueForce(0, "verify-209: live-stack", ""); err == nil || !strings.Contains(err.Error(), `no queued job matching "verify-209: live-stack"`) {
+		t.Fatalf("QueueForce(active lease label) err = %v, want no queued job", err)
+	}
+	if _, err := ctrl.QueueBump(0, "", "verify-209: restored-stack"); err == nil || !strings.Contains(err.Error(), `no queued job matching "verify-209: restored-stack"`) {
+		t.Fatalf("QueueBump(restored lease label) err = %v, want no queued job", err)
+	}
+	if _, err := ctrl.QueueForce(0, "", "standalone-stack"); err == nil || !strings.Contains(err.Error(), `no queued job matching "standalone-stack"`) {
+		t.Fatalf("QueueForce(standalone lease label) err = %v, want no queued job", err)
+	}
+
+	// 3. Complete the ModeExec job while shared-prefix (and even exact-label) ModeAcquire stack leases remain open:
+	// force/bump must return "already finished (...)" error, NOT alreadyRunning.
+	if ack, err := execJob.Send(daemon.ClientMsg{
+		Type: "done", ID: execGrant.ID, PeakMB: 900, WaitMs: 0, DurationMs: 400, ExitCode: 0, Outcome: "ok",
+	}); err != nil || ack.Type != "ok" {
+		t.Fatalf("done execJob: resp=%+v err=%v", ack, err)
+	}
+	if _, err := ctrl.QueueForce(0, "", "verify-209"); err == nil || !strings.Contains(err.Error(), `job "verify-209: integration" [id:3] already finished (ok,`) {
+		t.Fatalf("QueueForce(prefix after exec finished) err = %v, want already finished", err)
+	}
+	if _, err := ctrl.QueueBump(0, "verify-209", ""); err == nil || !strings.Contains(err.Error(), `job "verify-209: integration" [id:3] already finished (ok,`) {
+		t.Fatalf("QueueBump(prefix after exec finished) err = %v, want already finished", err)
+	}
+
+	// Even an active ModeAcquire lease with the exact same label must not shadow the finished ModeExec job.
+	sameLabelLease, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial sameLabelLease: %v", err)
+	}
+	defer sameLabelLease.Close()
+	if resp, err := sameLabelLease.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeAcquire, Class: config.ClassStack, Label: "verify-209: integration", TTLSec: 600, Detached: true,
+	}); err != nil || resp.Type != "grant" {
+		t.Fatalf("admit sameLabelLease: resp=%+v err=%v", resp, err)
+	}
+	if _, err := ctrl.QueueForce(0, "", "verify-209: integration"); err == nil || !strings.Contains(err.Error(), `job "verify-209: integration" [id:3] already finished (ok,`) {
+		t.Fatalf("QueueForce(exact label with open acquire lease) err = %v, want already finished", err)
+	}
+
+	// 4. Releasing a ModeAcquire stack lease never records a terminal job history entry.
+	if relResp, err := ctrl.Send(daemon.ClientMsg{Type: "release", Label: "standalone-stack"}); err != nil || !relResp.Released {
+		t.Fatalf("release standalone-stack: resp=%+v err=%v", relResp, err)
+	}
+	if _, err := ctrl.QueueForce(2, "", ""); err == nil || !strings.Contains(err.Error(), "no queued job with id 2") {
+		t.Fatalf("QueueForce(released lease token=2) err = %v, want no queued job", err)
+	}
+	if _, err := ctrl.QueueForce(0, "", "standalone-stack"); err == nil || !strings.Contains(err.Error(), `no queued job matching "standalone-stack"`) {
+		t.Fatalf("QueueForce(released lease label) err = %v, want no queued job", err)
+	}
+}
