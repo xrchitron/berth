@@ -393,3 +393,298 @@ func TestOldDaemonUnknownMessageTypeReturnsFriendlyHint(t *testing.T) {
 		t.Fatalf("expected friendly old-daemon hint, got: %v", err)
 	}
 }
+
+func TestQueueOverridesIdempotentWhenAlreadyRunningAndDivergedTokenIDs(t *testing.T) {
+	home := t.TempDir()
+	cfg := config.Config{
+		BudgetGB:        4.3,
+		MinFreePct:      25,
+		SettleSec:       0,
+		PollSec:         60,
+		Policy:          config.PolicyStatic,
+		MinSamples:      3,
+		P90SafetyMargin: 1.10,
+	}
+
+	// Pre-seed a restored lease with ID=10 (Token=0) so Scheduler.nextID starts at 11 while Server.nextToken starts at 1.
+	stStore, err := store.Open(home, 20, 30)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	now := time.Now().UTC()
+	if err := stStore.SaveLeases([]store.Lease{{
+		ID:        10,
+		Label:     "preexisting-stack",
+		Detached:  true,
+		Since:     now,
+		ExpiresAt: now.Add(time.Hour),
+	}}); err != nil {
+		t.Fatalf("SaveLeases: %v", err)
+	}
+
+	_, cancel, doneCh := startTestServer(t, home, cfg, 30*time.Second, func() (platform.MemoryMetrics, error) {
+		return platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal}, nil
+	})
+	defer func() {
+		cancel()
+		<-doneCh
+	}()
+
+	// Token=1 -> Holder.ID=11 (2.0 GB running).
+	h1, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial h1: %v", err)
+	}
+	defer h1.Close()
+	g1, err := h1.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeExec, Label: "running-2g", ExplicitGB: 2.0, Priority: gate.PriorityBackground, PID: os.Getpid(),
+	})
+	if err != nil || g1.Type != "grant" || g1.ID != 11 {
+		t.Fatalf("admit h1: resp=%+v err=%v", g1, err)
+	}
+
+	// Token=2 -> big job blocked on budget (#1).
+	big, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial big: %v", err)
+	}
+	defer big.Close()
+	if resp, err := big.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeExec, Label: "big-4g", ExplicitGB: 4.0, Priority: gate.PriorityBackground, PID: os.Getpid(),
+	}); err != nil || resp.Type != "wait" {
+		t.Fatalf("admit big: resp=%+v err=%v", resp, err)
+	}
+
+	// Token=3 -> canceled waiter (disconnects before admission to further diverge counters).
+	canceled, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial canceled: %v", err)
+	}
+	if resp, err := canceled.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeExec, Label: "temp-waiter", ExplicitGB: 1.0, Priority: gate.PriorityBackground, PID: os.Getpid(),
+	}); err != nil || resp.Type != "wait" {
+		t.Fatalf("admit canceled: resp=%+v err=%v", resp, err)
+	}
+
+	// Token=4 -> small job HoL-blocked behind big (#3, then #2 after canceled leaves).
+	small, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial small: %v", err)
+	}
+	defer small.Close()
+	if resp, err := small.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeExec, Label: "small-job", ExplicitGB: 0.5, Priority: gate.PriorityBackground, PID: os.Getpid(),
+	}); err != nil || resp.Type != "wait" {
+		t.Fatalf("admit small: resp=%+v err=%v", resp, err)
+	}
+
+	ctrl, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial ctrl: %v", err)
+	}
+	defer ctrl.Close()
+
+	st, err := ctrl.Status()
+	if err != nil || len(st.Waiting) != 3 {
+		t.Fatalf("Status before cancel: st=%+v err=%v", st, err)
+	}
+	canceledID := st.Waiting[1].ID // 3
+	smallID := st.Waiting[2].ID    // 4
+
+	// Disconnect canceled waiter so it enters recent terminal history as canceled.
+	_ = canceled.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st, err = ctrl.Status()
+		if err == nil && len(st.Waiting) == 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if len(st.Waiting) != 2 {
+		t.Fatalf("expected 2 waiters after cancel, got %+v", st.Waiting)
+	}
+
+	// bump-then-force sequence: bump smallID immediately admits it (Holder.ID=12, Token=4).
+	bumpResp, err := ctrl.QueueBump(smallID, "", "")
+	if err != nil || !bumpResp.Granted || bumpResp.AlreadyRunning {
+		t.Fatalf("QueueBump(smallID=%d) = (%+v, %v), want immediate grant (not alreadyRunning)", smallID, bumpResp, err)
+	}
+	grantSmall := readUntilGrant(t, small, 2*time.Second)
+	if grantSmall.ID != 12 {
+		t.Fatalf("expected small Holder.ID=12 (diverged from Token=%d), got %+v", smallID, grantSmall)
+	}
+
+	// Immediately calling QueueForce(smallID) succeeds idempotently with AlreadyRunning=true!
+	forceResp, err := ctrl.QueueForce(smallID, "", "")
+	if err != nil || !forceResp.AlreadyRunning || !forceResp.Granted || forceResp.Forced || forceResp.ID != smallID {
+		t.Fatalf("QueueForce(smallID=%d) after bump = (%+v, %v), want AlreadyRunning=true Forced=false ID=%d", smallID, forceResp, err, smallID)
+	}
+	if !strings.Contains(forceResp.Message, "already running") || !strings.Contains(forceResp.Message, "small-job") {
+		t.Fatalf("unexpected alreadyRunning message: %q", forceResp.Message)
+	}
+
+	// Calling QueueBump(smallID) and QueueForce by label also succeed idempotently.
+	bumpAgain, err := ctrl.QueueBump(smallID, "", "")
+	if err != nil || !bumpAgain.AlreadyRunning || !bumpAgain.Granted || bumpAgain.ID != smallID {
+		t.Fatalf("QueueBump(smallID) while running = (%+v, %v)", bumpAgain, err)
+	}
+	forceByLabel, err := ctrl.QueueForce(0, "", "small-job")
+	if err != nil || !forceByLabel.AlreadyRunning || !forceByLabel.Granted || forceByLabel.ID != smallID {
+		t.Fatalf("QueueForce('small-job') while running = (%+v, %v)", forceByLabel, err)
+	}
+
+	// Holder.ID (12) and restored lease ID (10, Token=0) must NOT falsely match as waiter IDs.
+	if _, err := ctrl.QueueForce(12, "", ""); err == nil || !strings.Contains(err.Error(), "no queued job with id 12") {
+		t.Fatalf("QueueForce(holderID=12) err = %v, want no queued job", err)
+	}
+	if _, err := ctrl.QueueForce(10, "", ""); err == nil || !strings.Contains(err.Error(), "no queued job with id 10") {
+		t.Fatalf("QueueForce(restoredLeaseID=10) err = %v, want no queued job", err)
+	}
+
+	// Canceled waiter returns clear canceled error (not "no queued job").
+	if _, err := ctrl.QueueForce(canceledID, "", ""); err == nil || !strings.Contains(err.Error(), `job "temp-waiter"`) || !strings.Contains(err.Error(), "was canceled before starting") {
+		t.Fatalf("QueueForce(canceledID=%d) err = %v, want canceled message", canceledID, err)
+	}
+
+	// Complete small-job -> QueueForce(smallID) returns clear finished error.
+	if ack, err := small.Send(daemon.ClientMsg{
+		Type: "done", ID: grantSmall.ID, PeakMB: 400, WaitMs: 50, DurationMs: 300, ExitCode: 0, Outcome: "ok",
+	}); err != nil || ack.Type != "ok" {
+		t.Fatalf("done small: resp=%+v err=%v", ack, err)
+	}
+	if _, err := ctrl.QueueForce(smallID, "", ""); err == nil || !strings.Contains(err.Error(), `job "small-job"`) || !strings.Contains(err.Error(), "already finished (ok,") {
+		t.Fatalf("QueueForce(finished smallID=%d) err = %v, want already finished message", smallID, err)
+	}
+	if _, err := ctrl.QueueBump(0, "small-job", ""); err == nil || !strings.Contains(err.Error(), "already finished (ok,") {
+		t.Fatalf("QueueBump(finished label) err = %v, want already finished message", err)
+	}
+
+	// Unknown ID still returns standard no queued job error.
+	if _, err := ctrl.QueueForce(999, "", ""); err == nil || !strings.Contains(err.Error(), "no queued job with id 999") {
+		t.Fatalf("QueueForce(999) err = %v, want no queued job", err)
+	}
+}
+
+func TestQueueOverrideSameLabelActsOnQueuedJobBeforeRunningJob(t *testing.T) {
+	home := t.TempDir()
+	cfg := config.Config{
+		BudgetGB:        4.3,
+		MinFreePct:      25,
+		SettleSec:       0,
+		PollSec:         60,
+		Policy:          config.PolicyStatic,
+		MinSamples:      3,
+		P90SafetyMargin: 1.10,
+	}
+	_, cancel, doneCh := startTestServer(t, home, cfg, 30*time.Second, func() (platform.MemoryMetrics, error) {
+		return platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal}, nil
+	})
+	defer func() {
+		cancel()
+		<-doneCh
+	}()
+
+	// Job A ("build") is Running (4.0 GB).
+	runA, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial runA: %v", err)
+	}
+	defer runA.Close()
+	if resp, err := runA.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeExec, Label: "build", ExplicitGB: 4.0, Priority: gate.PriorityBackground, PID: os.Getpid(),
+	}); err != nil || resp.Type != "grant" {
+		t.Fatalf("admit runA: resp=%+v err=%v", resp, err)
+	}
+
+	// Job B ("build") is Waiting (4.0 GB).
+	waitB, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial waitB: %v", err)
+	}
+	defer waitB.Close()
+	if resp, err := waitB.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeExec, Label: "build", ExplicitGB: 4.0, Priority: gate.PriorityBackground, PID: os.Getpid(),
+	}); err != nil || resp.Type != "wait" {
+		t.Fatalf("admit waitB: resp=%+v err=%v", resp, err)
+	}
+
+	ctrl, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial ctrl: %v", err)
+	}
+	defer ctrl.Close()
+
+	// Bump "build" must act on queued Job B, NOT short-circuit on running Job A.
+	bumpResp, err := ctrl.QueueBump(0, "", "build")
+	if err != nil || bumpResp.AlreadyRunning || bumpResp.Position != 1 {
+		t.Fatalf("QueueBump('build') = (%+v, %v), want bumped queued Job B to #1", bumpResp, err)
+	}
+
+	// Force "build" must force-start queued Job B, NOT short-circuit on running Job A.
+	forceResp, err := ctrl.QueueForce(0, "", "build")
+	if err != nil || forceResp.AlreadyRunning || !forceResp.Forced || !forceResp.Granted {
+		t.Fatalf("QueueForce('build') = (%+v, %v), want force-started queued Job B", forceResp, err)
+	}
+	grantB := readUntilGrant(t, waitB, 2*time.Second)
+	if !grantB.Forced {
+		t.Fatalf("expected waitB to receive forced grant, got %+v", grantB)
+	}
+}
+
+func TestTerminalHistoryIsBoundedAndEvictsOldestEntries(t *testing.T) {
+	home := t.TempDir()
+	cfg := config.Config{
+		BudgetGB:        4.3,
+		MinFreePct:      25,
+		SettleSec:       0,
+		PollSec:         60,
+		Policy:          config.PolicyStatic,
+		MinSamples:      3,
+		P90SafetyMargin: 1.10,
+	}
+	_, cancel, doneCh := startTestServer(t, home, cfg, 30*time.Second, func() (platform.MemoryMetrics, error) {
+		return platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal}, nil
+	})
+	defer func() {
+		cancel()
+		<-doneCh
+	}()
+
+	// Complete 260 quick jobs (tokens 1..260) to exceed the 256-entry bounded history.
+	for i := 1; i <= 260; i++ {
+		c, err := daemon.Dial(home)
+		if err != nil {
+			t.Fatalf("Dial #%d: %v", i, err)
+		}
+		g, err := c.Send(daemon.ClientMsg{
+			Type: "admit", Mode: gate.ModeExec, Label: "quick-job", ExplicitGB: 0.5, Priority: gate.PriorityBackground, PID: os.Getpid(),
+		})
+		if err != nil || g.Type != "grant" {
+			_ = c.Close()
+			t.Fatalf("admit #%d: resp=%+v err=%v", i, g, err)
+		}
+		if ack, err := c.Send(daemon.ClientMsg{
+			Type: "done", ID: g.ID, PeakMB: 100, WaitMs: 0, DurationMs: 5, ExitCode: 0, Outcome: "ok",
+		}); err != nil || ack.Type != "ok" {
+			_ = c.Close()
+			t.Fatalf("done #%d: resp=%+v err=%v", i, ack, err)
+		}
+		_ = c.Close()
+	}
+
+	ctrl, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial ctrl: %v", err)
+	}
+	defer ctrl.Close()
+
+	// Token 1 was evicted (>256 jobs ago) -> falls back to standard "no queued job".
+	if _, err := ctrl.QueueForce(1, "", ""); err == nil || !strings.Contains(err.Error(), "no queued job with id 1") {
+		t.Fatalf("QueueForce(evicted token=1) err = %v, want no queued job", err)
+	}
+	// Token 260 is retained -> reports accurate "already finished".
+	if _, err := ctrl.QueueForce(260, "", ""); err == nil || !strings.Contains(err.Error(), "already finished (ok,") {
+		t.Fatalf("QueueForce(recent token=260) err = %v, want already finished", err)
+	}
+}

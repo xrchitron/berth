@@ -76,6 +76,10 @@ export function setup(ctx: PanelContext): void {
     plugin.on('berth.state', (next) => {
       set(stateAtom, next)
       set(loadingAtom, false)
+      const confirmingId = read(confirmForceIdAtom)
+      if (confirmingId !== null && !(next?.status?.waiting ?? []).some((w) => w.id === confirmingId)) {
+        set(confirmForceIdAtom, null)
+      }
     }),
     plugin.on('berth.tab', (next) => {
       if (next && (next.tab === 'live' || next.tab === 'weights' || next.tab === 'telemetry' || next.tab === 'setup')) {

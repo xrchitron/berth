@@ -2,12 +2,15 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"io"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/xrchitron/berth/internal/config"
 	"github.com/xrchitron/berth/internal/daemon"
 	"github.com/xrchitron/berth/internal/gate"
 	"github.com/xrchitron/berth/internal/platform"
@@ -440,5 +443,87 @@ func TestPrintHumanStatusDisplaysIDPromotedAndForcedMarkers(t *testing.T) {
 	}
 	if strings.Contains(out, "0.0 GB, acquire") {
 		t.Errorf("human status should never display 0.0 GB for acquire lease:\n%s", out)
+	}
+}
+
+func TestCLIQueueForceAndBumpAlreadyRunningAndTerminalErrors(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("BERTH_HOME", home)
+
+	srv, err := daemon.NewServer(daemon.ServerOptions{
+		Config: config.Config{
+			HomeDir:         home,
+			BudgetGB:        4.3,
+			MinFreePct:      25,
+			SettleSec:       0,
+			PollSec:         60,
+			Policy:          config.PolicyStatic,
+			MinSamples:      3,
+			P90SafetyMargin: 1.10,
+		},
+		IdleTimeout: 30 * time.Second,
+		TickEvery:   25 * time.Millisecond,
+		ReadMetrics: func() (platform.MemoryMetrics, error) {
+			return platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	doneCh := make(chan error, 1)
+	go func() { doneCh <- srv.Serve(ctx) }()
+	defer func() {
+		cancel()
+		<-doneCh
+	}()
+
+	// Admit a running job (Token=1).
+	runClient, err := daemon.Dial(home)
+	if err != nil {
+		t.Fatalf("Dial runClient: %v", err)
+	}
+	defer runClient.Close()
+	grantResp, err := runClient.Send(daemon.ClientMsg{
+		Type: "admit", Mode: gate.ModeExec, Label: "web: build", ExplicitGB: 4.0, Priority: gate.PriorityBackground, PID: os.Getpid(),
+	})
+	if err != nil || grantResp.Type != "grant" {
+		t.Fatalf("admit running job: resp=%+v err=%v", grantResp, err)
+	}
+
+	// Queue force --json on already-running job -> exit 0, alreadyRunning: true, granted: true, forced: false.
+	code, out := captureStdout(t, func() int {
+		return runCLI([]string{"queue", "force", "--id", "1", "--json"})
+	})
+	if code != runner.ExitOK {
+		t.Fatalf("queue force --id 1 --json exited %d, want 0 (out=%q)", code, out)
+	}
+	var payload queueActionJSON
+	if err := json.Unmarshal([]byte(out), &payload); err != nil {
+		t.Fatalf("unmarshal queueActionJSON: %v (raw=%q)", err, out)
+	}
+	if !payload.OK || !payload.AlreadyRunning || !payload.Granted || payload.Forced || payload.ID != 1 || payload.Label != "web: build" {
+		t.Fatalf("unexpected alreadyRunning JSON payload: %+v", payload)
+	}
+	if !strings.Contains(payload.Message, "already running") || strings.Contains(strings.ToLower(payload.Message), "force-started") {
+		t.Fatalf("unexpected alreadyRunning message: %q", payload.Message)
+	}
+
+	// Human output for bump on already-running job -> exit 0, prints "already running", not "bumped".
+	code, out = captureStdout(t, func() int {
+		return runCLI([]string{"queue", "bump", "1"})
+	})
+	if code != runner.ExitOK || !strings.Contains(out, "already running") || strings.Contains(strings.ToLower(out), "bumped") {
+		t.Fatalf("queue bump 1 = (code=%d, out=%q), want exit 0 with 'already running'", code, out)
+	}
+
+	// Complete job -> queue force exits 1.
+	if ack, err := runClient.Send(daemon.ClientMsg{
+		Type: "done", ID: grantResp.ID, PeakMB: 1200, WaitMs: 0, DurationMs: 500, ExitCode: 0, Outcome: "ok",
+	}); err != nil || ack.Type != "ok" {
+		t.Fatalf("done: resp=%+v err=%v", ack, err)
+	}
+	if code := runCLI([]string{"queue", "force", "--id", "1"}); code != runner.ExitError {
+		t.Fatalf("queue force on finished job exited %d, want %d", code, runner.ExitError)
 	}
 }

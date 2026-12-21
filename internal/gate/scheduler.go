@@ -1,6 +1,7 @@
 package gate
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -11,6 +12,9 @@ import (
 	"github.com/xrchitron/berth/internal/platform"
 	"github.com/xrchitron/berth/internal/store"
 )
+
+// ErrWaiterNotFound indicates that no currently queued waiter matched a queue override selector.
+var ErrWaiterNotFound = errors.New("no queued job")
 
 // Mode distinguishes single-command execution holders from TTL-backed stack leases.
 type Mode string
@@ -31,6 +35,7 @@ const (
 // Holder is an admitted job or active acquire lease.
 type Holder struct {
 	ID             uint64    `json:"id"`
+	Token          uint64    `json:"token,omitempty"`
 	Mode           Mode      `json:"mode"`
 	Class          string    `json:"class,omitempty"`
 	Label          string    `json:"label"`
@@ -542,7 +547,7 @@ func (s *Scheduler) ResolveWaiter(id uint64, label, target string) (Request, err
 				return w, nil
 			}
 		}
-		return Request{}, fmt.Errorf("no queued job with id %d%s", id, s.formatQueuedHint())
+		return Request{}, fmt.Errorf("%w with id %d%s", ErrWaiterNotFound, id, s.formatQueuedHint())
 	}
 
 	if label != "" {
@@ -563,10 +568,10 @@ func (s *Scheduler) ResolveWaiter(id uint64, label, target string) (Request, err
 		// Fall through to label resolution in case a job's label is numeric or starts with digits.
 		if req, lerr := s.resolveWaiterByLabel(trimmed); lerr == nil {
 			return req, nil
-		} else if strings.HasPrefix(lerr.Error(), "ambiguous ") {
+		} else if !errors.Is(lerr, ErrWaiterNotFound) {
 			return Request{}, lerr
 		}
-		return Request{}, fmt.Errorf("no queued job with id %d%s", parsed, s.formatQueuedHint())
+		return Request{}, fmt.Errorf("%w with id %d%s", ErrWaiterNotFound, parsed, s.formatQueuedHint())
 	}
 
 	return s.resolveWaiterByLabel(trimmed)
@@ -574,7 +579,7 @@ func (s *Scheduler) ResolveWaiter(id uint64, label, target string) (Request, err
 
 func (s *Scheduler) resolveWaiterByLabel(query string) (Request, error) {
 	if len(s.queue) == 0 {
-		return Request{}, fmt.Errorf("no queued job matching %q (queue is empty)", query)
+		return Request{}, fmt.Errorf("%w matching %q (queue is empty)", ErrWaiterNotFound, query)
 	}
 
 	type candidate struct {
@@ -623,7 +628,100 @@ func (s *Scheduler) resolveWaiterByLabel(query string) (Request, error) {
 		return Request{}, formatAmbiguous(matches)
 	}
 
-	return Request{}, fmt.Errorf("no queued job matching %q%s", query, s.formatQueuedHint())
+	return Request{}, fmt.Errorf("%w matching %q%s", ErrWaiterNotFound, query, s.formatQueuedHint())
+}
+
+// ResolveActiveHolder resolves a currently running non-shadow holder by waiter token ID
+// (strictly matching Token > 0, never Holder.ID, so diverged counters or restored leases
+// with Token == 0 cannot collide) or by exact/prefix label match.
+func (s *Scheduler) ResolveActiveHolder(id uint64, label, target string) (Holder, bool, error) {
+	if id > 0 {
+		for _, h := range s.holders {
+			if h.Shadow || h.Token == 0 {
+				continue
+			}
+			if h.Token == id {
+				return *h, true, nil
+			}
+		}
+		return Holder{}, false, nil
+	}
+
+	if label != "" {
+		return s.resolveActiveHolderByLabel(label)
+	}
+
+	trimmed := strings.TrimSpace(target)
+	if trimmed == "" {
+		return Holder{}, false, nil
+	}
+
+	if parsed, err := strconv.ParseUint(trimmed, 10, 64); err == nil && parsed > 0 {
+		for _, h := range s.holders {
+			if h.Shadow || h.Token == 0 {
+				continue
+			}
+			if h.Token == parsed {
+				return *h, true, nil
+			}
+		}
+		// Fall through to label resolution in case a running job's label is numeric or starts with digits.
+		return s.resolveActiveHolderByLabel(trimmed)
+	}
+
+	return s.resolveActiveHolderByLabel(trimmed)
+}
+
+func (s *Scheduler) resolveActiveHolderByLabel(query string) (Holder, bool, error) {
+	collect := func(pred func(*Holder) bool) []*Holder {
+		var out []*Holder
+		for _, h := range s.holders {
+			if h.Shadow {
+				continue
+			}
+			if pred(h) {
+				out = append(out, h)
+			}
+		}
+		return out
+	}
+
+	formatAmbiguous := func(matches []*Holder) error {
+		parts := make([]string, len(matches))
+		for i, h := range matches {
+			if h.Token > 0 {
+				parts[i] = fmt.Sprintf("[id:%d] %q", h.Token, h.Label)
+			} else {
+				parts[i] = fmt.Sprintf("[holder:%d] %q", h.ID, h.Label)
+			}
+		}
+		return fmt.Errorf("ambiguous running job %q matches %d active jobs: %s (specify --id <N>)",
+			query, len(matches), strings.Join(parts, ", "))
+	}
+
+	// 1. Exact label match.
+	if matches := collect(func(h *Holder) bool { return h.Label == query }); len(matches) == 1 {
+		return *matches[0], true, nil
+	} else if len(matches) > 1 {
+		return Holder{}, false, formatAmbiguous(matches)
+	}
+
+	// 2. Case-sensitive prefix match.
+	if matches := collect(func(h *Holder) bool { return strings.HasPrefix(h.Label, query) }); len(matches) == 1 {
+		return *matches[0], true, nil
+	} else if len(matches) > 1 {
+		return Holder{}, false, formatAmbiguous(matches)
+	}
+
+	// 3. Case-insensitive prefix match.
+	lowerQuery := strings.ToLower(query)
+	if matches := collect(func(h *Holder) bool { return strings.HasPrefix(strings.ToLower(h.Label), lowerQuery) }); len(matches) == 1 {
+		return *matches[0], true, nil
+	} else if len(matches) > 1 {
+		return Holder{}, false, formatAmbiguous(matches)
+	}
+
+	return Holder{}, false, nil
 }
 
 func (s *Scheduler) formatQueuedHint() string {
@@ -817,6 +915,7 @@ func (s *Scheduler) addHolder(req Request, now time.Time, inheritedFrom string) 
 	}
 	h := &Holder{
 		ID:             id,
+		Token:          req.Token,
 		Mode:           req.Mode,
 		Class:          req.Class,
 		Label:          req.Label,

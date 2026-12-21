@@ -176,6 +176,7 @@ object BerthJsonParser {
             position = obj.int("position"),
             granted = obj.bool("granted"),
             forced = obj.bool("forced"),
+            alreadyRunning = obj.bool("alreadyRunning"),
             message = obj.str("message")
         )
     }

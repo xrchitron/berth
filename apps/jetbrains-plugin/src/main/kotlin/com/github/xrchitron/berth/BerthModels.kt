@@ -282,6 +282,7 @@ data class QueueActionResponse(
     val position: Int = 0,
     val granted: Boolean = false,
     val forced: Boolean = false,
+    val alreadyRunning: Boolean = false,
     val message: String = ""
 )
 

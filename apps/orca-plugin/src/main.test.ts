@@ -479,4 +479,93 @@ describe('agent.tool.before hook delegation', () => {
       assert.equal(decision.reason, 'Blocked by policy')
     }
   })
+
+  test('queue force and bump handle alreadyRunning responses and finished errors accurately', async () => {
+    const busy = makeBusyQueueState()
+    const host = mockHost({
+      capabilities: ['settings:own'],
+      settings: { enableOrcaHook: true, pollIntervalMs: 5000 }
+    })
+
+    worker = await mountWorker(
+      makeWorkerModule({
+        env: { BERTH_HOME: '/tmp/berth-queue-idempotent' },
+        platform: 'darwin',
+        arch: 'arm64',
+        homedir: () => '/Users/dev',
+        isExecutable: (p) => p === '/tmp/berth-queue-idempotent/bin/berth',
+        exec: async (_bin, args): Promise<ExecResult> => {
+          if (args[0] === 'version') {
+            return { exitCode: 0, stdout: JSON.stringify({ version: PLUGIN_VERSION }), stderr: '' }
+          }
+          if (args[0] === 'status') {
+            return { exitCode: 0, stdout: JSON.stringify(busy.status), stderr: '' }
+          }
+          if (args[0] === 'stats') {
+            return { exitCode: 0, stdout: JSON.stringify(busy.stats), stderr: '' }
+          }
+          if (args[0] === 'doctor') {
+            return { exitCode: 0, stdout: JSON.stringify(busy.doctor), stderr: '' }
+          }
+          if (args[0] === 'queue' && args[1] === 'force' && args[3] === '56') {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({ ok: true, action: 'force', id: 56, label: 'api: build', granted: true, alreadyRunning: true, message: '' }),
+              stderr: ''
+            }
+          }
+          if (args[0] === 'queue' && args[1] === 'bump' && args[3] === '56') {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({ ok: true, action: 'bump', id: 56, label: 'api: build', granted: true, alreadyRunning: true, message: 'job "api: build" [id:56] is already running (started 3s ago)' }),
+              stderr: ''
+            }
+          }
+          if (args[0] === 'queue' && args[1] === 'force' && args[3] === '58') {
+            const longLabel = `api: ${'verify-'.repeat(160)}suite`
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                ok: true,
+                action: 'force',
+                id: 58,
+                label: longLabel,
+                granted: true,
+                alreadyRunning: true,
+                message: `job "${longLabel}" [id:58] is already running (started 2s ago)`
+              }),
+              stderr: ''
+            }
+          }
+          if (args[0] === 'queue' && args[1] === 'force' && args[3] === '57') {
+            return {
+              exitCode: 1,
+              stdout: '',
+              stderr: 'berth queue force: job "api: test" [id:57] already finished (ok, 4s ago)\n'
+            }
+          }
+          return { exitCode: 1, stdout: '', stderr: 'unexpected' }
+        }
+      }),
+      { host }
+    )
+
+    const forceAlready = await worker.request('berth.forceWaiter', { id: 56 })
+    assert.equal(forceAlready.ok, true)
+    assert.match(forceAlready.message, /already running/i)
+    assert.doesNotMatch(forceAlready.message, /Force-started/i)
+
+    const bumpAlready = await worker.request('berth.bumpWaiter', { id: 56 })
+    assert.equal(bumpAlready.ok, true)
+    assert.match(bumpAlready.message, /already running/i)
+
+    const forceFinished = await worker.request('berth.forceWaiter', { id: 57 })
+    assert.equal(forceFinished.ok, false)
+    assert.match(forceFinished.message, /already finished/)
+
+    const forceLongAlready = await worker.request('berth.forceWaiter', { id: 58 })
+    assert.equal(forceLongAlready.ok, true)
+    assert.match(forceLongAlready.message, /already running/i)
+    assert.ok(forceLongAlready.message.length <= 400)
+  })
 })

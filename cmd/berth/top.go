@@ -204,6 +204,9 @@ func (b *cliTUIBackend) BumpWaiter(id uint64) (string, error) {
 	if strings.TrimSpace(resp.Message) != "" {
 		return resp.Message, nil
 	}
+	if resp.AlreadyRunning {
+		return fmt.Sprintf("Job [id:%d] is already running", id), nil
+	}
 	return fmt.Sprintf("Bumped queued job [id:%d]", id), nil
 }
 
@@ -222,6 +225,9 @@ func (b *cliTUIBackend) ForceWaiter(id uint64) (string, error) {
 	}
 	if strings.TrimSpace(resp.Message) != "" {
 		return resp.Message, nil
+	}
+	if resp.AlreadyRunning {
+		return fmt.Sprintf("Job [id:%d] is already running", id), nil
 	}
 	return fmt.Sprintf("Force-started queued job [id:%d]", id), nil
 }

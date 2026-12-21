@@ -52,6 +52,7 @@ type ServerMsg struct {
 	ETASec         int             `json:"etaSec,omitempty"`
 	Granted        bool            `json:"granted,omitempty"`
 	Forced         bool            `json:"forced,omitempty"`
+	AlreadyRunning bool            `json:"alreadyRunning,omitempty"`
 	NonBlocking    bool            `json:"nonBlocking,omitempty"`
 	Inherited      bool            `json:"inherited,omitempty"`
 	InheritedFrom  string          `json:"inheritedFrom,omitempty"`
@@ -68,6 +69,7 @@ type ServerMsg struct {
 // HolderView describes an active exec holder in status JSON.
 type HolderView struct {
 	ID             uint64        `json:"id"`
+	Token          uint64        `json:"token,omitempty"`
 	Label          string        `json:"label"`
 	Key            string        `json:"key,omitempty"`
 	Source         string        `json:"source,omitempty"`

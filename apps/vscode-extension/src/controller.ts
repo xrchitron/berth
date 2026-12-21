@@ -533,7 +533,8 @@ export class BerthController {
   }
 
   private async pickQueuedWaiter(title: string, placeHolder: string): Promise<QuickPickItemLike | undefined> {
-    const current = this.state.status ? this.state : await this.refresh(false)
+    const refreshed = await this.refresh(false)
+    const current = refreshed.status ? refreshed : this.state
     const waiters = (current.status?.waiting ?? []).filter(
       (w): w is typeof w & { id: number } => typeof w.id === 'number' && Number.isInteger(w.id) && w.id > 0
     )
@@ -599,8 +600,14 @@ export class BerthController {
             state: nextState
           }
         }
-        const parsed = parseJsonSafe<{ message?: string }>(res.stdout)
-        const fallback = action === 'bump' ? `Bumped queued job [id:${id}].` : `Force-started queued job [id:${id}].`
+        const parsed = parseJsonSafe<{ message?: string; alreadyRunning?: boolean; label?: string }>(res.stdout)
+        const fallback = parsed?.alreadyRunning
+          ? parsed.label
+            ? `Job "${parsed.label}" [id:${id}] is already running.`
+            : `Job [id:${id}] is already running.`
+          : action === 'bump'
+            ? `Bumped queued job [id:${id}].`
+            : `Force-started queued job [id:${id}].`
         return {
           ok: true,
           message: parsed?.message?.trim() || fallback,

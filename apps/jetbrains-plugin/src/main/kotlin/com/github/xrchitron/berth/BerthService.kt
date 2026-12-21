@@ -286,7 +286,13 @@ class BerthService : Disposable {
                     state = nextState
                 )
             } else {
-                val fallback = if (action == "bump") {
+                val fallback = if (parsed?.alreadyRunning == true) {
+                    if (parsed.label.isNotBlank()) {
+                        "Job \"${parsed.label}\" [id:$waiterId] is already running."
+                    } else {
+                        "Job [id:$waiterId] is already running."
+                    }
+                } else if (action == "bump") {
                     "Bumped queued job [id:$waiterId]."
                 } else {
                     "Force-started queued job [id:$waiterId]."

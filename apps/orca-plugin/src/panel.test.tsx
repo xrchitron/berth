@@ -404,6 +404,52 @@ describe('BerthPanel', () => {
     assert.deepEqual(panel.refusals, [])
   })
 
+  test('clears inline force confirmation when waiter leaves queue and surfaces alreadyRunning notice safely', async () => {
+    const busy = makeBusyQueueState()
+    const longLabel = `api: ${'verify-'.repeat(160)}suite`
+    const clearedState = {
+      ...busy,
+      status: {
+        ...busy.status!,
+        waiting: [busy.status!.waiting[0]]
+      }
+    }
+
+    const host = mockHost({
+      capabilities: ['settings:own'],
+      requests: {
+        'berth.view.get': () => busy,
+        'berth.forceWaiter': () => ({
+          ok: true,
+          message: `Job [id:18] is already running: "${longLabel}"`,
+          state: clearedState
+        })
+      }
+    })
+
+    panel = await mount(panelModule, { host, persisted: { plugin: { activeTab: 'live' } } })
+
+    const forceButtons = panel.findAll({ role: 'button', text: 'Force Run' })
+    await panel.press(forceButtons[1])
+    assert.ok(panel.find({ role: 'button', text: 'Confirm Force' }))
+
+    // Push a state update where waiter 18 left the queue; confirmForceIdAtom must clear.
+    await panel.post('berth.state', clearedState)
+    assert.equal(panel.find({ role: 'button', text: 'Confirm Force' }), null)
+
+    // If waiter 18 reappears later (e.g. after daemon restart reusing IDs), Confirm Force must NOT auto-open.
+    await panel.post('berth.state', busy)
+    assert.equal(panel.find({ role: 'button', text: 'Confirm Force' }), null)
+
+    // Clicking Force Run -> Confirm Force when daemon returns alreadyRunning shows non-error notice safely under ADR-22.
+    await panel.press(panel.findAll({ role: 'button', text: 'Force Run' })[1])
+    await panel.press({ role: 'button', text: 'Confirm Force' })
+    assert.ok(panel.find({ text: /already running/ }))
+    assert.deepEqual(panel.errors, [])
+    assert.deepEqual(panel.warnings, [])
+    assert.deepEqual(panel.refusals, [])
+  })
+
   test('renders non-blocking badge for running stack jobs without warnings', async () => {
     const busy = makeBusyQueueState()
     const withStackRun = {

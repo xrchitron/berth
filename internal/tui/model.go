@@ -118,10 +118,45 @@ func (m *Model) Resize(width, height int) {
 	m.Height = height
 }
 
-// SetSnapshot updates the displayed snapshot and clamps row selections.
+// SetSnapshot updates the displayed snapshot, clears stale confirmations, and clamps row selections.
 func (m *Model) SetSnapshot(snap Snapshot) {
 	m.Snapshot = snap
+	m.pruneStaleConfirm()
 	m.clampSelections()
+}
+
+func (m *Model) pruneStaleConfirm() {
+	if m.Confirm == nil {
+		return
+	}
+	switch m.Confirm.Kind {
+	case ActionForceWaiter:
+		for _, w := range m.waiters() {
+			if w.ID == m.Confirm.WaiterID {
+				return
+			}
+		}
+		target := m.Confirm.Target
+		m.Confirm = nil
+		if target != "" {
+			m.SetFlash(fmt.Sprintf("Job %q already left the waiting queue", target), false)
+		} else {
+			m.SetFlash("Job already left the waiting queue", false)
+		}
+	case ActionReleaseLease:
+		for _, l := range m.leases() {
+			if l.Label == m.Confirm.Target && l.Shadow == m.Confirm.Shadow {
+				return
+			}
+		}
+		target := m.Confirm.Target
+		m.Confirm = nil
+		if target != "" {
+			m.SetFlash(fmt.Sprintf("Lease %q is no longer active", target), false)
+		} else {
+			m.SetFlash("Lease is no longer active", false)
+		}
+	}
 }
 
 // SetFlash displays a transient status line in the footer.

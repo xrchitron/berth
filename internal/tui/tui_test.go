@@ -550,3 +550,46 @@ func TestNonBlockingStackRenderingAndKeyScopingInTUI(t *testing.T) {
 		t.Fatalf("pressing 'x' on a waiting row should be a no-op, got cmd=%+v confirm=%+v", cmd, m.Confirm)
 	}
 }
+
+func TestStaleConfirmClearedWhenWaiterOrLeaseDisappearsOnSnapshotRefresh(t *testing.T) {
+	m := NewModel(100, 28, true)
+	snap := sampleSnapshot()
+	m.SetSnapshot(snap)
+
+	// Open force confirm for waiter #2 (id 22).
+	m.HandleKey(Key{Kind: KeyRune, Rune: 'j'}) // lease 1
+	m.HandleKey(Key{Kind: KeyRune, Rune: 'j'}) // waiter 0 (id 21)
+	m.HandleKey(Key{Kind: KeyRune, Rune: 'j'}) // waiter 1 (id 22)
+	m.HandleKey(Key{Kind: KeyRune, Rune: 'f'})
+	if m.Confirm == nil || m.Confirm.Kind != ActionForceWaiter || m.Confirm.WaiterID != 22 {
+		t.Fatalf("expected ActionForceWaiter(22) confirm, got %+v", m.Confirm)
+	}
+
+	// Snapshot refreshes with waiter 22 gone (auto-admitted into Running).
+	nextSnap := sampleSnapshot()
+	nextSnap.Status.Waiting = nextSnap.Status.Waiting[:1]
+	m.SetSnapshot(nextSnap)
+	if m.Confirm != nil {
+		t.Fatalf("expected stale force confirm cleared, got %+v", m.Confirm)
+	}
+	if m.FlashError || !strings.Contains(m.Flash, "already left the waiting queue") {
+		t.Fatalf("expected neutral flash notice, got flash=%q err=%v", m.Flash, m.FlashError)
+	}
+	// Pressing 'y' after stale confirm cleared must NOT fire ForceWaiter.
+	if cmd := m.HandleKey(Key{Kind: KeyRune, Rune: 'y'}); cmd.Action != nil {
+		t.Fatalf("pressing 'y' after stale confirm cleared should not trigger action, got %+v", cmd)
+	}
+
+	// Open release confirm for lease 0 ("dev-stack"), then refresh with leases empty.
+	m.SelectedQueueRow = 0
+	m.HandleKey(Key{Kind: KeyRune, Rune: 'x'})
+	if m.Confirm == nil || m.Confirm.Kind != ActionReleaseLease || m.Confirm.Target != "dev-stack" {
+		t.Fatalf("expected ActionReleaseLease confirm, got %+v", m.Confirm)
+	}
+	emptyLeaseSnap := sampleSnapshot()
+	emptyLeaseSnap.Status.Leases = nil
+	m.SetSnapshot(emptyLeaseSnap)
+	if m.Confirm != nil || m.FlashError || !strings.Contains(m.Flash, "no longer active") {
+		t.Fatalf("expected stale lease confirm cleared with neutral flash, got confirm=%+v flash=%q err=%v", m.Confirm, m.Flash, m.FlashError)
+	}
+}

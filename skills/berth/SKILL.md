@@ -118,7 +118,10 @@ berth doctor         # Check OS metrics, daemon connectivity, hooks, and skills
 
 `berth queue bump` (alias `promote`) and `berth queue force` (alias `run`) exist
 strictly for **human manual intervention** when a user explicitly chooses to
-reorder or force-start a waiting job from the CLI or an IDE/TUI panel.
+reorder or force-start a waiting job from the CLI or an IDE/TUI panel. Both
+commands are idempotent (`exit 0`, `alreadyRunning: true`) if the target job has
+already started running, and exit `1` with an explicit status error if it has
+already finished or was canceled.
 
 **Coding agents must NEVER call `berth queue bump` or `berth queue force`** to
 skip ahead in the queue, bypass memory/CPU/settle gates, or work around Exit

@@ -290,3 +290,69 @@ func TestResolveWaiterResolutionAndAmbiguity(t *testing.T) {
 		t.Fatalf("ResolveWaiter(target='6') = (%+v, %v)", req, err)
 	}
 }
+
+func TestResolveActiveHolderPreservesTokenAcrossCounterDivergence(t *testing.T) {
+	s := testScheduler()
+	t0 := time.Unix(1000, 0)
+	metrics := platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal}
+
+	// Restore a legacy lease with ID=5 and Token=0: advances Scheduler.nextID to 6 while
+	// request tokens still start at 1 (and Token==0 must never match ID lookups).
+	s.RestoreLeases([]store.Lease{
+		{ID: 5, Label: "restored-stack", Since: t0, ExpiresAt: t0.Add(time.Hour)},
+	}, t0)
+
+	// Admit holder with Token=1 -> gets Holder.ID=6 (Token != Holder.ID).
+	dec1 := s.TryAdmitOrEnqueue(gate.Request{
+		Token:      1,
+		Mode:       gate.ModeExec,
+		Label:      "build",
+		EstimateMB: 4096,
+		Priority:   gate.PriorityBackground,
+	}, metrics, t0.Add(time.Second))
+	if !dec1.Granted || dec1.Holder.Token != 1 || dec1.Holder.ID != 6 {
+		t.Fatalf("dec1 = %+v, want granted with Token=1 Holder.ID=6", dec1)
+	}
+
+	// Enqueue waiter Token=2 (will be removed/canceled) and waiter Token=3 ("build").
+	s.TryAdmitOrEnqueue(gate.Request{
+		Token:      2,
+		Mode:       gate.ModeExec,
+		Label:      "canceled-job",
+		EstimateMB: 2048,
+		Priority:   gate.PriorityBackground,
+	}, metrics, t0.Add(2*time.Second))
+	s.TryAdmitOrEnqueue(gate.Request{
+		Token:      3,
+		Mode:       gate.ModeExec,
+		Label:      "build",
+		EstimateMB: 2048,
+		Priority:   gate.PriorityBackground,
+	}, metrics, t0.Add(3*time.Second))
+	s.RemoveWaiter(2)
+
+	// Lookup by Token=1 resolves running holder (even though Holder.ID is 6).
+	if h, ok, err := s.ResolveActiveHolder(1, "", ""); err != nil || !ok || h.ID != 6 || h.Token != 1 {
+		t.Fatalf("ResolveActiveHolder(id=1) = (%+v, %v, %v), want Holder.ID=6 Token=1", h, ok, err)
+	}
+	// Lookup by Holder.ID=6 must NOT match Token=1 (prevents wrong-job collision on diverged counters).
+	if h, ok, err := s.ResolveActiveHolder(6, "", ""); err != nil || ok {
+		t.Fatalf("ResolveActiveHolder(id=6) = (%+v, %v, %v), want no match", h, ok, err)
+	}
+	// Lookup by restored lease ID=5 (Token==0) must NOT match.
+	if h, ok, err := s.ResolveActiveHolder(5, "", ""); err != nil || ok {
+		t.Fatalf("ResolveActiveHolder(id=5) = (%+v, %v, %v), want no match for Token==0", h, ok, err)
+	}
+	// Lookup by ID=0 must NOT match Token==0 restored lease.
+	if h, ok, err := s.ResolveActiveHolder(0, "", ""); err != nil || ok {
+		t.Fatalf("ResolveActiveHolder(id=0) = (%+v, %v, %v), want no match", h, ok, err)
+	}
+	// Waiter queue still has Token=3 ("build"); ResolveWaiter must find queued waiter first.
+	if req, err := s.ResolveWaiter(0, "", "build"); err != nil || req.Token != 3 {
+		t.Fatalf("ResolveWaiter('build') = (%+v, %v), want queued Token=3", req, err)
+	}
+	// Lookup by positional numeric target "1" resolves running Token=1.
+	if h, ok, err := s.ResolveActiveHolder(0, "", "1"); err != nil || !ok || h.Token != 1 {
+		t.Fatalf("ResolveActiveHolder(target='1') = (%+v, %v, %v), want Token=1", h, ok, err)
+	}
+}
