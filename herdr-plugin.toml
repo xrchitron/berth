@@ -1,6 +1,6 @@
 id = "xrchitron.berth"
 name = "Berth"
-version = "0.1.6"
+version = "0.1.7"
 min_herdr_version = "0.9.0"
 description = "Memory-aware command scheduler, stack leases, and live TUI dashboard for parallel coding agents."
 platforms = ["macos", "linux"]

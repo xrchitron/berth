@@ -3,7 +3,7 @@
   "publisher": "xrchitron",
   "displayName": "Berth \u2014 Memory-Aware Agent Queue",
   "description": "Memory-aware command scheduler, stack leases, and live queue panel for parallel coding agents in VS Code, Cursor, Windsurf, and VSCodium.",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "license": "MIT",
   "icon": "media/icon.png",
   "repository": {

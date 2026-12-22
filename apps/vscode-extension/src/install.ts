@@ -5,7 +5,7 @@ import * as https from 'node:https'
 import * as os from 'node:os'
 import * as path from 'node:path'
 
-export const EXTENSION_VERSION = '0.1.6'
+export const EXTENSION_VERSION = '0.1.7'
 export const DEFAULT_RELEASE_BASE_URL = 'https://github.com/xrchitron/berth/releases/download'
 const MAX_REDIRECTS = 5
 const DOWNLOAD_TIMEOUT_MS = 30000
