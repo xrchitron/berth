@@ -12,9 +12,9 @@ When multiple coding agents (Claude Code, Codex, Antigravity) run test suites, c
 
 - **Real physical footprint + automatic P90 learning**: Measures process-tree `phys_footprint` on macOS via `purego` + `proc_pid_rusage(RUSAGE_INFO_V4)` (capturing compressed memory that `ps` RSS undercounts by 2–3×) and `Pss + SwapPss` from `/proc/<pid>/smaps_rollup` on Linux. Keys share samples across git worktrees (`git rev-parse --git-common-dir`) and graduate to P90 (`× 1.10` safety margin) once `minSamples` (default `3`) are collected.
 - **Admission control auto-scaled to 8–128 GB hosts**:
-  - **RAM-scaled defaults**: `minFreePct` defaults to `clamp(round(10 + 240 / totalGB), 12, 30)` (`10%` critical floor + `2.4 GB` launch ramp-up buffer) and `budgetGB` defaults to `clamp(round1(totalGB * 0.42 - 2.4), 2.0, totalGB * 0.50)` (`25%` / `4.3 GB` on 16 GB hosts, `18%` / `11.0 GB` on 32 GB, `14%` / `24.5 GB` on 64 GB).
-  - **Lone-run exemption**: When nothing else holds budget, a command launches as soon as host free memory is ≥ `minFreePct`, even under macOS `warn` pressure.
-  - **Concurrent five-way gate (RAM + lightweight CPU guard)**: Additional concurrent jobs require shared budget headroom (counting `max(estimate, live footprint)` across blocking jobs), a post-launch settle window (`30s`, automatically bypassed on high-RAM hosts when ≥ 4.0 GB remains above `minFreePct` after reserving all unmaterialized peak estimates and CPU is ≤ `maxCpuPct`), `normal` kernel memory pressure, ≥ `minFreePct` free RAM, and (for concurrent `background` jobs) real-time host CPU busy % ≤ `maxCpuPct` (default `90%`, `0` disables; lone runs and `interactive` jobs are never blocked on CPU).
+  - **Dynamic live-headroom shared budget**: By default (unless `budgetGB` / `BERTH_BUDGET_GB` is explicitly pinned), Berth dynamically computes the shared budget from live host headroom (`berthLiveMB + max(0, freeMB - floorMB)`, clamped to `[25% RAM, 65% RAM]`, i.e., `4.0–10.4 GB` on 16 GB hosts) above a kernel safety floor `minFreePct = clamp(round(100 / totalGB), 10, 15)` (`10%` on ≥ 10 GB hosts, `13%` on 8 GB). Because live Berth usage is added back into the budget, a running job ramping up in RAM leaves the budget invariant instead of oscillating, while external memory pressure shrinks headroom cleanly.
+  - **Lone-run exemption**: When nothing else holds budget, a command launches as soon as host free memory is ≥ `minFreePct` and kernel pressure is non-critical (`normal` or `warn`).
+  - **Concurrent five-way gate (RAM + lightweight CPU guard)**: Additional concurrent jobs require shared budget headroom (counting `max(estimate, live footprint)` across blocking jobs), a post-launch settle window (`30s`, automatically bypassed on high-RAM hosts when ≥ 4.0 GB remains above `minFreePct` after reserving all unmaterialized peak estimates, pressure is non-critical, and CPU is ≤ `maxCpuPct`), non-critical kernel memory pressure (`warn` is informational only; only `critical` blocks), ≥ `minFreePct` free RAM, and (for concurrent `background` jobs) real-time host CPU busy % ≤ `maxCpuPct` (default `90%`, `0` disables; lone runs and `interactive` jobs are never blocked on CPU).
   - **FIFO + priority + head-of-line blocking**: `interactive` jobs queue ahead of `background` jobs (OS priority untouched by default for Apple Silicon P-core safety; opt in via `BERTH_NICE` / `niceDelta`), while head-of-line blocking prevents large builds from starving behind smaller runs.
 - **Non-blocking stack leases & `--class stack` runs with session-bound auto-release**: `berth acquire` and `berth run --class stack` admit immediately without queueing and never reserve scheduler budget or block other jobs from entering `Running`—real host memory impact continues to be protected by live OS `free %`, kernel memory pressure, CPU busy %, and `--max-memory` OOM guards. Stack leases persist across daemon restarts, renew TTL in place on matching `--label`, and automatically release within 1 second if the owning coding agent or interactive shell / `tmux` pane exits (pass `--detached` for intentional background stacks that should outlive the session). Non-stack `berth run` / `berth exec` calls always follow normal admission gates even when the same session holds a stack lease.
 - **Multi-agent shell-AST hooks**: Rewrites only heavy subcommands in-place using `mvdan.cc/sh/v3`, preserving `cd`, env prefixes, pipes, quotes, and heredocs across Node/Bun, Go, Rust, Python, Ruby, PHP, Elixir, .NET, Java/Gradle/Maven, C/C++ (`cmake --build`, `ninja`, `bazel`, `buck2`), Swift/Xcode/Flutter, Turborepo/Nx, and Docker/Podman. Supports Claude Code, Codex, Antigravity (`agy`), and Orca's `agent.tool.before` hook—auto-detecting installed agents during `berth setup` / `berth doctor`, never double-wrapping (`isSelf`), and never modifying external agent configs unless you explicitly run `berth setup` or click **Setup Hooks**.
@@ -164,8 +164,8 @@ Used before a command accumulates `minSamples` (`3`) real footprint observations
 | Variable | Purpose | Default |
 |---|---|---|
 | `BERTH_HOME` | Isolated state & data directory | macOS: `~/Library/Application Support/berth`<br>Linux: `${XDG_DATA_HOME:-~/.local/share}/berth` |
-| `BERTH_BUDGET_GB` | Shared machine-wide memory budget (GB) | `clamp(round1(totalGB * 0.42 - 2.4), 2.0, totalGB * 0.50)` |
-| `BERTH_MIN_FREE` | Minimum host free memory % required to launch | `clamp(round(10 + 240 / totalGB), 12, 30)` |
+| `BERTH_BUDGET_GB` | Pin a static shared machine-wide memory budget (GB); disables dynamic live-headroom budgeting | Dynamic `clamp(berthLive + max(0, free - floor), 25% RAM, 65% RAM)` (fallback `50% RAM`) |
+| `BERTH_MIN_FREE` | Minimum host free memory % safety floor required to launch | `clamp(round(100 / totalGB), 10, 15)` (`10%` on ≥ 10 GB hosts) |
 | `BERTH_SETTLE` | Post-launch settle window (seconds) before next concurrent job (bypassed when ample headroom ≥ `minFreePct` + 4 GB and CPU ≤ `maxCpuPct`) | `30` |
 | `BERTH_MAX_CPU` | Maximum host CPU busy % (`10..100`) allowed before queueing concurrent `background` jobs (`0` disables CPU gating; lone runs and `interactive` jobs are exempt) | `90` |
 | `BERTH_NICE` | Optional nice delta (`0..20`) applied to `background` jobs (`0` preserves Apple Silicon P-core scheduling) | `0` |
@@ -176,14 +176,14 @@ Used before a command accumulates `minSamples` (`3`) real footprint observations
 
 Default scaling across common host RAM sizes (when `config.json`, `BERTH_BUDGET_GB`, and `BERTH_MIN_FREE` are unset):
 
-| Host RAM | Default `minFreePct` | Free Reserve | Default `budgetGB` |
-|---|---|---|---|
-| `8 GB` | `30%` | `2.4 GB` | `2.0 GB` |
-| `16 GB` | `25%` | `4.0 GB` | `4.3 GB` |
-| `24 GB` | `20%` | `4.8 GB` | `7.7 GB` |
-| `32 GB` | `18%` | `5.8 GB` | `11.0 GB` |
-| `64 GB` | `14%` | `9.0 GB` | `24.5 GB` |
-| `128 GB` | `12%` | `15.4 GB` | `51.4 GB` |
+| Host RAM | Default `minFreePct` | Free Floor | Dynamic Budget Range (`25%–65%`) | Fallback `budgetGB` (`50%`) |
+|---|---|---|---|---|
+| `8 GB` | `13%` | `1.0 GB` | `2.0 – 5.2 GB` | `4.0 GB` |
+| `16 GB` | `10%` | `1.6 GB` | `4.0 – 10.4 GB` | `8.0 GB` |
+| `24 GB` | `10%` | `2.4 GB` | `6.0 – 15.6 GB` | `12.0 GB` |
+| `32 GB` | `10%` | `3.2 GB` | `8.0 – 20.8 GB` | `16.0 GB` |
+| `64 GB` | `10%` | `6.4 GB` | `16.0 – 41.6 GB` | `32.0 GB` |
+| `128 GB` | `10%` | `12.8 GB` | `32.0 – 83.2 GB` | `64.0 GB` |
 
 ## Multi-Agent Hook Integration
 

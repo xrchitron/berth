@@ -901,7 +901,7 @@ func (s *Server) handleStatus(writer *connWriter) {
 	}
 	holders := s.scheduler.Holders()
 	heldMB := s.scheduler.HeldMB()
-	budgetMB := s.cfg.BudgetMB()
+	budgetMB := s.scheduler.EffectiveBudgetMB(s.cachedMetrics)
 	remMB := budgetMB - heldMB
 	if remMB < 0 {
 		remMB = 0

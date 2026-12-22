@@ -434,7 +434,7 @@ func StatusFallback(cfg config.Config) (*daemon.StatusResponse, error) {
 			_ = st.SaveLeases(sched.ExportLeases(now))
 		}
 		heldMB := sched.HeldMB()
-		budgetMB := cfg.BudgetMB()
+		budgetMB := sched.EffectiveBudgetMB(metrics)
 		rem := budgetMB - heldMB
 		if rem < 0 {
 			rem = 0

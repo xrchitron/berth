@@ -70,6 +70,7 @@ type Config struct {
 	FakeCPU         *int   `json:"-"`
 	BudgetExplicit  bool   `json:"-"`
 	MinFreeExplicit bool   `json:"-"`
+	DynamicBudget   bool   `json:"-"`
 }
 
 type fileConfig struct {
@@ -100,29 +101,32 @@ func ramBytesToGB(totalRAMBytes uint64) float64 {
 	return gb
 }
 
-// DefaultMinFreePct derives the minimum free RAM percentage from total host RAM:
-// 10% kernel critical floor plus a 2.4 GB launch ramp-up buffer, clamped to [12, 30].
+// DefaultMinFreePct derives the minimum free RAM percentage (kernel safety floor)
+// from total host RAM: clamp(round(100 / totalGB), 10, 15) — 10% on >=10 GB hosts,
+// 13% on 8 GB hosts, and 15% on smaller hosts.
 func DefaultMinFreePct(totalRAMBytes uint64) int {
 	totalGB := ramBytesToGB(totalRAMBytes)
-	pct := int(math.Round(10.0 + 240.0/totalGB))
-	if pct < 12 {
-		return 12
+	pct := int(math.Round(100.0 / totalGB))
+	if pct < 10 {
+		return 10
 	}
-	if pct > 30 {
-		return 30
+	if pct > 15 {
+		return 15
 	}
 	return pct
 }
 
-// DefaultBudgetGB derives a shared memory budget from total host RAM:
-// 42% of host RAM minus a 2.4 GB ramp-up reserve (rounded to 0.1 GB), clamped to [2.0, totalGB*0.50].
+// DefaultBudgetGB derives the fallback shared memory budget from total host RAM:
+// 50% of host RAM (rounded to 0.1 GB), clamped to [3.0, totalGB*0.65].
+// When no explicit budgetGB / BERTH_BUDGET_GB override is configured, the scheduler
+// dynamically adjusts the live shared budget from host headroom within [25%, 65%] of RAM.
 func DefaultBudgetGB(totalRAMBytes uint64) float64 {
 	totalGB := ramBytesToGB(totalRAMBytes)
-	budget := math.Round((totalGB*0.42-2.4)*10) / 10
-	if budget < 2.0 {
-		budget = 2.0
+	budget := math.Round((totalGB*0.50)*10) / 10
+	if budget < 3.0 {
+		budget = 3.0
 	}
-	if maxBudget := math.Round((totalGB*0.50)*10) / 10; maxBudget > 0 && budget > maxBudget {
+	if maxBudget := math.Round((totalGB*0.65)*10) / 10; maxBudget > 0 && budget > maxBudget {
 		budget = maxBudget
 	}
 	return budget
@@ -133,6 +137,10 @@ func DefaultBudgetGB(totalRAMBytes uint64) float64 {
 func (c Config) WithResolvedDefaults(totalRAMBytes uint64) Config {
 	if c.BudgetGB <= 0 && !c.BudgetExplicit {
 		c.BudgetGB = DefaultBudgetGB(totalRAMBytes)
+		c.DynamicBudget = true
+	}
+	if c.BudgetExplicit {
+		c.DynamicBudget = false
 	}
 	if c.MinFreePct == 0 && !c.MinFreeExplicit {
 		c.MinFreePct = DefaultMinFreePct(totalRAMBytes)
@@ -193,6 +201,7 @@ func LoadFromHome(home string, totalRAMBytes uint64) (Config, error) {
 		NiceDelta:           DefaultNiceDelta,
 		MaxCPUPct:           DefaultMaxCPUPct,
 		HomeDir:             home,
+		DynamicBudget:       true,
 	}
 
 	cfgPath := filepath.Join(home, "config.json")
@@ -219,6 +228,7 @@ func applyFileConfig(cfg *Config, fc fileConfig) {
 	if fc.BudgetGB != nil {
 		cfg.BudgetGB = *fc.BudgetGB
 		cfg.BudgetExplicit = true
+		cfg.DynamicBudget = false
 	}
 	if fc.MinFreePct != nil {
 		cfg.MinFreePct = *fc.MinFreePct
@@ -270,6 +280,7 @@ func applyEnvOverrides(cfg *Config) error {
 		}
 		cfg.BudgetGB = f
 		cfg.BudgetExplicit = true
+		cfg.DynamicBudget = false
 	}
 	if v := strings.TrimSpace(os.Getenv("BERTH_MIN_FREE")); v != "" {
 		n, err := strconv.Atoi(v)

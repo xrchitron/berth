@@ -433,6 +433,8 @@ func TestPrintHumanStatusDisplaysIDPromotedAndForcedMarkers(t *testing.T) {
 		return 0
 	})
 	for _, want := range []string{
+		`(a start needs 25% free and non-critical pressure)`,
+		`held:    6.5 of 4.3 GB, 0.0 GB left (policy: learned, mode: daemon)`,
 		`"dev-stack" (acquire, non-blocking, detached, forced, held 12s, expires in 1h0m)`,
 		`class, forced, exec pid 1234`,
 		`"compose up" (1.5 GB class, non-blocking, live 1.0 GB, exec pid 5678, running 20s)`,

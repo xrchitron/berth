@@ -40,6 +40,7 @@ func cmdObserve(args []string) int {
 			Policy:          config.PolicyLearned,
 			MinSamples:      config.DefaultMinSamples,
 			P90SafetyMargin: config.DefaultP90SafetyMargin,
+			DynamicBudget:   true,
 		}
 	}
 

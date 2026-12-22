@@ -19,15 +19,15 @@ func TestRAMScaledDefaultsAcrossHostCapacities(t *testing.T) {
 		wantBudgetMB   int
 		wantMinFreePct int
 	}{
-		{name: "unknown zero RAM falls back to 16 GB equivalent", ramBytes: 0, wantBudgetGB: 4.3, wantBudgetMB: 4403, wantMinFreePct: 25},
-		{name: "4 GB host clamps budget to 2.0 GB and minFreePct to 30%", ramBytes: 4 * gib, wantBudgetGB: 2.0, wantBudgetMB: 2048, wantMinFreePct: 30},
-		{name: "8 GB host clamps budget to 2.0 GB and minFreePct to 30%", ramBytes: 8 * gib, wantBudgetGB: 2.0, wantBudgetMB: 2048, wantMinFreePct: 30},
-		{name: "16 GB host derives 4.3 GB budget and 25% minFreePct naturally", ramBytes: 16 * gib, wantBudgetGB: 4.3, wantBudgetMB: 4403, wantMinFreePct: 25},
-		{name: "24 GB host derives 7.7 GB budget and 20% minFreePct", ramBytes: 24 * gib, wantBudgetGB: 7.7, wantBudgetMB: 7885, wantMinFreePct: 20},
-		{name: "32 GB host derives 11.0 GB budget and 18% minFreePct", ramBytes: 32 * gib, wantBudgetGB: 11.0, wantBudgetMB: 11264, wantMinFreePct: 18},
-		{name: "64 GB host derives 24.5 GB budget and 14% minFreePct", ramBytes: 64 * gib, wantBudgetGB: 24.5, wantBudgetMB: 25088, wantMinFreePct: 14},
-		{name: "128 GB host derives 51.4 GB budget and 12% minFreePct", ramBytes: 128 * gib, wantBudgetGB: 51.4, wantBudgetMB: 52634, wantMinFreePct: 12},
-		{name: "256 GB host clamps minFreePct floor to 12%", ramBytes: 256 * gib, wantBudgetGB: 105.1, wantBudgetMB: 107622, wantMinFreePct: 12},
+		{name: "unknown zero RAM falls back to 16 GB equivalent", ramBytes: 0, wantBudgetGB: 8.0, wantBudgetMB: 8192, wantMinFreePct: 10},
+		{name: "4 GB host caps budget at 65% (2.6 GB) and clamps minFreePct to 15%", ramBytes: 4 * gib, wantBudgetGB: 2.6, wantBudgetMB: 2662, wantMinFreePct: 15},
+		{name: "8 GB host derives 4.0 GB fallback budget and 13% minFreePct", ramBytes: 8 * gib, wantBudgetGB: 4.0, wantBudgetMB: 4096, wantMinFreePct: 13},
+		{name: "16 GB host derives 8.0 GB fallback budget and 10% minFreePct", ramBytes: 16 * gib, wantBudgetGB: 8.0, wantBudgetMB: 8192, wantMinFreePct: 10},
+		{name: "24 GB host derives 12.0 GB fallback budget and 10% minFreePct", ramBytes: 24 * gib, wantBudgetGB: 12.0, wantBudgetMB: 12288, wantMinFreePct: 10},
+		{name: "32 GB host derives 16.0 GB fallback budget and 10% minFreePct", ramBytes: 32 * gib, wantBudgetGB: 16.0, wantBudgetMB: 16384, wantMinFreePct: 10},
+		{name: "64 GB host derives 32.0 GB fallback budget and 10% minFreePct", ramBytes: 64 * gib, wantBudgetGB: 32.0, wantBudgetMB: 32768, wantMinFreePct: 10},
+		{name: "128 GB host derives 64.0 GB fallback budget and 10% minFreePct", ramBytes: 128 * gib, wantBudgetGB: 64.0, wantBudgetMB: 65536, wantMinFreePct: 10},
+		{name: "256 GB host derives 128.0 GB fallback budget and 10% minFreePct", ramBytes: 256 * gib, wantBudgetGB: 128.0, wantBudgetMB: 131072, wantMinFreePct: 10},
 	}
 
 	for _, tc := range cases {
@@ -55,6 +55,9 @@ func TestRAMScaledDefaultsAcrossHostCapacities(t *testing.T) {
 			if cfg.MinFreePct != tc.wantMinFreePct {
 				t.Fatalf("Load(%d) MinFreePct = %d, want %d", tc.ramBytes, cfg.MinFreePct, tc.wantMinFreePct)
 			}
+			if !cfg.DynamicBudget || cfg.BudgetExplicit {
+				t.Fatalf("Load(%d) DynamicBudget=%v BudgetExplicit=%v, want (true, false)", tc.ramBytes, cfg.DynamicBudget, cfg.BudgetExplicit)
+			}
 		})
 	}
 }
@@ -76,8 +79,11 @@ func TestExplicitZeroMinFreeOverrideIsNotOverwrittenByRAMScaling(t *testing.T) {
 		if resolved.MinFreePct != 0 {
 			t.Fatalf("MinFreePct = %d, want explicit 0", resolved.MinFreePct)
 		}
-		if resolved.BudgetGB != 24.5 {
-			t.Fatalf("BudgetGB = %.1f, want 24.5", resolved.BudgetGB)
+		if resolved.BudgetGB != 32.0 {
+			t.Fatalf("BudgetGB = %.1f, want 32.0", resolved.BudgetGB)
+		}
+		if !resolved.DynamicBudget || resolved.BudgetExplicit {
+			t.Fatalf("DynamicBudget=%v BudgetExplicit=%v, want (true, false)", resolved.DynamicBudget, resolved.BudgetExplicit)
 		}
 	})
 
@@ -103,15 +109,46 @@ func TestExplicitZeroMinFreeOverrideIsNotOverwrittenByRAMScaling(t *testing.T) {
 	t.Run("zero-value Config struct resolves defaults from host RAM", func(t *testing.T) {
 		var unset config.Config
 		resolved64 := unset.WithResolvedDefaults(64 * gib)
-		if resolved64.BudgetGB != 24.5 || resolved64.MinFreePct != 14 {
-			t.Fatalf("WithResolvedDefaults(64 GiB) = (%.1f GB, %d%%), want (24.5 GB, 14%%)",
-				resolved64.BudgetGB, resolved64.MinFreePct)
+		if resolved64.BudgetGB != 32.0 || resolved64.MinFreePct != 10 || !resolved64.DynamicBudget {
+			t.Fatalf("WithResolvedDefaults(64 GiB) = (%.1f GB, %d%%, dynamic=%v), want (32.0 GB, 10%%, true)",
+				resolved64.BudgetGB, resolved64.MinFreePct, resolved64.DynamicBudget)
 		}
 
 		resolvedZero := unset.WithResolvedDefaults(0)
-		if resolvedZero.BudgetGB != 4.3 || resolvedZero.MinFreePct != 25 {
-			t.Fatalf("WithResolvedDefaults(0) = (%.1f GB, %d%%), want (4.3 GB, 25%%)",
-				resolvedZero.BudgetGB, resolvedZero.MinFreePct)
+		if resolvedZero.BudgetGB != 8.0 || resolvedZero.MinFreePct != 10 || !resolvedZero.DynamicBudget {
+			t.Fatalf("WithResolvedDefaults(0) = (%.1f GB, %d%%, dynamic=%v), want (8.0 GB, 10%%, true)",
+				resolvedZero.BudgetGB, resolvedZero.MinFreePct, resolvedZero.DynamicBudget)
+		}
+	})
+
+	t.Run("explicit budgetGB in file or env disables dynamic budget", func(t *testing.T) {
+		home := t.TempDir()
+		if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"budgetGB": 6.5}`), 0o600); err != nil {
+			t.Fatalf("write config.json: %v", err)
+		}
+		t.Setenv("BERTH_HOME", home)
+		t.Setenv("BERTH_BUDGET_GB", "")
+		t.Setenv("BERTH_MIN_FREE", "")
+
+		cfgFile, err := config.Load(16 * gib)
+		if err != nil {
+			t.Fatalf("Load(file) unexpected error: %v", err)
+		}
+		if cfgFile.DynamicBudget || !cfgFile.BudgetExplicit || cfgFile.BudgetGB != 6.5 {
+			t.Fatalf("file budgetGB: dynamic=%v explicit=%v budgetGB=%.1f, want (false, true, 6.5)",
+				cfgFile.DynamicBudget, cfgFile.BudgetExplicit, cfgFile.BudgetGB)
+		}
+
+		homeEnv := t.TempDir()
+		t.Setenv("BERTH_HOME", homeEnv)
+		t.Setenv("BERTH_BUDGET_GB", "5.0")
+		cfgEnv, err := config.Load(16 * gib)
+		if err != nil {
+			t.Fatalf("Load(env) unexpected error: %v", err)
+		}
+		if cfgEnv.DynamicBudget || !cfgEnv.BudgetExplicit || cfgEnv.BudgetGB != 5.0 {
+			t.Fatalf("env BERTH_BUDGET_GB: dynamic=%v explicit=%v budgetGB=%.1f, want (false, true, 5.0)",
+				cfgEnv.DynamicBudget, cfgEnv.BudgetExplicit, cfgEnv.BudgetGB)
 		}
 	})
 }
@@ -138,11 +175,14 @@ func TestLoadUsesDefaultsWhenConfigFileIsAbsent(t *testing.T) {
 	if cfg.HomeDir != home {
 		t.Fatalf("HomeDir = %q, want %q", cfg.HomeDir, home)
 	}
-	if cfg.BudgetMB() != 4403 {
-		t.Fatalf("BudgetMB() = %d, want 4403", cfg.BudgetMB())
+	if cfg.BudgetMB() != 8192 {
+		t.Fatalf("BudgetMB() = %d, want 8192", cfg.BudgetMB())
 	}
-	if cfg.MinFreePct != 25 {
-		t.Fatalf("MinFreePct = %d, want 25", cfg.MinFreePct)
+	if !cfg.DynamicBudget || cfg.BudgetExplicit {
+		t.Fatalf("DynamicBudget=%v BudgetExplicit=%v, want (true, false)", cfg.DynamicBudget, cfg.BudgetExplicit)
+	}
+	if cfg.MinFreePct != 10 {
+		t.Fatalf("MinFreePct = %d, want 10", cfg.MinFreePct)
 	}
 	if cfg.SettleSec != 30 {
 		t.Fatalf("SettleSec = %d, want 30", cfg.SettleSec)

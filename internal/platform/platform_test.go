@@ -611,3 +611,23 @@ func TestReadMemoryMetricsRespectsFakeCPUEnv(t *testing.T) {
 		t.Fatalf("unexpected CPU metrics: %+v", m)
 	}
 }
+
+func TestReadMemoryMetricsLiveReturnsBoundedFreePctAndSource(t *testing.T) {
+	t.Setenv("BERTH_FAKE_FREE", "")
+	t.Setenv("BERTH_FAKE_PRESSURE", "")
+	t.Setenv("BERTH_FAKE_CPU", "")
+
+	m, err := ReadMemoryMetrics()
+	if err != nil {
+		t.Fatalf("ReadMemoryMetrics() error: %v", err)
+	}
+	if m.FreePct < 0 || m.FreePct > 100 {
+		t.Fatalf("FreePct = %d, want 0..100", m.FreePct)
+	}
+	if m.FreeSource == "" || m.Pressure == "" {
+		t.Fatalf("expected non-empty FreeSource and Pressure, got %+v", m)
+	}
+	if m.EffectiveTotalMB() <= 0 {
+		t.Fatalf("expected positive EffectiveTotalMB(), got %d (%+v)", m.EffectiveTotalMB(), m)
+	}
+}

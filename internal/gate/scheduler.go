@@ -3,6 +3,7 @@ package gate
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -804,6 +805,63 @@ func (s *Scheduler) HeldMB() int {
 	return total
 }
 
+// EffectiveBudgetMB returns the active shared memory budget in MB for the given host metrics.
+// When dynamic budgeting is active (the default unless budgetGB / BERTH_BUDGET_GB is pinned)
+// and total host RAM is known, the budget tracks berthLiveMB + max(0, freeMB - floorMB)
+// clamped to [25% RAM, 65% RAM]. Otherwise it returns the static BudgetMB.
+func (s *Scheduler) EffectiveBudgetMB(metrics platform.MemoryMetrics) int {
+	effCfg := s.cfg.WithResolvedDefaults(metrics.EffectiveTotalBytes())
+	return s.effectiveBudgetMB(effCfg, metrics, false)
+}
+
+func (s *Scheduler) effectiveBudgetMB(effCfg config.Config, metrics platform.MemoryMetrics, includeShadow bool) int {
+	if !effCfg.DynamicBudget || effCfg.BudgetExplicit {
+		return effCfg.BudgetMB()
+	}
+	totalMB := metrics.EffectiveTotalMB()
+	if totalMB <= 0 {
+		return effCfg.BudgetMB()
+	}
+
+	freePct := metrics.FreePct
+	if freePct < 0 {
+		freePct = 0
+	} else if freePct > 100 {
+		freePct = 100
+	}
+	freeMB := (totalMB * freePct) / 100
+	floorMB := (totalMB * effCfg.MinFreePct) / 100
+
+	berthLiveMB := 0
+	for _, h := range s.holders {
+		if h.IsNonBlocking() {
+			continue
+		}
+		if h.Shadow && !includeShadow {
+			continue
+		}
+		if h.CurrentMB > 0 {
+			berthLiveMB += h.CurrentMB
+		}
+	}
+
+	headroomMB := freeMB - floorMB
+	if headroomMB < 0 {
+		headroomMB = 0
+	}
+	rawBudgetMB := berthLiveMB + headroomMB
+
+	minBudgetMB := int(math.Round(float64(totalMB) * 0.25))
+	maxBudgetMB := int(math.Round(float64(totalMB) * 0.65))
+	if rawBudgetMB < minBudgetMB {
+		return minBudgetMB
+	}
+	if rawBudgetMB > maxBudgetMB {
+		return maxBudgetMB
+	}
+	return rawBudgetMB
+}
+
 // Holders returns a snapshot slice of all active holders.
 func (s *Scheduler) Holders() []Holder {
 	out := make([]Holder, len(s.holders))
@@ -1022,18 +1080,25 @@ func (s *Scheduler) canAdmitWithShadow(req Request, metrics platform.MemoryMetri
 
 	effCfg := s.cfg.WithResolvedDefaults(metrics.EffectiveTotalBytes())
 
-	// Case A: Lone-run exemption — only require free % >= minFreePct.
-	// Deliberately skips the normal-pressure check because a 16 GB host idles at warn pressure.
+	// Case A: Lone-run exemption — only require non-critical pressure and free % >= minFreePct.
+	// Warn pressure is informational only (a 16 GB macOS host routinely idles at warn).
 	if len(heldDescs) == 0 {
+		var reasons []string
+		if metrics.Pressure == platform.PressureCritical {
+			reasons = append(reasons, "memory pressure critical, need non-critical")
+		}
 		if metrics.FreePct < effCfg.MinFreePct {
-			return false, fmt.Sprintf("memory: %d%% free, need %d%%", metrics.FreePct, effCfg.MinFreePct), poll
+			reasons = append(reasons, fmt.Sprintf("memory: %d%% free, need %d%%", metrics.FreePct, effCfg.MinFreePct))
+		}
+		if len(reasons) > 0 {
+			return false, strings.Join(reasons, "; "), poll
 		}
 		return true, "", 0
 	}
 
-	// Case B: Concurrent admission — all four checks must pass.
+	// Case B: Concurrent admission — all gates must pass.
 	heldList := strings.Join(heldDescs, ", ")
-	budgetMB := effCfg.BudgetMB()
+	budgetMB := s.effectiveBudgetMB(effCfg, metrics, includeShadow)
 
 	// 1. Budget check (with live usage growth factored into heldMB).
 	if heldMB+req.EstimateMB > budgetMB {
@@ -1043,7 +1108,7 @@ func (s *Scheduler) canAdmitWithShadow(req Request, metrics platform.MemoryMetri
 
 	// 2. Settle window after the most recent admission (bypassed only when the host has ample
 	// real headroom above the safety floor after reserving all unmaterialized peak estimates,
-	// and CPU is not already saturated).
+	// pressure is non-critical, and CPU is not already saturated).
 	settle := time.Duration(effCfg.SettleSec) * time.Second
 	if settle > 0 {
 		elapsed := now.Sub(newest)
@@ -1054,11 +1119,11 @@ func (s *Scheduler) canAdmitWithShadow(req Request, metrics platform.MemoryMetri
 		}
 	}
 
-	// 3. Kernel memory pressure == normal, 4. Free % >= minFreePct, and
+	// 3. Non-critical kernel memory pressure (warn is informational only), 4. Free % >= minFreePct, and
 	// 5. Lightweight CPU busy gate (concurrent background jobs only; lone-run and interactive exempt).
 	var reasons []string
-	if metrics.Pressure != platform.PressureNormal {
-		reasons = append(reasons, fmt.Sprintf("memory pressure %s, need normal to start next to %s", metrics.Pressure, heldList))
+	if metrics.Pressure == platform.PressureCritical {
+		reasons = append(reasons, fmt.Sprintf("memory pressure critical, need non-critical to start next to %s", heldList))
 	}
 	if metrics.FreePct < effCfg.MinFreePct {
 		reasons = append(reasons, fmt.Sprintf("memory: %d%% free, need %d%%", metrics.FreePct, effCfg.MinFreePct))
@@ -1074,7 +1139,7 @@ func (s *Scheduler) canAdmitWithShadow(req Request, metrics platform.MemoryMetri
 
 func canBypassSettle(metrics platform.MemoryMetrics, minFreePct, maxCPUPct, unmaterializedMB, reqEstMB int) bool {
 	totalMB := metrics.EffectiveTotalMB()
-	if totalMB <= 0 || metrics.Pressure != platform.PressureNormal {
+	if totalMB <= 0 || metrics.Pressure == platform.PressureCritical {
 		return false
 	}
 	if maxCPUPct > 0 && metrics.CPUSupported && metrics.CPUPct > maxCPUPct {

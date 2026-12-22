@@ -323,4 +323,40 @@ describe('buildPanelViewModel', () => {
     assert.equal(vm.learnedItems.length, 4)
     assert.equal(vm.learnedCount, 683)
   })
+
+  test('clamps budgetPct cleanly when dynamic budget contracts below heldMB and distinguishes warn vs critical', () => {
+    const busy = makeBusyQueueState()
+    const contractedWarn = {
+      ...busy,
+      status: {
+        ...busy.status!,
+        budgetMB: 4096,
+        heldMB: 6144,
+        remainingMB: 0,
+        memory: {
+          ...busy.status!.memory,
+          freePct: 22,
+          pressure: 'warn' as const
+        }
+      }
+    }
+    const vmWarn = buildPanelViewModel(contractedWarn)
+    assert.equal(vmWarn.budgetPct, 100)
+    assert.equal(vmWarn.pressureTone, 'warning')
+    assert.equal(vmWarn.budgetSummary, '6.0 / 4.0 GB (0.0 GB left)')
+
+    const contractedCritical = {
+      ...contractedWarn,
+      status: {
+        ...contractedWarn.status,
+        memory: {
+          ...contractedWarn.status.memory,
+          freePct: 8,
+          pressure: 'critical' as const
+        }
+      }
+    }
+    const vmCrit = buildPanelViewModel(contractedCritical)
+    assert.equal(vmCrit.pressureTone, 'danger')
+  })
 })
