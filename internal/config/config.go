@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -30,8 +31,10 @@ const (
 	DefaultDaemonIdleSec   = 600
 	DefaultWaitSec         = 1800
 	DefaultTTLSec          = 7200
-	DefaultNiceDelta       = 0
-	DefaultMaxCPUPct       = 90
+	DefaultNiceDelta          = 0
+	DefaultMaxCPUPct          = 90
+	DarwinHeadroomElasticity  = 1.35
+	LinuxHeadroomElasticity   = 1.0
 
 	fallbackRAMGB = 16.0
 )
@@ -68,9 +71,10 @@ type Config struct {
 	FakeFree        *int   `json:"-"`
 	FakePressure    string `json:"-"`
 	FakeCPU         *int   `json:"-"`
-	BudgetExplicit  bool   `json:"-"`
-	MinFreeExplicit bool   `json:"-"`
-	DynamicBudget   bool   `json:"-"`
+	BudgetExplicit     bool    `json:"-"`
+	MinFreeExplicit    bool    `json:"-"`
+	DynamicBudget      bool    `json:"-"`
+	HeadroomElasticity float64 `json:"-"`
 }
 
 type fileConfig struct {
@@ -119,7 +123,7 @@ func DefaultMinFreePct(totalRAMBytes uint64) int {
 // DefaultBudgetGB derives the fallback shared memory budget from total host RAM:
 // 50% of host RAM (rounded to 0.1 GB), clamped to [3.0, totalGB*0.65].
 // When no explicit budgetGB / BERTH_BUDGET_GB override is configured, the scheduler
-// dynamically adjusts the live shared budget from host headroom within [25%, 65%] of RAM.
+// dynamically adjusts the live shared budget from host headroom within [12.5%, 65%] of RAM.
 func DefaultBudgetGB(totalRAMBytes uint64) float64 {
 	totalGB := ramBytesToGB(totalRAMBytes)
 	budget := math.Round((totalGB*0.50)*10) / 10
@@ -130,6 +134,21 @@ func DefaultBudgetGB(totalRAMBytes uint64) float64 {
 		budget = maxBudget
 	}
 	return budget
+}
+
+// DefaultHeadroomElasticityForOS returns the platform headroom elasticity factor:
+// 1.35 on Darwin (accounting for XNU WKdm memory compression of cold idle pages)
+// and 1.0 on Linux and other platforms.
+func DefaultHeadroomElasticityForOS(goos string) float64 {
+	if goos == "darwin" {
+		return DarwinHeadroomElasticity
+	}
+	return LinuxHeadroomElasticity
+}
+
+// DefaultHeadroomElasticity returns DefaultHeadroomElasticityForOS(runtime.GOOS).
+func DefaultHeadroomElasticity() float64 {
+	return DefaultHeadroomElasticityForOS(runtime.GOOS)
 }
 
 // WithResolvedDefaults fills unset BudgetGB or MinFreePct from totalRAMBytes while preserving
@@ -202,6 +221,7 @@ func LoadFromHome(home string, totalRAMBytes uint64) (Config, error) {
 		MaxCPUPct:           DefaultMaxCPUPct,
 		HomeDir:             home,
 		DynamicBudget:       true,
+		HeadroomElasticity:  DefaultHeadroomElasticity(),
 	}
 
 	cfgPath := filepath.Join(home, "config.json")

@@ -43,6 +43,7 @@ type Holder struct {
 	Key            string    `json:"key,omitempty"`
 	EstimateMB     int       `json:"estimateMB"`
 	CurrentMB      int       `json:"currentMB,omitempty"`
+	PeakMB         int       `json:"peakMB,omitempty"`
 	EstimateSource string    `json:"estimateSource,omitempty"`
 	Priority       Priority  `json:"priority,omitempty"`
 	Source         string    `json:"source,omitempty"`
@@ -66,9 +67,9 @@ func (h Holder) IsNonBlocking() bool {
 	return h.Mode == ModeAcquire || h.Class == config.ClassStack
 }
 
-// EffectiveMB returns the holder's memory budget contribution in MB.
-// Shadow and non-blocking (stack/acquire) holders contribute 0.
-// Regular holders contribute max(EstimateMB, CurrentMB) so growing jobs cannot oversubscribe.
+// EffectiveMB returns the holder's upper-bound memory budget contribution in MB
+// before settle adjustments. Shadow and non-blocking (stack/acquire) holders contribute 0;
+// regular holders contribute max(EstimateMB, CurrentMB) so growing jobs cannot oversubscribe.
 func (h Holder) EffectiveMB() int {
 	if h.Shadow || h.IsNonBlocking() {
 		return 0
@@ -77,6 +78,47 @@ func (h Holder) EffectiveMB() int {
 		return h.CurrentMB
 	}
 	return h.EstimateMB
+}
+
+// EffectiveMBAt returns the holder's memory budget reservation in MB at now.
+// Shadow and non-blocking (stack/acquire) holders contribute 0.
+// During ramp-up (before settleDur elapses or before any live footprint sample is observed),
+// blocking holders reserve max(EstimateMB, CurrentMB). Once settled with observed PeakMB > 0,
+// phantom unmaterialized estimate above ceil(PeakMB * 1.10) is released while still ratcheting
+// up whenever CurrentMB exceeds EstimateMB.
+func (h Holder) EffectiveMBAt(now time.Time, settleDur time.Duration) int {
+	if h.Shadow || h.IsNonBlocking() {
+		return 0
+	}
+	return h.effectiveBlockingMBAt(now, settleDur)
+}
+
+func (h Holder) effectiveBlockingMBAt(now time.Time, settleDur time.Duration) int {
+	peakMB := h.PeakMB
+	if h.CurrentMB > peakMB {
+		peakMB = h.CurrentMB
+	}
+	if settleDur <= 0 {
+		settleDur = time.Duration(config.DefaultSettleSec) * time.Second
+	}
+	if peakMB > 0 && !h.Since.IsZero() && now.Sub(h.Since) >= settleDur {
+		reservedMB := min(h.EstimateMB, settledPeakBufferMB(peakMB))
+		return max(h.CurrentMB, reservedMB)
+	}
+	return max(h.EstimateMB, h.CurrentMB)
+}
+
+// settledPeakBufferMB returns ceil(peakMB * 1.10) using exact integer arithmetic
+// so multiples of 10 (e.g. 100 -> 110, 500 -> 550, 3000 -> 3300) avoid IEEE-754 float noise.
+func settledPeakBufferMB(peakMB int) int {
+	return (peakMB*11 + 9) / 10
+}
+
+func reservationSettleDuration(settleSec int) time.Duration {
+	if settleSec > 0 {
+		return time.Duration(settleSec) * time.Second
+	}
+	return time.Duration(config.DefaultSettleSec) * time.Second
 }
 
 // Request represents an incoming exec/run or acquire admission request.
@@ -212,6 +254,9 @@ func (s *Scheduler) RestoreExecHolder(h Holder) {
 		s.nextID = h.ID + 1
 	}
 	copied := h
+	if copied.CurrentMB > copied.PeakMB {
+		copied.PeakMB = copied.CurrentMB
+	}
 	s.holders = append(s.holders, &copied)
 }
 
@@ -485,11 +530,14 @@ func (s *Scheduler) ReleaseShadowLease(label string, now time.Time) bool {
 	return released
 }
 
-// UpdateUsage updates the live observed physical footprint of an active holder.
+// UpdateUsage updates the live observed physical footprint and peak of an active holder.
 func (s *Scheduler) UpdateUsage(holderID uint64, currentMB int) {
 	for _, h := range s.holders {
 		if h.ID == holderID {
 			h.CurrentMB = currentMB
+			if currentMB > h.PeakMB {
+				h.PeakMB = currentMB
+			}
 			return
 		}
 	}
@@ -511,6 +559,7 @@ func (s *Scheduler) ReleaseHolder(holderID uint64) bool {
 func (s *Scheduler) ReleaseLeaseByLabel(label string, now time.Time) (released bool, remainingSummary string) {
 	s.PruneExpired(now)
 	var others []string
+	settleDur := reservationSettleDuration(s.cfg.SettleSec)
 	kept := s.holders[:0]
 	for _, h := range s.holders {
 		if h.Mode == ModeAcquire && !h.Shadow && h.Label == label {
@@ -519,7 +568,7 @@ func (s *Scheduler) ReleaseLeaseByLabel(label string, now time.Time) (released b
 		}
 		kept = append(kept, h)
 		if !h.Shadow {
-			others = append(others, describeHolder(*h, now))
+			others = append(others, describeHolderWithSettle(*h, now, settleDur))
 		}
 	}
 	s.holders = kept
@@ -796,19 +845,25 @@ func (s *Scheduler) ForceAdmitWaiter(token uint64, now time.Time) (Decision, boo
 	}, true
 }
 
-// HeldMB returns the total effective MB held by blocking, non-shadow holders.
+// HeldMB returns the total effective MB held by blocking, non-shadow holders right now.
 func (s *Scheduler) HeldMB() int {
+	return s.HeldMBAt(time.Now().UTC())
+}
+
+// HeldMBAt returns the total effective MB held by blocking, non-shadow holders at now.
+func (s *Scheduler) HeldMBAt(now time.Time) int {
+	settleDur := reservationSettleDuration(s.cfg.SettleSec)
 	total := 0
 	for _, h := range s.holders {
-		total += h.EffectiveMB()
+		total += h.EffectiveMBAt(now, settleDur)
 	}
 	return total
 }
 
 // EffectiveBudgetMB returns the active shared memory budget in MB for the given host metrics.
 // When dynamic budgeting is active (the default unless budgetGB / BERTH_BUDGET_GB is pinned)
-// and total host RAM is known, the budget tracks berthLiveMB + max(0, freeMB - floorMB)
-// clamped to [25% RAM, 65% RAM]. Otherwise it returns the static BudgetMB.
+// and total host RAM is known, the budget tracks berthLiveMB + round(max(0, freeMB - floorMB) * elasticity)
+// clamped to [12.5% RAM, 65% RAM]. Otherwise it returns the static BudgetMB.
 func (s *Scheduler) EffectiveBudgetMB(metrics platform.MemoryMetrics) int {
 	effCfg := s.cfg.WithResolvedDefaults(metrics.EffectiveTotalBytes())
 	return s.effectiveBudgetMB(effCfg, metrics, false)
@@ -849,9 +904,13 @@ func (s *Scheduler) effectiveBudgetMB(effCfg config.Config, metrics platform.Mem
 	if headroomMB < 0 {
 		headroomMB = 0
 	}
-	rawBudgetMB := berthLiveMB + headroomMB
+	elasticity := effCfg.HeadroomElasticity
+	if elasticity <= 0 {
+		elasticity = 1.0
+	}
+	rawBudgetMB := berthLiveMB + int(math.Round(float64(headroomMB)*elasticity))
 
-	minBudgetMB := int(math.Round(float64(totalMB) * 0.25))
+	minBudgetMB := int(math.Round(float64(totalMB) * 0.125))
 	maxBudgetMB := int(math.Round(float64(totalMB) * 0.65))
 	if rawBudgetMB < minBudgetMB {
 		return minBudgetMB
@@ -1052,6 +1111,9 @@ func (s *Scheduler) canAdmitWithShadow(req Request, metrics platform.MemoryMetri
 		poll = 60 * time.Second
 	}
 
+	effCfg := s.cfg.WithResolvedDefaults(metrics.EffectiveTotalBytes())
+	resSettle := reservationSettleDuration(effCfg.SettleSec)
+
 	var heldMB int
 	var unmaterializedMB int
 	var newest time.Time
@@ -1064,21 +1126,16 @@ func (s *Scheduler) canAdmitWithShadow(req Request, metrics platform.MemoryMetri
 		if h.Shadow && !includeShadow {
 			continue
 		}
-		if h.EstimateMB > h.CurrentMB {
-			unmaterializedMB += h.EstimateMB - h.CurrentMB
+		weight := h.effectiveBlockingMBAt(now, resSettle)
+		if weight > h.CurrentMB {
+			unmaterializedMB += weight - h.CurrentMB
 		}
 		if h.Since.After(newest) {
 			newest = h.Since
 		}
-		weight := h.EffectiveMB()
-		if h.Shadow && includeShadow {
-			weight = h.EstimateMB
-		}
 		heldMB += weight
-		heldDescs = append(heldDescs, describeHolder(*h, now))
+		heldDescs = append(heldDescs, describeHolderWithSettle(*h, now, resSettle))
 	}
-
-	effCfg := s.cfg.WithResolvedDefaults(metrics.EffectiveTotalBytes())
 
 	// Case A: Lone-run exemption — only require non-critical pressure and free % >= minFreePct.
 	// Warn pressure is informational only (a 16 GB macOS host routinely idles at warn).
@@ -1171,7 +1228,7 @@ func (s *Scheduler) estimateWaitETA(now time.Time, retry time.Duration) int {
 	return 0
 }
 
-func describeHolder(h Holder, now time.Time) string {
+func describeHolderWithSettle(h Holder, now time.Time, settleDur time.Duration) string {
 	age := FormatDurationShort(now.Sub(h.Since))
 	if h.Mode == ModeAcquire {
 		rem := FormatDurationShort(h.ExpiresAt.Sub(now))
@@ -1180,10 +1237,7 @@ func describeHolder(h Holder, now time.Time) string {
 	if h.IsNonBlocking() {
 		return fmt.Sprintf("\"%s\" (non-blocking, exec pid %d, running %s)", h.Label, h.PID, age)
 	}
-	weightMB := h.EffectiveMB()
-	if h.Shadow {
-		weightMB = h.EstimateMB
-	}
+	weightMB := h.effectiveBlockingMBAt(now, settleDur)
 	weight := config.FormatGB(weightMB)
 	return fmt.Sprintf("\"%s\" (%s GB, exec pid %d, running %s)", h.Label, weight, h.PID, age)
 }

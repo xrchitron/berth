@@ -58,7 +58,17 @@ func TestRAMScaledDefaultsAcrossHostCapacities(t *testing.T) {
 			if !cfg.DynamicBudget || cfg.BudgetExplicit {
 				t.Fatalf("Load(%d) DynamicBudget=%v BudgetExplicit=%v, want (true, false)", tc.ramBytes, cfg.DynamicBudget, cfg.BudgetExplicit)
 			}
+			if cfg.HeadroomElasticity != config.DefaultHeadroomElasticity() {
+				t.Fatalf("Load(%d) HeadroomElasticity=%v, want %v", tc.ramBytes, cfg.HeadroomElasticity, config.DefaultHeadroomElasticity())
+			}
 		})
+	}
+
+	if got := config.DefaultHeadroomElasticityForOS("darwin"); got != 1.35 {
+		t.Fatalf("DefaultHeadroomElasticityForOS(darwin) = %v, want 1.35", got)
+	}
+	if got := config.DefaultHeadroomElasticityForOS("linux"); got != 1.0 {
+		t.Fatalf("DefaultHeadroomElasticityForOS(linux) = %v, want 1.0", got)
 	}
 }
 

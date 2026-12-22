@@ -436,7 +436,7 @@ export function buildPanelViewModel(
   const st = state.status
   const budgetMB = st?.budgetMB ?? 0
   const heldMB = st?.heldMB ?? 0
-  const budgetPct = budgetMB > 0 ? Math.min(100, Math.round((heldMB / budgetMB) * 100)) : 0
+  const budgetPct = budgetMB > 0 ? Math.min(100, Math.max(0, Math.round((heldMB / budgetMB) * 100))) : 0
   const freePct = st ? Math.max(0, Math.min(100, Math.round(st.memory.freePct))) : 0
   const ramUsedPct = st ? 100 - freePct : 0
   const cpu = extractCpuMetrics(st)

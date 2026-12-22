@@ -631,3 +631,20 @@ func TestReadMemoryMetricsLiveReturnsBoundedFreePctAndSource(t *testing.T) {
 		t.Fatalf("expected positive EffectiveTotalMB(), got %d (%+v)", m.EffectiveTotalMB(), m)
 	}
 }
+
+func TestDarwinMemoryStatusFreePctAllowsZeroAndRejectsOutOfRange(t *testing.T) {
+	for _, valid := range []uint32{0, 1, 32, 100} {
+		got, err := darwinMemoryStatusFreePct(valid, nil)
+		if err != nil || got != int(valid) {
+			t.Fatalf("darwinMemoryStatusFreePct(%d, nil) = (%d, %v), want (%d, nil)", valid, got, err, valid)
+		}
+	}
+	for _, invalid := range []uint32{101, 255, ^uint32(0)} {
+		if got, err := darwinMemoryStatusFreePct(invalid, nil); err == nil {
+			t.Fatalf("darwinMemoryStatusFreePct(%d, nil) = (%d, nil), expected error", invalid, got)
+		}
+	}
+	if got, err := darwinMemoryStatusFreePct(0, errors.New("sysctl unavailable")); err == nil {
+		t.Fatalf("expected sysctl error to propagate, got (%d, nil)", got)
+	}
+}

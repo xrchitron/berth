@@ -91,13 +91,7 @@ func ReadSwapSummary() string {
 
 func readDarwinMemoryStatusFreePct() (int, error) {
 	level, err := unix.SysctlUint32("kern.memorystatus_level")
-	if err != nil {
-		return 0, err
-	}
-	if level == 0 || level > 100 {
-		return 0, fmt.Errorf("unexpected kern.memorystatus_level=%d", level)
-	}
-	return int(level), nil
+	return darwinMemoryStatusFreePct(level, err)
 }
 
 func readDarwinMemoryPressureFreePct() (int, error) {

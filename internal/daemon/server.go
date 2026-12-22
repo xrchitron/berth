@@ -219,7 +219,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 
 	now := time.Now().UTC()
 	initialMetrics, _ := readMetrics()
-	opts.Config = opts.Config.WithResolvedDefaults(initialMetrics.TotalBytes)
+	opts.Config = opts.Config.WithResolvedDefaults(initialMetrics.EffectiveTotalBytes())
 
 	sched := gate.NewScheduler(opts.Config)
 	if liveLeases, err := st.LoadLiveLeases(now); err == nil && len(liveLeases) > 0 {
@@ -386,12 +386,20 @@ func (s *Server) hotReloadConfigLocked() {
 	cfgPath := filepath.Join(s.homeDir, "config.json")
 	fi, err := os.Stat(cfgPath)
 	if err != nil {
+		if os.IsNotExist(err) && !s.cfgModTime.IsZero() {
+			s.cfgModTime = time.Time{}
+			loaded, loadErr := config.LoadFromHome(s.homeDir, s.cachedMetrics.EffectiveTotalBytes())
+			if loadErr == nil {
+				s.cfg = loaded
+				s.scheduler.UpdateConfig(loaded)
+			}
+		}
 		return
 	}
 	if !fi.ModTime().After(s.cfgModTime) {
 		return
 	}
-	loaded, err := config.LoadFromHome(s.homeDir, s.cachedMetrics.TotalBytes)
+	loaded, err := config.LoadFromHome(s.homeDir, s.cachedMetrics.EffectiveTotalBytes())
 	if err != nil {
 		return
 	}
@@ -900,7 +908,7 @@ func (s *Server) handleStatus(writer *connWriter) {
 		s.evaluateQueueLocked(now)
 	}
 	holders := s.scheduler.Holders()
-	heldMB := s.scheduler.HeldMB()
+	heldMB := s.scheduler.HeldMBAt(now)
 	budgetMB := s.scheduler.EffectiveBudgetMB(s.cachedMetrics)
 	remMB := budgetMB - heldMB
 	if remMB < 0 {

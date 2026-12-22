@@ -2,6 +2,7 @@ package platform
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -104,6 +105,18 @@ func pressureFromDarwinCode(level uint32) PressureLevel {
 	default:
 		return PressureCritical
 	}
+}
+
+// darwinMemoryStatusFreePct validates a kern.memorystatus_level sysctl reading (0..100).
+// Level 0 is a valid reading under severe OOM pressure and must not trigger subprocess fallback.
+func darwinMemoryStatusFreePct(level uint32, err error) (int, error) {
+	if err != nil {
+		return 0, err
+	}
+	if level > 100 {
+		return 0, fmt.Errorf("unexpected kern.memorystatus_level=%d", level)
+	}
+	return int(level), nil
 }
 
 func readFakeFreePct() (int, bool) {

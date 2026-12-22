@@ -777,7 +777,7 @@ func TestDaemonStatusTracksDynamicBudgetLiveHeadroomAndPinnedOverride(t *testing
 			t.Fatalf("expected test-2 granted under warn pressure + dynamic budget, got (%+v, %v)", g2, err)
 		}
 
-		// External RAM drop to 15% free contracts budget to 25% floor (4096 MB) while HeldMB=6144 -> RemainingMB must clamp to 0.
+		// External RAM drop to 15% free contracts budget to 2048 + 819 = 2867 MB (above 12.5% floor 2048 MB) while HeldMB=6144 -> RemainingMB must clamp to 0.
 		mu.Lock()
 		cur.FreePct = 15
 		mu.Unlock()
@@ -785,8 +785,8 @@ func TestDaemonStatusTracksDynamicBudgetLiveHeadroomAndPinnedOverride(t *testing
 		if err != nil {
 			t.Fatalf("Status contracted: %v", err)
 		}
-		if st2.BudgetMB != 4096 || st2.HeldMB != 6144 || st2.RemainingMB != 0 {
-			t.Fatalf("contracted status = (budget=%d, held=%d, rem=%d), want (4096, 6144, 0)", st2.BudgetMB, st2.HeldMB, st2.RemainingMB)
+		if st2.BudgetMB != 2867 || st2.HeldMB != 6144 || st2.RemainingMB != 0 {
+			t.Fatalf("contracted status = (budget=%d, held=%d, rem=%d), want (2867, 6144, 0)", st2.BudgetMB, st2.HeldMB, st2.RemainingMB)
 		}
 	})
 
@@ -821,6 +821,86 @@ func TestDaemonStatusTracksDynamicBudgetLiveHeadroomAndPinnedOverride(t *testing
 		}
 		if st.BudgetMB != 5632 {
 			t.Fatalf("pinned BudgetMB = %d, want 5632 (5.5 GB)", st.BudgetMB)
+		}
+	})
+
+	t.Run("hot-reload restores dynamic budget when config.json is created then deleted", func(t *testing.T) {
+		t.Setenv("BERTH_BUDGET_GB", "")
+		t.Setenv("BERTH_MIN_FREE", "")
+
+		home := t.TempDir()
+		cfgPath := filepath.Join(home, "config.json")
+		cfg, err := config.LoadFromHome(home, 16*gib)
+		if err != nil {
+			t.Fatalf("LoadFromHome: %v", err)
+		}
+
+		// Use TotalMB without TotalBytes to also exercise EffectiveTotalBytes() propagation.
+		_, cancel, done := startTestServer(t, home, cfg, 30*time.Second, func() (platform.MemoryMetrics, error) {
+			return platform.MemoryMetrics{
+				FreePct:  90,
+				Pressure: platform.PressureNormal,
+				TotalMB:  16384,
+			}, nil
+		})
+		defer func() {
+			cancel()
+			<-done
+		}()
+
+		ctrl, err := daemon.Dial(home)
+		if err != nil {
+			t.Fatalf("Dial ctrl: %v", err)
+		}
+		defer ctrl.Close()
+
+		// Initially dynamic at 90% free -> clamps to 65% max (10650 MB on both Darwin and Linux).
+		st0, err := ctrl.Status()
+		if err != nil || st0.BudgetMB != 10650 {
+			t.Fatalf("initial dynamic BudgetMB = (%+v, %v), want 10650", st0, err)
+		}
+
+		// 1. Create config.json pinning static budgetGB = 5.0 (5120 MB).
+		if err := os.WriteFile(cfgPath, []byte(`{"budgetGB": 5.0}`), 0o600); err != nil {
+			t.Fatalf("write config.json: %v", err)
+		}
+		future := time.Now().Add(2 * time.Second)
+		_ = os.Chtimes(cfgPath, future, future)
+
+		deadline := time.Now().Add(2 * time.Second)
+		var stPinned *daemon.StatusResponse
+		for time.Now().Before(deadline) {
+			stPinned, err = ctrl.Status()
+			if err != nil {
+				t.Fatalf("Status pinned: %v", err)
+			}
+			if stPinned.BudgetMB == 5120 {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if stPinned.BudgetMB != 5120 {
+			t.Fatalf("after creating config.json, BudgetMB = %d, want 5120", stPinned.BudgetMB)
+		}
+
+		// 2. Delete config.json -> daemon must reset cfgModTime and restore dynamic budget (10650 MB).
+		if err := os.Remove(cfgPath); err != nil {
+			t.Fatalf("remove config.json: %v", err)
+		}
+		deadline = time.Now().Add(2 * time.Second)
+		var stRestored *daemon.StatusResponse
+		for time.Now().Before(deadline) {
+			stRestored, err = ctrl.Status()
+			if err != nil {
+				t.Fatalf("Status restored: %v", err)
+			}
+			if stRestored.BudgetMB == 10650 {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if stRestored.BudgetMB != 10650 {
+			t.Fatalf("after deleting config.json, BudgetMB = %d, want dynamic 10650", stRestored.BudgetMB)
 		}
 	})
 }

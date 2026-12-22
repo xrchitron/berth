@@ -34,13 +34,14 @@ func cmdObserve(args []string) int {
 		}
 		ramBytes := platform.TotalRAMBytes()
 		cfg = config.Config{
-			BudgetGB:        config.DefaultBudgetGB(ramBytes),
-			MinFreePct:      config.DefaultMinFreePct(ramBytes),
-			SettleSec:       config.DefaultSettleSec,
-			Policy:          config.PolicyLearned,
-			MinSamples:      config.DefaultMinSamples,
-			P90SafetyMargin: config.DefaultP90SafetyMargin,
-			DynamicBudget:   true,
+			BudgetGB:           config.DefaultBudgetGB(ramBytes),
+			MinFreePct:         config.DefaultMinFreePct(ramBytes),
+			SettleSec:          config.DefaultSettleSec,
+			Policy:             config.PolicyLearned,
+			MinSamples:         config.DefaultMinSamples,
+			P90SafetyMargin:    config.DefaultP90SafetyMargin,
+			DynamicBudget:      true,
+			HeadroomElasticity: config.DefaultHeadroomElasticity(),
 		}
 	}
 
