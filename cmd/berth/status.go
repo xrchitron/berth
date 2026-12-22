@@ -313,7 +313,7 @@ func printHumanStatus(st *daemon.StatusResponse, composeNotInstalled bool) {
 		}
 	}
 
-	fmt.Printf("memory:  %d%% free, pressure %s (a start needs %d%% free, and normal pressure next to another run)\n",
+	fmt.Printf("memory:  %d%% free, pressure %s (a start needs %d%% free and non-critical pressure)\n",
 		st.Memory.FreePct, st.Memory.Pressure, st.MinFreePct)
 	if cpuPct, cpus, ok := statusCPU(st); ok {
 		gateNote := "CPU gate off"

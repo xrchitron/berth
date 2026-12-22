@@ -611,3 +611,40 @@ func TestReadMemoryMetricsRespectsFakeCPUEnv(t *testing.T) {
 		t.Fatalf("unexpected CPU metrics: %+v", m)
 	}
 }
+
+func TestReadMemoryMetricsLiveReturnsBoundedFreePctAndSource(t *testing.T) {
+	t.Setenv("BERTH_FAKE_FREE", "")
+	t.Setenv("BERTH_FAKE_PRESSURE", "")
+	t.Setenv("BERTH_FAKE_CPU", "")
+
+	m, err := ReadMemoryMetrics()
+	if err != nil {
+		t.Fatalf("ReadMemoryMetrics() error: %v", err)
+	}
+	if m.FreePct < 0 || m.FreePct > 100 {
+		t.Fatalf("FreePct = %d, want 0..100", m.FreePct)
+	}
+	if m.FreeSource == "" || m.Pressure == "" {
+		t.Fatalf("expected non-empty FreeSource and Pressure, got %+v", m)
+	}
+	if m.EffectiveTotalMB() <= 0 {
+		t.Fatalf("expected positive EffectiveTotalMB(), got %d (%+v)", m.EffectiveTotalMB(), m)
+	}
+}
+
+func TestDarwinMemoryStatusFreePctAllowsZeroAndRejectsOutOfRange(t *testing.T) {
+	for _, valid := range []uint32{0, 1, 32, 100} {
+		got, err := darwinMemoryStatusFreePct(valid, nil)
+		if err != nil || got != int(valid) {
+			t.Fatalf("darwinMemoryStatusFreePct(%d, nil) = (%d, %v), want (%d, nil)", valid, got, err, valid)
+		}
+	}
+	for _, invalid := range []uint32{101, 255, ^uint32(0)} {
+		if got, err := darwinMemoryStatusFreePct(invalid, nil); err == nil {
+			t.Fatalf("darwinMemoryStatusFreePct(%d, nil) = (%d, nil), expected error", invalid, got)
+		}
+	}
+	if got, err := darwinMemoryStatusFreePct(0, errors.New("sysctl unavailable")); err == nil {
+		t.Fatalf("expected sysctl error to propagate, got (%d, nil)", got)
+	}
+}

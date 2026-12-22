@@ -25,8 +25,9 @@ func TotalRAMBytes() uint64 {
 	return v
 }
 
-// ReadMemoryMetrics reads Darwin kernel pressure via sysctl and free % via memory_pressure
-// (matching Apple's memorystatus compressor model, with vm_stat fallback).
+// ReadMemoryMetrics reads Darwin kernel pressure via sysctl and free % via
+// kern.memorystatus_level sysctl (matching Apple's memory_pressure compressor model
+// without spawning a subprocess, with memory_pressure and vm_stat fallbacks).
 func ReadMemoryMetrics() (MemoryMetrics, error) {
 	totalBytes := TotalRAMBytes()
 	m := MemoryMetrics{
@@ -49,6 +50,13 @@ func ReadMemoryMetrics() (MemoryMetrics, error) {
 	if pct, ok := readFakeFreePct(); ok {
 		m.FreePct = pct
 		m.FreeSource = "fake"
+		populateDarwinCPU(&m)
+		return m, nil
+	}
+
+	if pct, err := readDarwinMemoryStatusFreePct(); err == nil {
+		m.FreePct = pct
+		m.FreeSource = "memorystatus_level"
 		populateDarwinCPU(&m)
 		return m, nil
 	}
@@ -79,6 +87,11 @@ func ReadSwapSummary() string {
 		return "unavailable"
 	}
 	return strings.TrimSpace(string(out))
+}
+
+func readDarwinMemoryStatusFreePct() (int, error) {
+	level, err := unix.SysctlUint32("kern.memorystatus_level")
+	return darwinMemoryStatusFreePct(level, err)
 }
 
 func readDarwinMemoryPressureFreePct() (int, error) {

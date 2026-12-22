@@ -178,7 +178,7 @@ func execFallback(cfg config.Config, opts ExecOptions, label, key, normCmd, sess
 			fmt.Fprintf(opts.Stderr, "berth: read memory metrics: %v\n", err)
 			return ExitError
 		}
-		effCfg := cfg.WithResolvedDefaults(metrics.TotalBytes)
+		effCfg := cfg.WithResolvedDefaults(metrics.EffectiveTotalBytes())
 		now := time.Now().UTC()
 
 		var dec gate.Decision
@@ -323,7 +323,7 @@ func acquireFallback(cfg config.Config, opts AcquireOptions, sessionID string, o
 			fmt.Fprintf(opts.Stderr, "berth: read memory metrics: %v\n", err)
 			return ExitError
 		}
-		effCfg := cfg.WithResolvedDefaults(metrics.TotalBytes)
+		effCfg := cfg.WithResolvedDefaults(metrics.EffectiveTotalBytes())
 		now := time.Now().UTC()
 
 		var dec gate.Decision
@@ -421,7 +421,7 @@ func StatusFallback(cfg config.Config) (*daemon.StatusResponse, error) {
 		return nil, err
 	}
 	metrics, _ := platform.ReadMemoryMetrics()
-	cfg = cfg.WithResolvedDefaults(metrics.TotalBytes)
+	cfg = cfg.WithResolvedDefaults(metrics.EffectiveTotalBytes())
 	now := time.Now().UTC()
 	var resp *daemon.StatusResponse
 	err = withFallbackLock(cfg.HomeDir, func() error {
@@ -433,8 +433,8 @@ func StatusFallback(cfg config.Config) (*daemon.StatusResponse, error) {
 		if expired || prunedLeases {
 			_ = st.SaveLeases(sched.ExportLeases(now))
 		}
-		heldMB := sched.HeldMB()
-		budgetMB := cfg.BudgetMB()
+		heldMB := sched.HeldMBAt(now)
+		budgetMB := sched.EffectiveBudgetMB(metrics)
 		rem := budgetMB - heldMB
 		if rem < 0 {
 			rem = 0

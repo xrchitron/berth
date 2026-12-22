@@ -452,4 +452,23 @@ describe('buildPanelViewModel', () => {
     assert.equal(vm.waiting[1].id, 11)
     assert.equal(vm.waiting[1].canBump, true)
   })
+
+  it('clamps budgetPct within [0, 100] when heldMB exceeds contracted budget or is negative', () => {
+    const overHeld: BerthViewState = {
+      binary: readyBinary(),
+      status: sampleStatus({ budgetMB: 2048, heldMB: 4096, remainingMB: 0 }),
+      stats: null,
+      doctor: null,
+      statusBar: { text: 'Berth', severity: 'normal', tooltip: '' },
+      lastUpdatedAt: Date.parse('2026-01-01T00:01:00Z'),
+      error: null
+    }
+    assert.equal(buildPanelViewModel(overHeld).budgetPct, 100)
+
+    const negHeld: BerthViewState = {
+      ...overHeld,
+      status: sampleStatus({ budgetMB: 4096, heldMB: -512, remainingMB: 4096 })
+    }
+    assert.equal(buildPanelViewModel(negHeld).budgetPct, 0)
+  })
 })

@@ -139,35 +139,65 @@ func TestS4ConcurrentWaitsForSettleWindow(t *testing.T) {
 	}
 }
 
-// Scenario S5 (AC-1): Given a blocking job past settle, concurrent job waits while pressure is warn,
-// then admits once pressure returns to normal.
-func TestS5ConcurrentBlockedByWarnPressureUntilNormal(t *testing.T) {
+// Scenario S5 (AC-1): Given a blocking job past settle, warn pressure is informational only
+// (concurrent admission succeeds when budget and free% allow), while critical pressure blocks
+// both lone-run and concurrent admission until pressure is non-critical.
+func TestS5WarnPressureAllowedAndCriticalPressureBlocksUntilNonCritical(t *testing.T) {
 	s := testScheduler()
 	t0 := time.Unix(1000, 0)
 
-	s.TryAdmitOrEnqueue(gate.Request{
+	// Lone-run blocks under critical pressure even if free% >= minFreePct.
+	critLone := s.TryAdmitOrEnqueue(gate.Request{
 		Token:      1,
+		Mode:       gate.ModeExec,
+		Label:      "lone critical",
+		EstimateMB: 1536,
+		Priority:   gate.PriorityBackground,
+	}, platform.MemoryMetrics{FreePct: 45, Pressure: platform.PressureCritical}, t0)
+	if critLone.Granted || !strings.Contains(critLone.Reason, "pressure critical") {
+		t.Fatalf("expected lone run to block under critical pressure, got granted=%v reason=%q", critLone.Granted, critLone.Reason)
+	}
+	s.RemoveWaiter(1)
+
+	// Admit first job under normal pressure.
+	h1 := s.TryAdmitOrEnqueue(gate.Request{
+		Token:      2,
 		Mode:       gate.ModeExec,
 		Label:      "first suite",
 		EstimateMB: 1536,
 		Priority:   gate.PriorityBackground,
 	}, platform.MemoryMetrics{FreePct: 45, Pressure: platform.PressureNormal}, t0)
+	if !h1.Granted {
+		t.Fatalf("first suite failed: %s", h1.Reason)
+	}
 
-	dec := s.TryAdmitOrEnqueue(gate.Request{
-		Token:      2,
+	// Concurrent job under warn pressure is admitted when budget, settle, and free% allow.
+	h2 := s.TryAdmitOrEnqueue(gate.Request{
+		Token:      3,
 		Mode:       gate.ModeExec,
-		Label:      "small test",
+		Label:      "small test under warn",
 		EstimateMB: 512,
 		Priority:   gate.PriorityBackground,
 	}, platform.MemoryMetrics{FreePct: 45, Pressure: platform.PressureWarn}, t0.Add(40*time.Second))
-
-	if dec.Granted || !strings.Contains(dec.Reason, "pressure warn") {
-		t.Fatalf("expected pressure warn wait, got granted=%v reason=%q", dec.Granted, dec.Reason)
+	if !h2.Granted {
+		t.Fatalf("expected concurrent admission under warn pressure, got wait: %q", h2.Reason)
 	}
 
-	granted := s.EvaluateQueue(platform.MemoryMetrics{FreePct: 45, Pressure: platform.PressureNormal}, t0.Add(45*time.Second))
-	if len(granted) != 1 || granted[0].Holder.Label != "small test" {
-		t.Fatalf("expected grant when pressure returns normal, got %+v", granted)
+	// Concurrent job under critical pressure waits, then admits when pressure drops to warn.
+	dec := s.TryAdmitOrEnqueue(gate.Request{
+		Token:      4,
+		Mode:       gate.ModeExec,
+		Label:      "small test under critical",
+		EstimateMB: 512,
+		Priority:   gate.PriorityBackground,
+	}, platform.MemoryMetrics{FreePct: 45, Pressure: platform.PressureCritical}, t0.Add(80*time.Second))
+	if dec.Granted || !strings.Contains(dec.Reason, "pressure critical") {
+		t.Fatalf("expected pressure critical wait, got granted=%v reason=%q", dec.Granted, dec.Reason)
+	}
+
+	granted := s.EvaluateQueue(platform.MemoryMetrics{FreePct: 45, Pressure: platform.PressureWarn}, t0.Add(85*time.Second))
+	if len(granted) != 1 || granted[0].Holder.Label != "small test under critical" {
+		t.Fatalf("expected grant when pressure recovers from critical to warn, got %+v", granted)
 	}
 }
 
@@ -627,12 +657,24 @@ func TestHeadroomAwareSettleBypassAcross16GBAnd64GBHosts(t *testing.T) {
 			wantAdmitted:  true,
 		},
 		{
-			name:          "64 GB Mac under warn pressure never bypasses settle",
+			name:          "64 GB Mac under warn pressure still bypasses settle when headroom allows",
 			totalMB:       65536,
 			budgetGB:      24.5,
 			minFreePct:    14,
 			freePct:       65,
 			pressure:      platform.PressureWarn,
+			holderEstMB:   2048,
+			holderCurMB:   0,
+			incomingEstMB: 2048,
+			wantAdmitted:  true,
+		},
+		{
+			name:          "64 GB Mac under critical pressure never bypasses settle",
+			totalMB:       65536,
+			budgetGB:      24.5,
+			minFreePct:    14,
+			freePct:       65,
+			pressure:      platform.PressureCritical,
 			holderEstMB:   2048,
 			holderCurMB:   0,
 			incomingEstMB: 2048,
@@ -670,13 +712,15 @@ func TestHeadroomAwareSettleBypassAcross16GBAnd64GBHosts(t *testing.T) {
 				TotalMB:    tc.totalMB,
 			}
 
+			startMetrics := metrics
+			startMetrics.Pressure = platform.PressureNormal
 			first := s.TryAdmitOrEnqueue(gate.Request{
 				Token:      1,
 				Mode:       gate.ModeExec,
 				Label:      "first job",
 				EstimateMB: tc.holderEstMB,
 				Priority:   gate.PriorityBackground,
-			}, metrics, t0)
+			}, startMetrics, t0)
 			if !first.Granted {
 				t.Fatalf("first job unexpectedly waited: %s", first.Reason)
 			}
@@ -1138,4 +1182,453 @@ func TestSameLabelRenewalUpdatesOwnerAndDetachedState(t *testing.T) {
 	if sh4.Detached || sh4.PID != 0 || sh4.PIDStart != "" {
 		t.Fatalf("shadow renewal clearing --detached = %+v", sh4)
 	}
+}
+
+func TestDynamicSharedBudgetLiveHeadroomClampsAndInvariance(t *testing.T) {
+	const mib = uint64(1024 * 1024)
+
+	t.Run("idle dynamic budget formula, platform elasticity, and [12.5%, 65%] clamps across 8 GB, 16 GB, and 32 GB hosts", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			totalMB    int
+			minFreePct int
+			elasticity float64
+			freePct    int
+			wantMB     int
+		}{
+			{name: "16 GB Linux at 40% free (10% floor, 1.0x)", totalMB: 16384, minFreePct: 10, elasticity: config.LinuxHeadroomElasticity, freePct: 40, wantMB: 4915},
+			{name: "16 GB Linux at 55% free (10% floor, 1.0x)", totalMB: 16384, minFreePct: 10, elasticity: config.LinuxHeadroomElasticity, freePct: 55, wantMB: 7373},
+			{name: "16 GB Linux at 90% free clamps to 65% max", totalMB: 16384, minFreePct: 10, elasticity: config.LinuxHeadroomElasticity, freePct: 90, wantMB: 10650},
+			{name: "16 GB Linux at 15% free clamps to 12.5% min", totalMB: 16384, minFreePct: 10, elasticity: config.LinuxHeadroomElasticity, freePct: 15, wantMB: 2048},
+			{name: "16 GB Darwin at 32% free (10% floor, 1.35x -> ~4.8 GB)", totalMB: 16384, minFreePct: 10, elasticity: config.DarwinHeadroomElasticity, freePct: 32, wantMB: 4865},
+			{name: "16 GB Darwin at 35% free (10% floor, 1.35x -> ~5.4 GB)", totalMB: 16384, minFreePct: 10, elasticity: config.DarwinHeadroomElasticity, freePct: 35, wantMB: 5530},
+			{name: "16 GB Darwin at 40% free (10% floor, 1.35x -> ~6.5 GB)", totalMB: 16384, minFreePct: 10, elasticity: config.DarwinHeadroomElasticity, freePct: 40, wantMB: 6635},
+			{name: "16 GB Darwin at 90% free clamps to 65% max", totalMB: 16384, minFreePct: 10, elasticity: config.DarwinHeadroomElasticity, freePct: 90, wantMB: 10650},
+			{name: "8 GB Linux at 50% free (13% floor)", totalMB: 8192, minFreePct: 13, elasticity: config.LinuxHeadroomElasticity, freePct: 50, wantMB: 3032},
+			{name: "8 GB Linux at 14% free clamps to 12.5% min (1024 MB)", totalMB: 8192, minFreePct: 13, elasticity: config.LinuxHeadroomElasticity, freePct: 14, wantMB: 1024},
+			{name: "32 GB Linux at 50% free (10% floor)", totalMB: 32768, minFreePct: 10, elasticity: config.LinuxHeadroomElasticity, freePct: 50, wantMB: 13108},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				s := gate.NewScheduler(config.Config{
+					BudgetGB:           config.DefaultBudgetGB(uint64(tc.totalMB) * mib),
+					MinFreePct:         tc.minFreePct,
+					DynamicBudget:      true,
+					HeadroomElasticity: tc.elasticity,
+					SettleSec:          30,
+					PollSec:            60,
+				})
+				m := platform.MemoryMetrics{
+					FreePct:    tc.freePct,
+					Pressure:   platform.PressureNormal,
+					TotalBytes: uint64(tc.totalMB) * mib,
+					TotalMB:    tc.totalMB,
+				}
+				if got := s.EffectiveBudgetMB(m); got != tc.wantMB {
+					t.Fatalf("EffectiveBudgetMB() = %d, want %d", got, tc.wantMB)
+				}
+			})
+		}
+	})
+
+	t.Run("low-RAM 12.5% floor blocks 2x integration at 12% free on 16 GB Darwin", func(t *testing.T) {
+		s := gate.NewScheduler(config.Config{
+			BudgetGB:           8.0,
+			MinFreePct:         10,
+			DynamicBudget:      true,
+			HeadroomElasticity: config.DarwinHeadroomElasticity,
+			SettleSec:          30,
+			PollSec:            60,
+		})
+		t0 := time.Unix(19000, 0)
+		// At 12% free on 16 GB: freeMB=1966, floorMB=1638 (headroom=328).
+		// With running holder at 500 MB live: raw = 500 + round(328 * 1.35) = 943 -> clamped to 2048 MB (12.5%).
+		m12 := platform.MemoryMetrics{
+			FreePct:    12,
+			Pressure:   platform.PressureWarn,
+			TotalBytes: 16384 * mib,
+			TotalMB:    16384,
+		}
+		h1 := s.TryAdmitOrEnqueue(gate.Request{
+			Token:      1,
+			Mode:       gate.ModeExec,
+			Label:      "int-1",
+			EstimateMB: 2048,
+			Priority:   gate.PriorityBackground,
+		}, m12, t0)
+		if !h1.Granted {
+			t.Fatalf("lone integration job should admit at 12%% >= 10%% floor: %s", h1.Reason)
+		}
+		s.UpdateUsage(h1.Holder.ID, 500)
+		if got := s.EffectiveBudgetMB(m12); got != 2048 {
+			t.Fatalf("EffectiveBudgetMB at 12%% free with 500 MB live = %d, want 2048", got)
+		}
+
+		// Even after h1 settles at 550 MB (550 + 2048 = 2598 > 2048), a second 2048 MB integration job is blocked!
+		h2 := s.TryAdmitOrEnqueue(gate.Request{
+			Token:      2,
+			Mode:       gate.ModeExec,
+			Label:      "int-2",
+			EstimateMB: 2048,
+			Priority:   gate.PriorityBackground,
+		}, m12, t0.Add(40*time.Second))
+		if h2.Granted || !strings.Contains(h2.Reason, "budget") {
+			t.Fatalf("expected 2x integration blocked at 12%% free, got granted=%v reason=%q", h2.Granted, h2.Reason)
+		}
+	})
+
+	t.Run("berthLiveMB keeps budget invariant as running job ramps RAM and shrinks under external pressure", func(t *testing.T) {
+		s := gate.NewScheduler(config.Config{
+			BudgetGB:      8.0,
+			MinFreePct:    10,
+			DynamicBudget: true,
+			SettleSec:     0,
+			PollSec:       60,
+		})
+		t0 := time.Unix(20000, 0)
+
+		// 16 GB host at 50% free (8192 MB free, 1638 MB floor -> 6554 MB headroom).
+		mStart := platform.MemoryMetrics{
+			FreePct:    50,
+			Pressure:   platform.PressureWarn,
+			TotalBytes: 16384 * mib,
+			TotalMB:    16384,
+		}
+		if got := s.EffectiveBudgetMB(mStart); got != 6554 {
+			t.Fatalf("initial EffectiveBudgetMB = %d, want 6554", got)
+		}
+
+		// Admit 2.5 GB job (2560 MB).
+		h1 := s.TryAdmitOrEnqueue(gate.Request{
+			Token:      1,
+			Mode:       gate.ModeExec,
+			Label:      "jest-a",
+			EstimateMB: 2560,
+			Priority:   gate.PriorityBackground,
+		}, mStart, t0)
+		if !h1.Granted {
+			t.Fatalf("jest-a failed: %s", h1.Reason)
+		}
+
+		// As jest-a ramps to 2048 MB, OS free drops by ~12.5% (50% -> 38%, freeMB=6225).
+		// berthLiveMB (2048) compensates so EffectiveBudgetMB stays near ~6635 MB instead of collapsing!
+		s.UpdateUsage(h1.Holder.ID, 2048)
+		mRamped := platform.MemoryMetrics{
+			FreePct:    38,
+			Pressure:   platform.PressureWarn,
+			TotalBytes: 16384 * mib,
+			TotalMB:    16384,
+		}
+		// 2048 + (6225 - 1638) = 6635 MB.
+		if got := s.EffectiveBudgetMB(mRamped); got != 6635 {
+			t.Fatalf("ramped EffectiveBudgetMB = %d, want 6635", got)
+		}
+
+		// Second 2.5 GB job (2560 + 2560 = 5120 <= 6635) admits concurrently even under warn pressure!
+		h2 := s.TryAdmitOrEnqueue(gate.Request{
+			Token:      2,
+			Mode:       gate.ModeExec,
+			Label:      "jest-b",
+			EstimateMB: 2560,
+			Priority:   gate.PriorityBackground,
+		}, mRamped, t0.Add(time.Second))
+		if !h2.Granted {
+			t.Fatalf("expected jest-b admitted concurrently under dynamic budget + warn pressure, got wait: %s", h2.Reason)
+		}
+
+		// External app consumes RAM so host free drops to 15% (2457 MB) while Berth jobs still hold 2048 MB live:
+		// budget = 2048 + (2457 - 1638) = 2867 MB (above 12.5% floor 2048 MB).
+		// HeldMB = 5120 > 2867 -> third job must wait on budget.
+		mExternalPressure := platform.MemoryMetrics{
+			FreePct:    15,
+			Pressure:   platform.PressureWarn,
+			TotalBytes: 16384 * mib,
+			TotalMB:    16384,
+		}
+		if got := s.EffectiveBudgetMB(mExternalPressure); got != 2867 {
+			t.Fatalf("contracted EffectiveBudgetMB = %d, want 2867", got)
+		}
+		w3 := s.TryAdmitOrEnqueue(gate.Request{
+			Token:      3,
+			Mode:       gate.ModeExec,
+			Label:      "jest-c",
+			EstimateMB: 1024,
+			Priority:   gate.PriorityBackground,
+		}, mExternalPressure, t0.Add(2*time.Second))
+		if w3.Granted || !strings.Contains(w3.Reason, "budget") {
+			t.Fatalf("expected jest-c to wait on contracted budget, got granted=%v reason=%q", w3.Granted, w3.Reason)
+		}
+	})
+
+	t.Run("unmaterialized reservation prevents admitting past free floor during ramp-up", func(t *testing.T) {
+		// 16 GB host at 35% free (elasticity 1.0): freeMB=5734, floorMB=1638 -> headroom=4096 MB.
+		// Holder 1 is admitted with EstimateMB=2560, CurrentMB=0 (unmaterialized=2560).
+		// Incoming job needs 2048 MB: HeldMB(2560) + 2048 = 4608 > 4096 -> blocked, protecting floor!
+		s := gate.NewScheduler(config.Config{
+			BudgetGB:      8.0,
+			MinFreePct:    10,
+			DynamicBudget: true,
+			SettleSec:     0,
+			PollSec:       60,
+		})
+		t0 := time.Unix(21000, 0)
+		m := platform.MemoryMetrics{
+			FreePct:    35,
+			Pressure:   platform.PressureNormal,
+			TotalBytes: 16384 * mib,
+			TotalMB:    16384,
+		}
+		if d := s.TryAdmitOrEnqueue(gate.Request{Token: 1, Mode: gate.ModeExec, Label: "job-1", EstimateMB: 2560}, m, t0); !d.Granted {
+			t.Fatalf("job-1 failed: %s", d.Reason)
+		}
+		d2 := s.TryAdmitOrEnqueue(gate.Request{Token: 2, Mode: gate.ModeExec, Label: "job-2", EstimateMB: 2048}, m, t0.Add(time.Second))
+		if d2.Granted || !strings.Contains(d2.Reason, "budget") {
+			t.Fatalf("expected job-2 blocked to protect unmaterialized headroom, got granted=%v reason=%q", d2.Granted, d2.Reason)
+		}
+	})
+
+	t.Run("explicit static budget pins BudgetMB regardless of freePct, elasticity, or berthLiveMB", func(t *testing.T) {
+		s := gate.NewScheduler(config.Config{
+			BudgetGB:           5.0,
+			BudgetExplicit:     true,
+			DynamicBudget:      false,
+			HeadroomElasticity: config.DarwinHeadroomElasticity,
+			MinFreePct:         10,
+			SettleSec:          0,
+			PollSec:            60,
+		})
+		for _, freePct := range []int{15, 45, 90} {
+			m := platform.MemoryMetrics{
+				FreePct:    freePct,
+				Pressure:   platform.PressureNormal,
+				TotalBytes: 16384 * mib,
+				TotalMB:    16384,
+			}
+			if got := s.EffectiveBudgetMB(m); got != 5120 {
+				t.Fatalf("pinned EffectiveBudgetMB(free=%d%%) = %d, want 5120", freePct, got)
+			}
+		}
+	})
+}
+
+func TestSettledPeakReservationReleasesPhantomUnmaterializedAndAdmitsTargetWorkloads(t *testing.T) {
+	const mib = uint64(1024 * 1024)
+
+	t.Run("PeakMB tracking, ramp-up protection, settled 1.10x peak release, and live ratchet above EstimateMB", func(t *testing.T) {
+		s := gate.NewScheduler(config.Config{
+			BudgetGB:           8.0,
+			MinFreePct:         10,
+			DynamicBudget:      true,
+			HeadroomElasticity: config.DarwinHeadroomElasticity,
+			SettleSec:          30,
+			PollSec:            60,
+		})
+		t0 := time.Unix(30000, 0)
+		m32 := platform.MemoryMetrics{
+			FreePct:    32,
+			Pressure:   platform.PressureWarn,
+			TotalBytes: 16384 * mib,
+			TotalMB:    16384,
+		}
+
+		// 1. Admit a 2048 MB job that peaks at 500 MB and settles at 490 MB live.
+		h1 := s.TryAdmitOrEnqueue(gate.Request{
+			Token:      1,
+			Mode:       gate.ModeExec,
+			Label:      "long-integration",
+			EstimateMB: 2048,
+			Priority:   gate.PriorityBackground,
+		}, m32, t0)
+		if !h1.Granted {
+			t.Fatalf("long-integration failed: %s", h1.Reason)
+		}
+
+		// Unsampled even after 35s: PeakMB == 0 -> still holds full EstimateMB (2048 MB).
+		if got := s.HeldMBAt(t0.Add(35 * time.Second)); got != 2048 {
+			t.Fatalf("unsampled HeldMBAt(+35s) = %d, want 2048", got)
+		}
+
+		s.UpdateUsage(h1.Holder.ID, 500)
+		s.UpdateUsage(h1.Holder.ID, 490)
+
+		// During ramp-up (+10s < 30s): still holds full EstimateMB (2048 MB), blocking a 4096 MB build (2048 + 4096 = 6144 > 5355).
+		if got := s.HeldMBAt(t0.Add(10 * time.Second)); got != 2048 {
+			t.Fatalf("ramp-up HeldMBAt(+10s) = %d, want 2048", got)
+		}
+		if ok, why := s.SimulateAdmit(gate.Request{
+			Mode:       gate.ModeExec,
+			Label:      "heavy-build",
+			EstimateMB: 4096,
+		}, m32, t0.Add(10*time.Second)); ok || !strings.Contains(why, "budget: 2.0 of 5.2 GB") {
+			t.Fatalf("expected budget wait during ramp-up, got ok=%v why=%q", ok, why)
+		}
+
+		// Once settled (+35s >= 30s): EffectiveMBAt = max(490, min(2048, ceil(500*1.10))) = 550 MB!
+		if got := s.HeldMBAt(t0.Add(35 * time.Second)); got != 550 {
+			t.Fatalf("settled HeldMBAt(+35s) = %d, want 550", got)
+		}
+		// Now heavy-build (4096 MB) admits cleanly at 32% free (550 + 4096 = 4646 <= 5355 MB)!
+		h2 := s.TryAdmitOrEnqueue(gate.Request{
+			Token:      2,
+			Mode:       gate.ModeExec,
+			Label:      "heavy-build",
+			EstimateMB: 4096,
+			Priority:   gate.PriorityBackground,
+		}, m32, t0.Add(35*time.Second))
+		if !h2.Granted {
+			t.Fatalf("expected heavy-build admitted alongside settled job at 32%% free, got wait: %s", h2.Reason)
+		}
+		s.ReleaseHolder(h2.Holder.ID)
+
+		// Verify ratchet above EstimateMB: Est=2560, Peak=3000, Cur=3000 -> 3000 MB!
+		hGrow := s.TryAdmitOrEnqueue(gate.Request{
+			Token:      3,
+			Mode:       gate.ModeExec,
+			Label:      "growing-unit",
+			EstimateMB: 2560,
+			Priority:   gate.PriorityBackground,
+		}, m32, t0.Add(40*time.Second))
+		if !hGrow.Granted {
+			t.Fatalf("growing-unit failed: %s", hGrow.Reason)
+		}
+		s.UpdateUsage(hGrow.Holder.ID, 3000)
+		// At +80s (both settled): 550 + max(3000, min(2560, 3300)) = 550 + 3000 = 3550 MB.
+		if got := s.HeldMBAt(t0.Add(80 * time.Second)); got != 3550 {
+			t.Fatalf("settled HeldMBAt with growing job = %d, want 3550", got)
+		}
+
+		// If growing-unit drops from 3000 MB to 2200 MB after peaking at 3000 MB:
+		// min(2560, 3300) = 2560, max(2200, 2560) = 2560 MB.
+		s.UpdateUsage(hGrow.Holder.ID, 2200)
+		if got := s.HeldMBAt(t0.Add(85 * time.Second)); got != 550+2560 {
+			t.Fatalf("settled HeldMBAt after spike drop = %d, want %d", got, 550+2560)
+		}
+	})
+
+	t.Run("canBypassSettle uses settled unmaterializedMB rather than stale EstimateMB", func(t *testing.T) {
+		s64 := gate.NewScheduler(config.Config{
+			BudgetGB:   24.5,
+			MinFreePct: 14, // floor = 9175 MB; floor+4096 = 13271 MB
+			SettleSec:  30,
+			PollSec:    60,
+		})
+		t0 := time.Unix(40000, 0)
+		// free@25% = 16384 MB.
+		m64 := platform.MemoryMetrics{
+			FreePct:    25,
+			Pressure:   platform.PressureNormal,
+			TotalBytes: 65536 * mib,
+			TotalMB:    65536,
+		}
+
+		// Holder 1 has EstimateMB=4096, peaks at 500 MB, settles at 490 MB (settled weight=550, unmaterialized=60 MB).
+		h1 := s64.TryAdmitOrEnqueue(gate.Request{Token: 1, Mode: gate.ModeExec, Label: "settled-big-est", EstimateMB: 4096}, m64, t0)
+		s64.UpdateUsage(h1.Holder.ID, 500)
+		s64.UpdateUsage(h1.Holder.ID, 490)
+
+		// At t0+60s (h1 is settled), Holder 2 (EstimateMB=1024, CurrentMB=1024 -> unmaterialized=0) starts.
+		h2 := s64.TryAdmitOrEnqueue(gate.Request{Token: 2, Mode: gate.ModeExec, Label: "just-started", EstimateMB: 1024}, m64, t0.Add(60*time.Second))
+		if !h2.Granted {
+			t.Fatalf("h2 failed: %s", h2.Reason)
+		}
+		s64.UpdateUsage(h2.Holder.ID, 1024)
+
+		// 2s later (inside h2's 30s settle window!), Holder 3 (EstimateMB=2048) arrives:
+		// With settled unmaterializedMB=60: 16384 - 60 - 2048 = 14276 >= 13271 -> bypasses settle!
+		// (With old stale unmaterializedMB=3606: 16384 - 3606 - 2048 = 10730 < 13271 -> would falsely wait!)
+		h3 := s64.TryAdmitOrEnqueue(gate.Request{Token: 3, Mode: gate.ModeExec, Label: "burst-3", EstimateMB: 2048}, m64, t0.Add(62*time.Second))
+		if !h3.Granted {
+			t.Fatalf("expected settle bypass once h1 released phantom unmaterialized RAM, got wait: %s", h3.Reason)
+		}
+	})
+
+	t.Run("all 5 target concurrent workloads admit on 16 GB Darwin at 32%-40% free once settled", func(t *testing.T) {
+		type holderSpec struct {
+			estMB  int
+			peakMB int
+			curMB  int
+		}
+		workloads := []struct {
+			name     string
+			settled  []holderSpec
+			incoming int
+		}{
+			{
+				name:     "2x unit",
+				settled:  []holderSpec{{estMB: 2560, peakMB: 1600, curMB: 1500}},
+				incoming: 2560,
+			},
+			{
+				name:     "build + small",
+				settled:  []holderSpec{{estMB: 4096, peakMB: 3800, curMB: 3600}},
+				incoming: 512,
+			},
+			{
+				name:     "build + unit",
+				settled:  []holderSpec{{estMB: 4096, peakMB: 2200, curMB: 2100}},
+				incoming: 2560,
+			},
+			{
+				name: "3x integration",
+				settled: []holderSpec{
+					{estMB: 2048, peakMB: 1200, curMB: 1150},
+					{estMB: 2048, peakMB: 1200, curMB: 1150},
+				},
+				incoming: 2048,
+			},
+			{
+				name:     "settled 2 GB suite at 490 MB live + 4 GB build",
+				settled:  []holderSpec{{estMB: 2048, peakMB: 500, curMB: 490}},
+				incoming: 4096,
+			},
+		}
+
+		for _, freePct := range []int{32, 35, 40} {
+			for _, wl := range workloads {
+				s := gate.NewScheduler(config.Config{
+					BudgetGB:           8.0,
+					MinFreePct:         10,
+					DynamicBudget:      true,
+					HeadroomElasticity: config.DarwinHeadroomElasticity,
+					SettleSec:          30,
+					PollSec:            60,
+				})
+				t0 := time.Unix(50000, 0)
+				m := platform.MemoryMetrics{
+					FreePct:    freePct,
+					Pressure:   platform.PressureWarn,
+					TotalBytes: 16384 * mib,
+					TotalMB:    16384,
+				}
+				now := t0
+				for i, sp := range wl.settled {
+					d := s.TryAdmitOrEnqueue(gate.Request{
+						Token:      uint64(i + 1),
+						Mode:       gate.ModeExec,
+						Label:      "settled-holder",
+						EstimateMB: sp.estMB,
+						Priority:   gate.PriorityBackground,
+					}, m, now)
+					if !d.Granted {
+						t.Fatalf("[%s @ %d%% free] holder #%d failed: %s", wl.name, freePct, i+1, d.Reason)
+					}
+					s.UpdateUsage(d.Holder.ID, sp.peakMB)
+					s.UpdateUsage(d.Holder.ID, sp.curMB)
+					now = now.Add(35 * time.Second)
+				}
+
+				inc := s.TryAdmitOrEnqueue(gate.Request{
+					Token:      99,
+					Mode:       gate.ModeExec,
+					Label:      "incoming-job",
+					EstimateMB: wl.incoming,
+					Priority:   gate.PriorityBackground,
+				}, m, now)
+				if !inc.Granted {
+					t.Fatalf("[%s @ %d%% free] expected incoming %d MB job granted, got wait: %s",
+						wl.name, freePct, wl.incoming, inc.Reason)
+				}
+			}
+		}
+	})
 }
