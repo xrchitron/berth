@@ -979,7 +979,7 @@ func (s *Server) handleStatus(writer *connWriter) {
 		RemainingMB:   remMB,
 		MinFreePct:    s.cfg.MinFreePct,
 		SettleSec:     s.cfg.SettleSec,
-		MaxCPUPct:     s.cfg.MaxCPUPct,
+		MaxCPUPct:     0,
 		CPUPct:        cpuPctPtr,
 		CPUs:          s.cachedMetrics.CPUs,
 		Memory:        s.cachedMetrics,

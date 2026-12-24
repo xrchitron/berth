@@ -119,7 +119,7 @@ type StatusResponse struct {
 	RemainingMB     int                       `json:"remainingMB"`
 	MinFreePct      int                       `json:"minFreePct"`
 	SettleSec       int                       `json:"settleSec"`
-	MaxCPUPct       int                       `json:"maxCpuPct"`
+	MaxCPUPct       int                       `json:"maxCpuPct"` // Deprecated: CPU usage is informational only and never gates admission (always 0).
 	CPUPct          *int                      `json:"cpuPct,omitempty"`
 	CPUs            int                       `json:"cpus,omitempty"`
 	Memory          platform.MemoryMetrics    `json:"memory"`

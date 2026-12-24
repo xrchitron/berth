@@ -66,7 +66,7 @@ Stack leases (`berth acquire`) are **non-blocking lifecycle and visibility
 registrations**:
 - They admit immediately without queueing and reserve `0 GB` of scheduler
   budget, so other sessions' builds and tests can still start normally (guarded
-  by real OS free RAM %, kernel memory pressure, CPU busy %, and `--max-memory`
+  by real OS free RAM %, kernel memory pressure, and `--max-memory`
   OOM ceilings).
 - They do **not** bypass admission gates for `berth run` / `berth exec` calls
   in the same session — heavy builds and tests always go through normal
@@ -95,11 +95,11 @@ expiry.
 
 - **Exit `75` (`EX_TEMPFAIL`)**: Your command waited longer than `--wait`
   without gaining admission. Read the stderr reason (`budget`, `settle`,
-  `memory pressure`, `free %`, or `cpu`), run `berth status` to inspect active
+  `memory pressure`, or `free %`), run `berth status` to inspect active
   holders, and either wait/retry later or report the bottleneck. Do not bypass
-  `berth` with an unguarded run when the machine is already under memory or CPU
-  pressure. Concurrent `background` jobs also respect `BERTH_MAX_CPU` (default
-  `90%`, `0` disables; lone runs and `--priority interactive` are exempt).
+  `berth` with an unguarded run when the machine is already under memory
+  pressure. Host CPU % in `berth status` is informational only and never blocks
+  queue admission.
 - **Exit `77`**: The process tree exceeded `--max-memory` (or a configured host
   memory ceiling / critical pressure guard) and was stopped safely to prevent a
   machine freeze. Reduce concurrency (for example `--maxWorkers=2` or
@@ -124,5 +124,5 @@ already started running, and exit `1` with an explicit status error if it has
 already finished or was canceled.
 
 **Coding agents must NEVER call `berth queue bump` or `berth queue force`** to
-skip ahead in the queue, bypass memory/CPU/settle gates, or work around Exit
+skip ahead in the queue, bypass memory/settle gates, or work around Exit
 `75` (`EX_TEMPFAIL`). Always respect queue ordering and exit `75` backpressure.

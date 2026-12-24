@@ -211,7 +211,6 @@ function renderLiveTab(state: BerthViewState, vm: PanelViewModel, busy: string |
                   <Text size="sm" muted>
                     {vm.cpuSummary}
                   </Text>
-                  {vm.cpuOverLimit ? <Badge tone="warning">CPU busy</Badge> : null}
                 </Row>
               </Row>
               <Progress label="Host CPU utilization" labelHidden value={vm.cpuPct} />

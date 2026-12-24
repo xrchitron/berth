@@ -23,7 +23,7 @@ function sampleState(): BerthViewState {
       remainingMB: 3072,
       minFreePct: 25,
       settleSec: 30,
-      maxCpuPct: 90,
+      maxCpuPct: 0,
       cpuPct: 34,
       cpus: 10,
       memory: {
@@ -124,7 +124,8 @@ describe('webview HTML rendering and security', () => {
   it('escapes untrusted HTML across queue labels, lease attributes, and learned commands', () => {
     const queueBody = renderPanelBody(sampleState(), 'queue', { column: 'samples', direction: 'desc' }, null, null)
     assert.ok(queueBody.includes('CPU Load'))
-    assert.ok(queueBody.includes('CPU 34% · 10 cores (gate ≤ 90%)'))
+    assert.ok(queueBody.includes('CPU 34% · 10 cores (info)'))
+    assert.ok(!queueBody.includes('CPU busy'))
     assert.ok(!queueBody.includes('<script>alert("xss")</script>'))
     assert.ok(queueBody.includes('&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;'))
     assert.ok(queueBody.includes('data-label="stack &quot;dev&quot; &amp; &lt;api&gt;"'))
