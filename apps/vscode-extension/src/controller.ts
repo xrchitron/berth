@@ -670,7 +670,7 @@ export class BerthController {
     const jobDesc = waiter ? `"${waiter.label}" (${formatGB(waiter.estimateMB)} GB)` : `queued job [id:${id}]`
     const budgetDesc = st
       ? `Current budget: ${formatGB(st.heldMB)} / ${formatGB(st.budgetMB)} GB held, host memory pressure: ${st.memory.pressure} (${Math.round(st.memory.freePct)}% free).`
-      : 'This bypasses budget, settle, memory pressure, and CPU gates.'
+      : 'This bypasses budget, settle, and memory pressure gates.'
     const confirmed = await this.host.confirmModal(
       `Force-start ${jobDesc} immediately? ${budgetDesc} Runtime --max-memory and critical-pressure protections remain active.`,
       'Force Run'

@@ -316,14 +316,10 @@ func printHumanStatus(st *daemon.StatusResponse, composeNotInstalled bool) {
 	fmt.Printf("memory:  %d%% free, pressure %s (a start needs %d%% free and non-critical pressure)\n",
 		st.Memory.FreePct, st.Memory.Pressure, st.MinFreePct)
 	if cpuPct, cpus, ok := statusCPU(st); ok {
-		gateNote := "CPU gate off"
-		if st.MaxCPUPct > 0 {
-			gateNote = fmt.Sprintf("concurrent background start needs <= %d%%", st.MaxCPUPct)
-		}
 		if cpus > 0 {
-			fmt.Printf("cpu:     %d%% busy across %d cores (%s)\n", cpuPct, cpus, gateNote)
+			fmt.Printf("cpu:     %d%% busy across %d cores (informational only)\n", cpuPct, cpus)
 		} else {
-			fmt.Printf("cpu:     %d%% busy (%s)\n", cpuPct, gateNote)
+			fmt.Printf("cpu:     %d%% busy (informational only)\n", cpuPct)
 		}
 	}
 	fmt.Printf("swap:    %s\n", st.Swap)

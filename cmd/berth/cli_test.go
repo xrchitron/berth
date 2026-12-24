@@ -327,8 +327,15 @@ func TestCLIStatusShortTmuxAndTopOnceInIsolatedHome(t *testing.T) {
 	code, jsonOut := captureStdout(t, func() int {
 		return runCLI([]string{"status", "--json", "--no-daemon"})
 	})
-	if code != runner.ExitOK || !strings.Contains(jsonOut, `"cpuPct": 24`) || !strings.Contains(jsonOut, `"maxCpuPct": 90`) {
+	if code != runner.ExitOK || !strings.Contains(jsonOut, `"cpuPct": 24`) || !strings.Contains(jsonOut, `"maxCpuPct": 0`) {
 		t.Fatalf("status --json missing cpu fields (code=%d):\n%s", code, jsonOut)
+	}
+
+	code, humanOut := captureStdout(t, func() int {
+		return runCLI([]string{"status", "--no-daemon"})
+	})
+	if code != runner.ExitOK || !strings.Contains(humanOut, "(informational only)") || strings.Contains(humanOut, "concurrent background start needs") {
+		t.Fatalf("status human output unexpected (code=%d):\n%s", code, humanOut)
 	}
 
 	for _, alias := range []string{"top", "ui", "watch"} {

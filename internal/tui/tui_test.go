@@ -31,7 +31,7 @@ func sampleSnapshot() Snapshot {
 			HeldMB:        2150, // ~2.1 GB
 			RemainingMB:   2253,
 			MinFreePct:    20,
-			MaxCPUPct:     90,
+			MaxCPUPct:     0,
 			CPUPct:        &cpuPct,
 			CPUs:          10,
 			Memory: platform.MemoryMetrics{
@@ -226,7 +226,7 @@ func TestRenderAllTabsStayWithinViewportBounds(t *testing.T) {
 		tab      Tab
 		expected []string
 	}{
-		{TabQueue, []string{"BERTH v0.1.0", "NORMAL", "2.1/4.3 GB", "RAM 46% free", "CPU 24% (10c, ≤90%)", "unit tests", "dev-stack", "webpack prod build"}},
+		{TabQueue, []string{"BERTH v0.1.0", "NORMAL", "2.1/4.3 GB", "RAM 46% free", "CPU 24% (10c, info)", "unit tests", "dev-stack", "webpack prod build"}},
 		{TabLearned, []string{"COMMAND", "SAMPLES", "ESTIMATE", "LAST PEAK", "SOURCE", "pnpm build", "go test ./..."}},
 		{TabTelemetry, []string{"SCHEDULING TELEMETRY", "95.8%", "SHADOW COUNTERFACTUAL", "RECENT RUNS"}},
 		{TabDoctor, []string{"SETUP & DOCTOR", "metrics", "daemon", "hook.claude", "hook.codex", "hook.agy", "skills"}},
@@ -591,5 +591,38 @@ func TestStaleConfirmClearedWhenWaiterOrLeaseDisappearsOnSnapshotRefresh(t *test
 	m.SetSnapshot(emptyLeaseSnap)
 	if m.Confirm != nil || m.FlashError || !strings.Contains(m.Flash, "no longer active") {
 		t.Fatalf("expected stale lease confirm cleared with neutral flash, got confirm=%+v flash=%q err=%v", m.Confirm, m.Flash, m.FlashError)
+	}
+}
+
+func TestHighCPURendersPurelyInformationalWithoutRedOrBusyBadge(t *testing.T) {
+	snap := sampleSnapshot()
+	fullCPU := 100
+	snap.Status.CPUPct = &fullCPU
+	snap.Status.MaxCPUPct = 90 // even against a legacy daemon payload
+	snap.Status.Memory.CPUPct = 100
+
+	m := NewModel(100, 28, false)
+	m.SetSnapshot(snap)
+	frame := m.RenderOnce()
+
+	var cpuLine string
+	for _, line := range strings.Split(frame, "\n") {
+		if strings.HasPrefix(stripANSI(line), "CPU ") {
+			cpuLine = line
+			break
+		}
+	}
+	if cpuLine == "" {
+		t.Fatalf("CPU header line not found in frame:\n%s", stripANSI(frame))
+	}
+	plain := stripANSI(cpuLine)
+	if !strings.Contains(plain, "CPU 100% (10c, info)") {
+		t.Fatalf("CPU line = %q, want 'CPU 100%% (10c, info)'", plain)
+	}
+	if strings.Contains(plain, "[BUSY]") || strings.Contains(plain, "≤") {
+		t.Fatalf("CPU line should not contain gating badge/threshold: %q", plain)
+	}
+	if strings.Contains(cpuLine, ansiRed) || strings.Contains(cpuLine, ansiYellow) {
+		t.Fatalf("CPU line should not use error/warning ANSI color at 100%% CPU: %q", cpuLine)
 	}
 }

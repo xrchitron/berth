@@ -169,12 +169,8 @@ func (m *Model) renderHeader(p palette, w int) []string {
 
 	var cpuLine string
 	if cpuPct, cpus, hasCPU := statusCPU(st); hasCPU {
-		maxCPU := 0
-		if st != nil {
-			maxCPU = st.MaxCPUPct
-		}
-		cpuBar := renderCPUBar(cpuPct, maxCPU, barWidth, p)
-		cpuText := formatCPUHeaderText(cpuPct, cpus, maxCPU, p)
+		cpuBar := renderCPUBar(cpuPct, barWidth, p)
+		cpuText := formatCPUHeaderText(cpuPct, cpus)
 		cpuLine = fmt.Sprintf("CPU    %s %s", cpuBar, cpuText)
 		if swap != "" && visibleLen(cpuLine)+len(" · Swap ")+len(swap) <= w {
 			cpuLine += p.dim(" · Swap " + swap)
@@ -215,7 +211,7 @@ func statusCPU(st *daemon.StatusResponse) (pct int, cpus int, ok bool) {
 	return 0, cpus, false
 }
 
-func renderCPUBar(pct, maxCPU, width int, p palette) string {
+func renderCPUBar(pct, width int, p palette) string {
 	pct = clampPct(pct)
 	filled := (pct * width) / 100
 	if pct > 0 && filled == 0 {
@@ -224,38 +220,16 @@ func renderCPUBar(pct, maxCPU, width int, p palette) string {
 	if filled > width {
 		filled = width
 	}
-	fillStr := strings.Repeat("█", filled)
+	fillStr := p.cyan(strings.Repeat("█", filled))
 	emptyStr := strings.Repeat("░", width-filled)
-	switch {
-	case maxCPU > 0 && pct > maxCPU, maxCPU == 0 && pct >= 90:
-		fillStr = p.red(fillStr)
-	case maxCPU > 0 && pct >= maxCPU-15, pct >= 75:
-		fillStr = p.yellow(fillStr)
-	default:
-		fillStr = p.green(fillStr)
-	}
 	return "[" + fillStr + p.dim(emptyStr) + "]"
 }
 
-func formatCPUHeaderText(pct, cpus, maxCPU int, p palette) string {
-	meta := ""
-	switch {
-	case cpus > 0 && maxCPU > 0:
-		meta = fmt.Sprintf(" (%dc, ≤%d%%)", cpus, maxCPU)
-	case cpus > 0 && maxCPU == 0:
-		meta = fmt.Sprintf(" (%dc, off)", cpus)
-	case maxCPU > 0:
-		meta = fmt.Sprintf(" (≤%d%%)", maxCPU)
+func formatCPUHeaderText(pct, cpus int) string {
+	if cpus > 0 {
+		return fmt.Sprintf("CPU %d%% (%dc, info)", pct, cpus)
 	}
-	label := fmt.Sprintf("CPU %d%%%s", pct, meta)
-	switch {
-	case maxCPU > 0 && pct > maxCPU:
-		return p.style(ansiBold+ansiRed, label+" [BUSY]")
-	case maxCPU > 0 && pct >= maxCPU-15, pct >= 75:
-		return p.yellow(label)
-	default:
-		return label
-	}
+	return fmt.Sprintf("CPU %d%% (info)", pct)
 }
 
 func (m *Model) renderTabBar(p palette, w int) string {

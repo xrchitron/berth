@@ -102,7 +102,6 @@ function renderQueueTab(state: BerthViewState, vm: PanelViewModel, busy: string 
       <span class="metric-label">CPU Load</span>
       <span class="inline-group">
         <span class="muted small">${escapeHtml(vm.cpuSummary)}</span>
-        ${vm.cpuOverLimit ? renderBadge('CPU busy', 'warning') : ''}
       </span>
     </div>
     ${renderProgress(vm.cpuPct, vm.cpuTone)}`

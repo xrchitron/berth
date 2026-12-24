@@ -1173,7 +1173,6 @@ func TestDaemonNonBlockingStackExecAndNoSameSessionBypass(t *testing.T) {
 		BudgetGB:        4.3,
 		MinFreePct:      25,
 		SettleSec:       30,
-		MaxCPUPct:       90,
 		PollSec:         1,
 		Policy:          config.PolicyLearned,
 		MinSamples:      3,

@@ -343,7 +343,7 @@ func (s *Scheduler) PruneDeadExecHolders(isAlive func(pid int, start string) boo
 
 // TryAdmitOrEnqueue handles same-label acquire renewal and immediate non-blocking stack
 // admission first, otherwise enqueues and evaluates head-of-line admission against budget,
-// settle, pressure, free %, and CPU gates.
+// settle, pressure, and free % gates.
 func (s *Scheduler) TryAdmitOrEnqueue(req Request, metrics platform.MemoryMetrics, now time.Time) Decision {
 	s.PruneExpired(now)
 	if req.Priority == "" {
@@ -1164,20 +1164,20 @@ func (s *Scheduler) canAdmitWithShadow(req Request, metrics platform.MemoryMetri
 	}
 
 	// 2. Settle window after the most recent admission (bypassed only when the host has ample
-	// real headroom above the safety floor after reserving all unmaterialized peak estimates,
-	// pressure is non-critical, and CPU is not already saturated).
+	// real headroom above the safety floor after reserving all unmaterialized peak estimates
+	// and pressure is non-critical).
 	settle := time.Duration(effCfg.SettleSec) * time.Second
 	if settle > 0 {
 		elapsed := now.Sub(newest)
-		if elapsed < settle && !canBypassSettle(metrics, effCfg.MinFreePct, effCfg.MaxCPUPct, unmaterializedMB, req.EstimateMB) {
+		if elapsed < settle && !canBypassSettle(metrics, effCfg.MinFreePct, unmaterializedMB, req.EstimateMB) {
 			rem := settle - elapsed
 			return false, fmt.Sprintf("settle: last job started %ds ago, next start %ds after it",
 				int(elapsed.Seconds()), effCfg.SettleSec), rem
 		}
 	}
 
-	// 3. Non-critical kernel memory pressure (warn is informational only), 4. Free % >= minFreePct, and
-	// 5. Lightweight CPU busy gate (concurrent background jobs only; lone-run and interactive exempt).
+	// 3. Non-critical kernel memory pressure (warn is informational only) and 4. Free % >= minFreePct.
+	// Host CPU % is informational telemetry only and never blocks admission.
 	var reasons []string
 	if metrics.Pressure == platform.PressureCritical {
 		reasons = append(reasons, fmt.Sprintf("memory pressure critical, need non-critical to start next to %s", heldList))
@@ -1185,21 +1185,15 @@ func (s *Scheduler) canAdmitWithShadow(req Request, metrics platform.MemoryMetri
 	if metrics.FreePct < effCfg.MinFreePct {
 		reasons = append(reasons, fmt.Sprintf("memory: %d%% free, need %d%%", metrics.FreePct, effCfg.MinFreePct))
 	}
-	if req.Priority != PriorityInteractive && effCfg.MaxCPUPct > 0 && metrics.CPUSupported && metrics.CPUPct > effCfg.MaxCPUPct {
-		reasons = append(reasons, fmt.Sprintf("cpu: %d%% busy, need <= %d%%", metrics.CPUPct, effCfg.MaxCPUPct))
-	}
 	if len(reasons) > 0 {
 		return false, strings.Join(reasons, "; "), poll
 	}
 	return true, "", 0
 }
 
-func canBypassSettle(metrics platform.MemoryMetrics, minFreePct, maxCPUPct, unmaterializedMB, reqEstMB int) bool {
+func canBypassSettle(metrics platform.MemoryMetrics, minFreePct, unmaterializedMB, reqEstMB int) bool {
 	totalMB := metrics.EffectiveTotalMB()
 	if totalMB <= 0 || metrics.Pressure == platform.PressureCritical {
-		return false
-	}
-	if maxCPUPct > 0 && metrics.CPUSupported && metrics.CPUPct > maxCPUPct {
 		return false
 	}
 	freeMB := (totalMB * metrics.FreePct) / 100
