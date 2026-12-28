@@ -332,7 +332,7 @@ class BerthToolWindowPanel(private val project: Project) : JBPanel<BerthToolWind
                 "Current budget: ${formatGB(st.heldMB)} / ${formatGB(st.budgetMB)} GB held, " +
                     "memory pressure: ${st.memory.pressure} (${st.memory.freePct}% free)."
             } else {
-                "This bypasses budget, settle, memory pressure, and CPU gates."
+                "This bypasses budget, settle, and memory pressure gates."
             }
             val answer = Messages.showYesNoDialog(
                 project,
@@ -443,17 +443,8 @@ class BerthToolWindowPanel(private val project: Project) : JBPanel<BerthToolWind
                 val cpuPct = rawCpu.coerceIn(0, 100)
                 val cores = if (st.cpus > 0) st.cpus else st.memory.cpus
                 val coresPart = if (cores > 0) " · $cores ${if (cores == 1) "core" else "cores"}" else ""
-                val gatePart = when {
-                    st.maxCpuPct > 0 -> " (gate ≤ ${st.maxCpuPct}%)"
-                    else -> " (gate off)"
-                }
-                val over = st.maxCpuPct > 0 && cpuPct > st.maxCpuPct
-                cpuLabel.text = "CPU Load: $cpuPct%$coresPart$gatePart${if (over) " [BUSY]" else ""}"
-                cpuLabel.foreground = when {
-                    over -> JBColor.RED
-                    st.maxCpuPct > 0 && cpuPct >= st.maxCpuPct - 15 -> JBColor.ORANGE
-                    else -> JBColor.foreground()
-                }
+                cpuLabel.text = "CPU Load: $cpuPct%$coresPart (info)"
+                cpuLabel.foreground = JBColor.foreground()
                 cpuBar.value = cpuPct
                 cpuBar.string = "$cpuPct% busy"
                 cpuLabel.isVisible = true

@@ -31,7 +31,7 @@ export function makeBusyQueueState(): BerthViewState {
     remainingMB: 1126,
     minFreePct: 25,
     settleSec: 30,
-    maxCpuPct: 90,
+    maxCpuPct: 0,
     cpuPct: 68,
     cpus: 10,
     memory: {
@@ -270,7 +270,7 @@ export function makeIdleHealthyState(): BerthViewState {
     ...base.status!,
     heldMB: 0,
     remainingMB: 4403,
-    maxCpuPct: 90,
+    maxCpuPct: 0,
     cpuPct: 24,
     cpus: 10,
     memory: {

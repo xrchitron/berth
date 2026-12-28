@@ -496,7 +496,7 @@ func StatusFallback(cfg config.Config) (*daemon.StatusResponse, error) {
 			RemainingMB:   rem,
 			MinFreePct:    cfg.MinFreePct,
 			SettleSec:     cfg.SettleSec,
-			MaxCPUPct:     cfg.MaxCPUPct,
+			MaxCPUPct:     0,
 			CPUPct:        cpuPctPtr,
 			CPUs:          metrics.CPUs,
 			Memory:        metrics,

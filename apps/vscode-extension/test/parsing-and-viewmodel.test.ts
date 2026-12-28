@@ -471,4 +471,21 @@ describe('buildPanelViewModel', () => {
     }
     assert.equal(buildPanelViewModel(negHeld).budgetPct, 0)
   })
+
+  it('keeps 100% CPU purely informational without error tone or over-limit flag', () => {
+    const hot: BerthViewState = {
+      binary: readyBinary(),
+      status: sampleStatus({ cpuPct: 100, cpus: 8, maxCpuPct: 90 }),
+      stats: null,
+      doctor: null,
+      statusBar: { text: 'Berth', severity: 'normal', tooltip: '' },
+      lastUpdatedAt: Date.parse('2026-01-01T00:01:00Z'),
+      error: null
+    }
+    const vm = buildPanelViewModel(hot)
+    assert.equal(vm.cpuPct, 100)
+    assert.equal(vm.cpuSummary, 'CPU 100% · 8 cores (info)')
+    assert.equal(vm.cpuOverLimit, false)
+    assert.equal(vm.cpuTone, 'neutral')
+  })
 })

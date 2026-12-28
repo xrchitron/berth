@@ -152,7 +152,6 @@ func TestS3ForceAdmitBypassesAllGatesAndAccountsOversubscription(t *testing.T) {
 		BudgetGB:   4.3,
 		MinFreePct: 25,
 		SettleSec:  30,
-		MaxCPUPct:  90,
 		PollSec:    60,
 	}
 	s := gate.NewScheduler(cfg)

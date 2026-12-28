@@ -304,7 +304,7 @@ func TestNonBlockingStackSemanticsS1ThroughS7(t *testing.T) {
 	const mib = uint64(1024 * 1024)
 
 	t.Run("S1: stack lease does not block 4.0 GB build under warn pressure, within settle, and 95% CPU", func(t *testing.T) {
-		cfg := config.Config{BudgetGB: 4.3, MinFreePct: 25, SettleSec: 30, MaxCPUPct: 90, PollSec: 60}
+		cfg := config.Config{BudgetGB: 4.3, MinFreePct: 25, SettleSec: 30, PollSec: 60}
 		s := gate.NewScheduler(cfg)
 		t0 := time.Unix(1000, 0)
 		metrics := platform.MemoryMetrics{FreePct: 35, Pressure: platform.PressureWarn, CPUPct: 95, CPUs: 10, CPUSupported: true}
@@ -775,21 +775,20 @@ func TestHeadroomAwareSettleBypassAcross16GBAnd64GBHosts(t *testing.T) {
 	})
 }
 
-func TestCPUBusyGateAcrossBackgroundLoneRunInteractiveAndDisabled(t *testing.T) {
-	t.Run("concurrent background job waits when CPU > maxCpuPct and admits once CPU drops", func(t *testing.T) {
+func TestHighCPUNeverBlocksAdmissionOrSettleBypass(t *testing.T) {
+	t.Run("concurrent background job admits immediately even at 100% CPU", func(t *testing.T) {
 		s := gate.NewScheduler(config.Config{
 			BudgetGB:   4.3,
 			MinFreePct: 25,
 			SettleSec:  30,
 			PollSec:    60,
-			MaxCPUPct:  90,
 		})
 		t0 := time.Unix(6000, 0)
-		base := platform.MemoryMetrics{
+		hot := platform.MemoryMetrics{
 			FreePct:      50,
 			Pressure:     platform.PressureNormal,
-			CPUPct:       40,
-			CPUs:         10,
+			CPUPct:       100,
+			CPUs:         8,
 			CPUSupported: true,
 		}
 
@@ -799,53 +798,39 @@ func TestCPUBusyGateAcrossBackgroundLoneRunInteractiveAndDisabled(t *testing.T) 
 			Label:      "first job",
 			EstimateMB: 1024,
 			Priority:   gate.PriorityBackground,
-		}, base, t0)
+		}, hot, t0)
 		if !h1.Granted {
-			t.Fatalf("expected first job granted, got %q", h1.Reason)
+			t.Fatalf("expected first job granted at 100%% CPU, got %q", h1.Reason)
 		}
 
-		hot := base
-		hot.CPUPct = 95
-		w := s.TryAdmitOrEnqueue(gate.Request{
+		h2 := s.TryAdmitOrEnqueue(gate.Request{
 			Token:      2,
 			Mode:       gate.ModeExec,
 			Label:      "second bg job",
 			EstimateMB: 1024,
 			Priority:   gate.PriorityBackground,
 		}, hot, t0.Add(35*time.Second))
-		if w.Granted {
-			t.Fatalf("expected concurrent background job to wait when CPU=95%% > 90%%")
-		}
-		if !strings.Contains(w.Reason, "cpu: 95% busy, need <= 90%") {
-			t.Fatalf("wait reason = %q, want 'cpu: 95%% busy, need <= 90%%'", w.Reason)
-		}
-
-		cooled := base
-		cooled.CPUPct = 75
-		granted := s.EvaluateQueue(cooled, t0.Add(40*time.Second))
-		if len(granted) != 1 || granted[0].Holder.Label != "second bg job" {
-			t.Fatalf("expected grant once CPU dropped to 75%%, got %+v", granted)
+		if !h2.Granted {
+			t.Fatalf("expected concurrent background job admitted at 100%% CPU, got reason=%q", h2.Reason)
 		}
 	})
 
-	t.Run("lone-run and interactive jobs admit even when CPU is 98%", func(t *testing.T) {
+	t.Run("lone-run and interactive jobs admit at 100% CPU", func(t *testing.T) {
 		s := gate.NewScheduler(config.Config{
 			BudgetGB:   4.3,
 			MinFreePct: 25,
 			SettleSec:  30,
 			PollSec:    60,
-			MaxCPUPct:  90,
 		})
 		t0 := time.Unix(7000, 0)
 		saturated := platform.MemoryMetrics{
 			FreePct:      55,
 			Pressure:     platform.PressureNormal,
-			CPUPct:       98,
+			CPUPct:       100,
 			CPUs:         10,
 			CPUSupported: true,
 		}
 
-		// Lone-run background job is never starved by unrelated CPU spikes.
 		lone := s.TryAdmitOrEnqueue(gate.Request{
 			Token:      1,
 			Mode:       gate.ModeExec,
@@ -854,10 +839,9 @@ func TestCPUBusyGateAcrossBackgroundLoneRunInteractiveAndDisabled(t *testing.T) 
 			Priority:   gate.PriorityBackground,
 		}, saturated, t0)
 		if !lone.Granted {
-			t.Fatalf("expected lone run admitted at 98%% CPU, got %q", lone.Reason)
+			t.Fatalf("expected lone run admitted at 100%% CPU, got %q", lone.Reason)
 		}
 
-		// Interactive job next to an active holder (past settle) also bypasses CPU gate.
 		interactive := s.TryAdmitOrEnqueue(gate.Request{
 			Token:      2,
 			Mode:       gate.ModeExec,
@@ -866,57 +850,17 @@ func TestCPUBusyGateAcrossBackgroundLoneRunInteractiveAndDisabled(t *testing.T) 
 			Priority:   gate.PriorityInteractive,
 		}, saturated, t0.Add(35*time.Second))
 		if !interactive.Granted {
-			t.Fatalf("expected interactive job admitted at 98%% CPU, got %q", interactive.Reason)
+			t.Fatalf("expected interactive job admitted at 100%% CPU, got %q", interactive.Reason)
 		}
 	})
 
-	t.Run("MaxCPUPct=0 disables CPU gating", func(t *testing.T) {
-		s := gate.NewScheduler(config.Config{
-			BudgetGB:   4.3,
-			MinFreePct: 25,
-			SettleSec:  30,
-			PollSec:    60,
-			MaxCPUPct:  0,
-		})
-		t0 := time.Unix(8000, 0)
-		saturated := platform.MemoryMetrics{
-			FreePct:      55,
-			Pressure:     platform.PressureNormal,
-			CPUPct:       99,
-			CPUs:         10,
-			CPUSupported: true,
-		}
-
-		if d := s.TryAdmitOrEnqueue(gate.Request{
-			Token:      1,
-			Mode:       gate.ModeExec,
-			Label:      "job-1",
-			EstimateMB: 1024,
-			Priority:   gate.PriorityBackground,
-		}, saturated, t0); !d.Granted {
-			t.Fatalf("job-1 failed: %q", d.Reason)
-		}
-
-		d2 := s.TryAdmitOrEnqueue(gate.Request{
-			Token:      2,
-			Mode:       gate.ModeExec,
-			Label:      "job-2",
-			EstimateMB: 1024,
-			Priority:   gate.PriorityBackground,
-		}, saturated, t0.Add(35*time.Second))
-		if !d2.Granted {
-			t.Fatalf("expected job-2 admitted when MaxCPUPct=0, got %q", d2.Reason)
-		}
-	})
-
-	t.Run("64 GB headroom settle bypass does not fire while CPU is saturated", func(t *testing.T) {
+	t.Run("64 GB headroom settle bypass still fires at 100% CPU", func(t *testing.T) {
 		const mib = uint64(1024 * 1024)
 		s := gate.NewScheduler(config.Config{
 			BudgetGB:   24.5,
 			MinFreePct: 14,
 			SettleSec:  30,
 			PollSec:    60,
-			MaxCPUPct:  90,
 		})
 		t0 := time.Unix(9000, 0)
 		saturated64G := platform.MemoryMetrics{
@@ -924,7 +868,7 @@ func TestCPUBusyGateAcrossBackgroundLoneRunInteractiveAndDisabled(t *testing.T) 
 			Pressure:     platform.PressureNormal,
 			TotalBytes:   65536 * mib,
 			TotalMB:      65536,
-			CPUPct:       95,
+			CPUPct:       100,
 			CPUs:         12,
 			CPUSupported: true,
 		}
@@ -939,7 +883,7 @@ func TestCPUBusyGateAcrossBackgroundLoneRunInteractiveAndDisabled(t *testing.T) 
 			t.Fatalf("burst-1 failed: %q", d.Reason)
 		}
 
-		// 1 second later on 64 GB host: RAM headroom is huge, but CPU=95% > 90% blocks settle bypass!
+		// 1 second later on 64 GB host: RAM headroom is ample and 100% CPU must not block settle bypass.
 		d2 := s.TryAdmitOrEnqueue(gate.Request{
 			Token:      2,
 			Mode:       gate.ModeExec,
@@ -947,8 +891,37 @@ func TestCPUBusyGateAcrossBackgroundLoneRunInteractiveAndDisabled(t *testing.T) 
 			EstimateMB: 2048,
 			Priority:   gate.PriorityBackground,
 		}, saturated64G, t0.Add(1*time.Second))
-		if d2.Granted || !strings.Contains(d2.Reason, "settle") {
-			t.Fatalf("expected settle wait when CPU is saturated on 64 GB host, got granted=%v reason=%q", d2.Granted, d2.Reason)
+		if !d2.Granted {
+			t.Fatalf("expected settle bypass to succeed at 100%% CPU on 64 GB host, got reason=%q", d2.Reason)
+		}
+	})
+
+	t.Run("wait reason never mentions cpu when blocked by memory at 100% CPU", func(t *testing.T) {
+		s := gate.NewScheduler(config.Config{
+			BudgetGB:   4.3,
+			MinFreePct: 25,
+			SettleSec:  30,
+			PollSec:    60,
+		})
+		t0 := time.Unix(9500, 0)
+		okMetrics := platform.MemoryMetrics{FreePct: 50, Pressure: platform.PressureNormal, CPUPct: 100, CPUs: 8, CPUSupported: true}
+		if d := s.TryAdmitOrEnqueue(gate.Request{
+			Token: 1, Mode: gate.ModeExec, Label: "holder-1", EstimateMB: 1024, Priority: gate.PriorityBackground,
+		}, okMetrics, t0); !d.Granted {
+			t.Fatalf("holder-1 failed: %q", d.Reason)
+		}
+		lowMemHotCPU := platform.MemoryMetrics{FreePct: 10, Pressure: platform.PressureWarn, CPUPct: 100, CPUs: 8, CPUSupported: true}
+		d2 := s.TryAdmitOrEnqueue(gate.Request{
+			Token: 2, Mode: gate.ModeExec, Label: "waiter-2", EstimateMB: 1024, Priority: gate.PriorityBackground,
+		}, lowMemHotCPU, t0.Add(35*time.Second))
+		if d2.Granted {
+			t.Fatalf("expected wait when FreePct=10 < 25")
+		}
+		if strings.Contains(strings.ToLower(d2.Reason), "cpu") {
+			t.Fatalf("wait reason must not mention cpu, got %q", d2.Reason)
+		}
+		if !strings.Contains(d2.Reason, "memory: 10% free, need 25%") {
+			t.Fatalf("wait reason = %q, want memory free reason", d2.Reason)
 		}
 	})
 }

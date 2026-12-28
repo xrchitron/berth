@@ -31,10 +31,9 @@ const (
 	DefaultDaemonIdleSec   = 600
 	DefaultWaitSec         = 1800
 	DefaultTTLSec          = 7200
-	DefaultNiceDelta          = 0
-	DefaultMaxCPUPct          = 90
-	DarwinHeadroomElasticity  = 1.35
-	LinuxHeadroomElasticity   = 1.0
+	DefaultNiceDelta         = 0
+	DarwinHeadroomElasticity = 1.35
+	LinuxHeadroomElasticity  = 1.0
 
 	fallbackRAMGB = 16.0
 )
@@ -63,7 +62,6 @@ type Config struct {
 	CriticalStopEnabled bool    `json:"criticalStopEnabled"`
 	DaemonIdleSec       int     `json:"daemonIdleSec"`
 	NiceDelta           int     `json:"niceDelta"`
-	MaxCPUPct           int     `json:"maxCpuPct"`
 
 	HomeDir         string `json:"-"`
 	NoDaemon        bool   `json:"-"`
@@ -91,7 +89,6 @@ type fileConfig struct {
 	CriticalStopEnabled *bool    `json:"criticalStopEnabled"`
 	DaemonIdleSec       *int     `json:"daemonIdleSec"`
 	NiceDelta           *int     `json:"niceDelta"`
-	MaxCPUPct           *int     `json:"maxCpuPct"`
 }
 
 func ramBytesToGB(totalRAMBytes uint64) float64 {
@@ -218,7 +215,6 @@ func LoadFromHome(home string, totalRAMBytes uint64) (Config, error) {
 		CriticalStopEnabled: false,
 		DaemonIdleSec:       DefaultDaemonIdleSec,
 		NiceDelta:           DefaultNiceDelta,
-		MaxCPUPct:           DefaultMaxCPUPct,
 		HomeDir:             home,
 		DynamicBudget:       true,
 		HeadroomElasticity:  DefaultHeadroomElasticity(),
@@ -287,9 +283,6 @@ func applyFileConfig(cfg *Config, fc fileConfig) {
 	if fc.NiceDelta != nil {
 		cfg.NiceDelta = *fc.NiceDelta
 	}
-	if fc.MaxCPUPct != nil {
-		cfg.MaxCPUPct = *fc.MaxCPUPct
-	}
 }
 
 func applyEnvOverrides(cfg *Config) error {
@@ -326,13 +319,6 @@ func applyEnvOverrides(cfg *Config) error {
 			return fmt.Errorf("BERTH_NICE must be an integer 0..20, got %q", v)
 		}
 		cfg.NiceDelta = n
-	}
-	if v := strings.TrimSpace(os.Getenv("BERTH_MAX_CPU")); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || (n != 0 && (n < 10 || n > 100)) {
-			return fmt.Errorf("BERTH_MAX_CPU must be 0 (off) or an integer 10..100, got %q", v)
-		}
-		cfg.MaxCPUPct = n
 	}
 	if v := strings.TrimSpace(os.Getenv("BERTH_NO_DAEMON")); v == "1" || strings.EqualFold(v, "true") {
 		cfg.NoDaemon = true
@@ -384,9 +370,6 @@ func validate(cfg Config) error {
 	}
 	if cfg.NiceDelta < 0 || cfg.NiceDelta > 20 {
 		return fmt.Errorf("niceDelta must be 0..20, got %d", cfg.NiceDelta)
-	}
-	if cfg.MaxCPUPct != 0 && (cfg.MaxCPUPct < 10 || cfg.MaxCPUPct > 100) {
-		return fmt.Errorf("maxCpuPct must be 0 or 10..100, got %d", cfg.MaxCPUPct)
 	}
 	return nil
 }

@@ -120,7 +120,6 @@ func TestS3AndS5QueueForceOversubscriptionTelemetryAndAmbiguity(t *testing.T) {
 		BudgetGB:        4.3,
 		MinFreePct:      25,
 		SettleSec:       30,
-		MaxCPUPct:       90,
 		PollSec:         60,
 		Policy:          config.PolicyStatic,
 		MinSamples:      3,

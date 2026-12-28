@@ -124,8 +124,9 @@ describe('buildPanelViewModel', () => {
     assert.equal(vm.budgetPct, 74)
     assert.equal(vm.ramUsedPct, 62)
     assert.equal(vm.cpuPct, 68)
-    assert.equal(vm.cpuSummary, 'CPU 68% · 10 cores (gate ≤ 90%)')
+    assert.equal(vm.cpuSummary, 'CPU 68% · 10 cores (info)')
     assert.equal(vm.cpuOverLimit, false)
+    assert.equal(vm.cpuTone, 'neutral')
     assert.equal(vm.running.length, 1)
     assert.equal(vm.running[0].liveGB, '1.4')
     assert.equal(vm.running[0].estimateSource, 'P90')
@@ -207,7 +208,7 @@ describe('buildPanelViewModel', () => {
     assert.equal(vm.recentComparisons[0].tone, 'danger')
   })
 
-  test('handles legacy status JSON without cpuPct as null and flags CPU over limit', () => {
+  test('handles legacy status JSON without cpuPct as null and keeps 100% CPU purely informational', () => {
     const idle = makeIdleHealthyState()
     const legacy = {
       ...idle,
@@ -229,15 +230,17 @@ describe('buildPanelViewModel', () => {
     assert.equal(legacyVm.cpuPct, null)
     assert.equal(legacyVm.cpuSummary, null)
     assert.equal(legacyVm.cpuOverLimit, false)
+    assert.equal(legacyVm.cpuTone, 'neutral')
 
     const overloaded = {
       ...idle,
-      status: { ...idle.status!, cpuPct: 95, cpus: 10, maxCpuPct: 90 }
+      status: { ...idle.status!, cpuPct: 100, cpus: 10, maxCpuPct: 90 }
     }
     const hotVm = buildPanelViewModel(overloaded)
-    assert.equal(hotVm.cpuPct, 95)
-    assert.equal(hotVm.cpuOverLimit, true)
-    assert.equal(hotVm.cpuTone, 'danger')
+    assert.equal(hotVm.cpuPct, 100)
+    assert.equal(hotVm.cpuSummary, 'CPU 100% · 10 cores (info)')
+    assert.equal(hotVm.cpuOverLimit, false)
+    assert.equal(hotVm.cpuTone, 'neutral')
   })
 
   test('normalizes multi-line command labels, preserves surrogate pairs, and generates unique bounded keys', () => {

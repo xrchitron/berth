@@ -50,7 +50,7 @@ func printQueueUsage() {
 
 Manual human override commands (agents must not call these to bypass queueing):
   bump  / promote   Promotes a waiting job to #1 (LIFO) while still respecting normal admission gates.
-  force / run       Immediately admits a waiting job bypassing budget, settle, pressure, free %, and CPU gates;
+  force / run       Immediately admits a waiting job bypassing budget, settle, pressure, and free % gates;
                     runtime --max-memory and critical-pressure protections remain active.`)
 }
 
